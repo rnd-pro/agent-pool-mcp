@@ -80,3 +80,4 @@
 **Project Graph.** `skeleton src` вернул легенду, 45 файлов и карту импортов. `usages executeTool` и `usages createToolRouter` вернули `[]`; `deps CS2`, `deps CS`, `deps AS1` по символам легенды для Codex, Claude и agy вернули пустые связи. Связи проверены по именованным импортам и call sites исходников.
 
 **Отчёт** `docs/agent-pool-provider-audit-2026-12-09.md` · **HEAD** `209347a8bc6c2e782468841b4e7f1c313f1328aa`.
+Дополнение A2 (исходники): docs/agent-pool-provider-audit-a2-2026-12-09.md
