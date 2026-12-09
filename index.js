@@ -30,14 +30,36 @@ async function startServer() {
   // Register SIGTERM/SIGINT handlers for process cleanup
   await import('./src/runner/process-manager.js');
 
+  // Recover stale running nodes from a previous process before accepting work.
+  try {
+    const { sweepStaleRunning } = await import('./src/tools/board-store.js');
+    const swept = sweepStaleRunning(process.cwd());
+    if (swept > 0) console.error(`[agent-pool] recovered ${swept} stale running task(s)`);
+  } catch (error) {
+    console.error('[agent-pool] stale sweep failed:', error.message);
+  }
+
   const server = createServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error(`[agent-pool] MCP server v${PACKAGE_JSON.version} started`);
 
-  process.stdin.on('close', () => {
-    console.error('[agent-pool] stdin pipe closed, exiting');
+  let shuttingDown = false;
+  async function shutdown(reason) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.error(`[agent-pool] shutting down: ${reason}`);
+    try {
+      const { killAll } = await import('./src/runner/process-manager.js');
+      killAll();
+    } catch {}
+    try {
+      const { sweepStaleRunning } = await import('./src/tools/board-store.js');
+      sweepStaleRunning(process.cwd(), `server shutdown: ${reason}`);
+    } catch {}
     process.exit(0);
-  });
-  process.on('SIGHUP', () => { process.exit(0); });
+  }
+
+  process.stdin.on('close', () => { shutdown('stdin closed'); });
+  process.on('SIGHUP', () => { shutdown('SIGHUP'); });
 }

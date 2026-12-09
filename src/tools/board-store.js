@@ -110,6 +110,24 @@ export class BoardStore {
     this.state = { nodes: [], edges: [] };
     this._saveSafe();
   }
+
+  // A running/queued node cannot survive a server restart: its child process is
+  // gone. Mark such nodes failed so no task stays "running" forever.
+  sweepStaleRunning(reason = 'stale running task after server restart') {
+    if (!this.initialized) this.load();
+    const now = new Date().toISOString();
+    let changed = 0;
+    for (const node of this.state.nodes) {
+      if (node.status === 'running' || node.status === 'queued') {
+        node.status = 'failed';
+        node.completedAt = now;
+        node.error = reason;
+        changed += 1;
+      }
+    }
+    if (changed > 0) this._saveSafe();
+    return changed;
+  }
 }
 
 // Per-workspace store cache
@@ -123,4 +141,10 @@ export function getBoardStore(cwd) {
     store.load();
   }
   return storeCache.get(cwd);
+}
+
+/** Sweep stale running/queued nodes for a workspace (idempotent). */
+export function sweepStaleRunning(cwd = process.cwd(), reason) {
+  const store = getBoardStore(cwd);
+  return store.sweepStaleRunning(reason);
 }

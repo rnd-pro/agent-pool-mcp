@@ -22,7 +22,7 @@ import { runClaudeStreaming } from './runner/claude-runner.js';
 import { runKimiStreaming } from './runner/kimi-runner.js';
 import { loadConfig } from './runner/config.js';
 import { runHistoryCleanup } from './runner/history-cleanup.js';
-import { getSystemLoad } from './runner/process-manager.js';
+import { getSystemLoad, getRateLimitCooldown, recordRateLimitFromResult } from './runner/process-manager.js';
 import { getSlotLedger } from './runner/slot-ledger.js';
 import { getTaskSecretStore } from './runner/task-secret-store.js';
 import { createTask, completeTask, failTask, formatTaskResult, getActiveTasks, listAllTasks, listTaskState, cancelTask, finishTask, setNotifyCallback, pushTaskEvent } from './tools/results.js';
@@ -54,6 +54,15 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const defaultCwd = process.cwd();
 const DEFAULT_PROVIDER = 'codex';
+
+// Canonical provider allow-list. Anything else must be rejected before a slot,
+// board node or child process is created (see handleDelegate). `mock` is the
+// built-in no-spawn runner used by the test suite.
+export const VALID_PROVIDERS = new Set(['codex', 'antigravity', 'opencode', 'claude', 'kimi', 'mock']);
+
+export function isValidProvider(value) {
+  return VALID_PROVIDERS.has(String(value));
+}
 
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
@@ -779,6 +788,30 @@ function handleUntrackFiles(args) {
  */
 async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
   const config = loadConfig();
+
+  // Pre-dispatch guard: reject an unknown provider before any side effect.
+  if (args.provider !== undefined && args.provider !== null && args.provider !== '' && !isValidProvider(args.provider)) {
+    return {
+      content: [{
+        type: 'text',
+        text: `❌ Unknown provider "${args.provider}". Allowed providers: ${[...VALID_PROVIDERS].join(', ')}. No task, slot or process was created.`,
+      }],
+      isError: true,
+    };
+  }
+
+  // Pre-dispatch guard: honour an active 429/rate-limit cooldown.
+  const cooldown = getRateLimitCooldown();
+  if (cooldown.active) {
+    return {
+      content: [{
+        type: 'text',
+        text: `⏸️ Provider cooldown active until ${new Date(cooldown.until).toISOString()} after a 429/rate-limit response. Task not started.`,
+      }],
+      isError: true,
+    };
+  }
+
   const taskId = randomUUID();
   const scope = resolveWorkspaceDirs(config, args.cwd ?? defaultCwd, args.include_dirs);
   if (scope.error) {
@@ -801,6 +834,19 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
   if (config.limits.maxConcurrent > 0 && activeCount >= config.limits.maxConcurrent) {
     return {
       content: [{ type: 'text', text: `⚠️ Concurrency limit reached (${activeCount}/${config.limits.maxConcurrent} active tasks). Wait for existing tasks to complete or cancel them first.` }],
+      isError: true,
+    };
+  }
+
+  // Resource-aware admission: fail closed when the host is under pressure
+  // instead of piling on another expensive child process.
+  const admissionLoad = getSystemLoad();
+  if (admissionLoad?.capacity?.state === 'busy') {
+    return {
+      content: [{
+        type: 'text',
+        text: `⏸️ Host is busy (${admissionLoad.capacity.reason || 'resource pressure'}). Recommended parallel tasks: ${admissionLoad.capacity.recommendedMaxParallelTasks}. Task not started.`,
+      }],
       isError: true,
     };
   }
@@ -857,6 +903,26 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
       content: [{ type: 'text', text }],
       isError: true,
     };
+  }
+
+  // Validate every provider source before the slot ledger or board mutation.
+  const providerSources = [
+    ['resource_group', resourceGroup?.provider],
+    ['agent', agentDef?.provider],
+    ...(Array.isArray(resourceGroup?.providers)
+      ? resourceGroup.providers.map((value, index) => [`resource_group.providers[${index}]`, value])
+      : []),
+  ];
+  for (const [source, value] of providerSources) {
+    if (value && !isValidProvider(value)) {
+      return {
+        content: [{
+          type: 'text',
+          text: `❌ Unknown provider "${value}" from ${source}. Allowed providers: ${[...VALID_PROVIDERS].join(', ')}. No task, slot or process was created.`,
+        }],
+        isError: true,
+      };
+    }
   }
 
   // Capacity: the slot ledger is the single authority. Reserve a slot under the
@@ -1153,6 +1219,9 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
 
   runWithProfileFallback()
     .then((result) => {
+      // Persist a bounded cooldown when a run reports a rate limit, so the next
+      // dispatch fails closed instead of retrying immediately.
+      recordRateLimitFromResult(result);
       if (isFailedRunResult(result)) {
         failTask(taskId, resultFailureReason(result), result);
         return;

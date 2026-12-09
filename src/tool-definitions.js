@@ -57,6 +57,28 @@ const CONTEXT_FILE_HINT_PROPERTY = {
   },
 };
 
+export const TRANSPORT_ONLY_TOOLS = new Set([
+  'delegate_task',
+  'delegate_task_readonly',
+  'get_task_result',
+  'cancel_task',
+  'list_tasks',
+  'release_slot',
+  'finish_task',
+  'track_files',
+  'untrack_files',
+  'get_tracked_files',
+]);
+
+export function isTransportOnlyMode(env = process.env) {
+  return env.AGENT_POOL_TRANSPORT_ONLY === '1' || env.AGENT_POOL_TRANSPORT_ONLY === 'true';
+}
+
+function filterToolDefinitions(tools, env = process.env) {
+  if (!isTransportOnlyMode(env)) return tools;
+  return tools.filter((tool) => TRANSPORT_ONLY_TOOLS.has(tool.name));
+}
+
 /**
  * Generate tool definitions with dynamic model context.
  * @param {object} [ctx]
@@ -66,7 +88,7 @@ export function getToolDefinitions(ctx = {}) {
   let ocModels = ctx.openCodeModels || [];
   let modelDesc = modelDescription(ocModels);
 
-  return [
+  const tools = [
   {
     name: 'get_usage_guide',
     description: [
@@ -778,6 +800,7 @@ export function getToolDefinitions(ctx = {}) {
     },
   }
 ];
+  return filterToolDefinitions(tools);
 }
 
 /** Backward compat: static export using default context */

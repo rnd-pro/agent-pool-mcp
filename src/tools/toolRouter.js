@@ -1,3 +1,9 @@
+import { isTransportOnlyMode, TRANSPORT_ONLY_TOOLS } from '../tool-definitions.js';
+
+function isToolExposed(name, env = process.env) {
+  return !isTransportOnlyMode(env) || TRANSPORT_ONLY_TOOLS.has(name);
+}
+
 /**
  * @param {object} options
  * @param {Record<string, Function>} options.handlers
@@ -57,6 +63,7 @@ export function createToolRouter({ handlers, guardToolCall, getActiveTasks }) {
     if (guardResponse) return guardResponse;
 
     let handler = toolHandlers[name];
+    if (handler && !isToolExposed(name)) handler = null;
     if (!handler) {
       return appendActiveTasksFooter({
         content: [{ type: 'text', text: `Unknown tool: ${name}` }],

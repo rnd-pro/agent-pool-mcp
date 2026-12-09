@@ -352,3 +352,33 @@ process.on('SIGINT', () => {
   }
   process.exit(0);
 });
+
+// ── Rate-limit cooldown / circuit breaker ─────────────────────────────────
+// A 429 or RESOURCE_EXHAUSTED response opens a bounded cooldown window; new
+// dispatches fail closed until it elapses. No retry storm, no hidden probes.
+let rateLimitCooldownUntil = 0;
+
+export function recordRateLimit(resetAtMs = null, fallbackMs = 60000) {
+  const now = Date.now();
+  const candidate = Number.isFinite(resetAtMs) && resetAtMs > now ? resetAtMs : now + fallbackMs;
+  rateLimitCooldownUntil = Math.max(rateLimitCooldownUntil, candidate);
+  return rateLimitCooldownUntil;
+}
+
+export function getRateLimitCooldown() {
+  return { active: Date.now() < rateLimitCooldownUntil, until: rateLimitCooldownUntil };
+}
+
+export function clearRateLimitCooldown() {
+  rateLimitCooldownUntil = 0;
+}
+
+export function recordRateLimitFromResult(result) {
+  const text = [...(result?.errors || []), result?.response || ''].join(' ');
+  if (!/429|too many requests|rate limit|RESOURCE[_ ]EXHAUSTED/i.test(text)) return false;
+  const match = text.match(/reset(?:s|_at)?[^0-9]{0,12}(\d{10,13})/i);
+  const raw = match ? Number(match[1]) : null;
+  const resetAtMs = raw ? (raw < 1e12 ? raw * 1000 : raw) : null;
+  recordRateLimit(resetAtMs);
+  return true;
+}

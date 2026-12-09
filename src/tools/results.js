@@ -370,6 +370,10 @@ export function cancelTask(taskId) {
   if (entry.pid) {
     killed = killGroup(entry.pid);
   }
+  // Kill every child tracked for this task, not only the recorded pid, so a
+  // cancelled task cannot leave helper processes behind.
+  const extraKilled = killChildrenForTask(taskId);
+  killed = killed || extraKilled > 0;
   
   // Recursively cancel all child tasks
   for (const [childTaskId, childEntry] of taskStore.entries()) {
