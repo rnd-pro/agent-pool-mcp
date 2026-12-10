@@ -44,6 +44,9 @@ if (process.env.CLAUDE_RUNNER_ENV_FILE) {
     CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: process.env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY || null
   }));
 }
+if (process.env.CLAUDE_RUNNER_STDIN_FILE) {
+  fs.writeFileSync(process.env.CLAUDE_RUNNER_STDIN_FILE, fs.readFileSync(0));
+}
 if (process.env.CLAUDE_RUNNER_STDERR) {
   process.stderr.write(process.env.CLAUDE_RUNNER_STDERR);
 }
@@ -105,6 +108,45 @@ for (const event of events) console.log(JSON.stringify(event));
       process.env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = oldGatewayDiscovery;
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('sends team rules and a system prompt through the system channel, and presets the session id', async () => {
+    let argsFile = path.join(tmpDir, 'args.json');
+    process.env.CLAUDE_RUNNER_ARGS_FILE = argsFile;
+    fs.mkdirSync(path.join(tmpDir, 'context', 'team'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'context', 'team', 'team-rules.md'), 'Use semicolons.');
+    let taskId = '3f0c8a52-1c3d-4e5f-9a7b-0c1d2e3f4a5b';
+
+    let { runClaudeStreaming } = await import('../src/runner/claude-runner.js');
+    await runClaudeStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5, taskId, systemPrompt: 'You are the reviewer.' });
+
+    let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
+    assert.equal(args[1], 'hello', 'the task text stays as it was given');
+    let system = args[args.indexOf('--append-system-prompt') + 1];
+    assert.match(system, /Use semicolons\./);
+    assert.match(system, /You are the reviewer\./);
+    assert.equal(args[args.indexOf('--session-id') + 1], taskId);
+    assert.equal(args.includes('--resume'), false);
+  });
+
+  it('resumes instead of presetting a session id, and sends a long prompt through stdin', async () => {
+    let argsFile = path.join(tmpDir, 'args.json');
+    let stdinFile = path.join(tmpDir, 'stdin.txt');
+    process.env.CLAUDE_RUNNER_ARGS_FILE = argsFile;
+    process.env.CLAUDE_RUNNER_STDIN_FILE = stdinFile;
+    let { runClaudeStreaming, CLAUDE_ARGV_PROMPT_LIMIT } = await import('../src/runner/claude-runner.js');
+    let prompt = 'x'.repeat(CLAUDE_ARGV_PROMPT_LIMIT + 10);
+    try {
+      await runClaudeStreaming({ prompt, cwd: tmpDir, timeout: 5, sessionId: 'old-session', taskId: '3f0c8a52-1c3d-4e5f-9a7b-0c1d2e3f4a5b' });
+    } finally {
+      delete process.env.CLAUDE_RUNNER_STDIN_FILE;
+    }
+    let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
+    assert.equal(args[0], '-p');
+    assert.equal(args[1], '--output-format', 'the prompt is not in argv');
+    assert.equal(fs.readFileSync(stdinFile, 'utf8'), prompt);
+    assert.equal(args[args.indexOf('--resume') + 1], 'old-session');
+    assert.equal(args.includes('--session-id'), false);
   });
 
   it('runs claude print mode and parses stream-json events', async () => {

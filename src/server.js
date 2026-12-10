@@ -1193,6 +1193,8 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
           serviceTier: profile.serviceTier,
           allowedTools: mergeStringLists(args.allowedTools, args.allowed_tools, profile.allowedTools, taskOpts.allowedTools),
           sessionId: index > 0 && profile.provider !== provider ? undefined : taskOpts.sessionId,
+          // The first attempt's native session id is the task id; a retry needs a fresh one.
+          newSessionId: index === 0 ? taskId : randomUUID(),
         };
         try {
           result = await runFn(attemptOpts);

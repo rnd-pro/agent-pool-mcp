@@ -23,6 +23,11 @@ async function startServer() {
   // Warn if prerequisites are missing (don't exit — let the agent handle it)
   validateStartup();
 
+  // Installation profile: keep this worker's CLI homes and portal state apart.
+  const { applyInstallationProfile } = await import('./src/runner/installation-profile.js');
+  const profile = applyInstallationProfile(process.env);
+  if (profile.root) console.error(`[agent-pool] installation profile ${profile.root}`);
+
   // Import MCP deps only when starting server
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
   const { createServer } = await import('./src/server.js');
