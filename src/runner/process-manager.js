@@ -7,7 +7,7 @@
  * @module agent-pool/runner/process-manager
  */
 
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 
@@ -138,6 +138,34 @@ export function listChildren() {
   return [...children.entries()].map(([pid, info]) => ({ pid, ...info }));
 }
 
+/** Shells and process finders whose command line merely mentions the agent path. */
+const NOT_AN_AGENT = new Set(['sh', 'bash', 'zsh', 'dash', 'fish', 'pgrep', 'pkill', 'ps', 'grep', 'which']);
+
+/**
+ * Counts agent processes in a `ps -axo pid=,args=` table: lines whose program
+ * (argv[0]) is the agent binary, or a script interpreter running it as argv[1].
+ * A `sh -c "pgrep -f <path>"` wrapper or a grep for the path is not an agent.
+ *
+ * @param {string} table
+ * @param {string} agentPath absolute path of the agent binary
+ * @param {{exclude?: number[]}} [options] pids never counted
+ * @returns {number}
+ */
+export function countAgentProcesses(table, agentPath, { exclude = [] } = {}) {
+  const name = agentPath.split('/').pop();
+  const isAgent = (token) => token === agentPath || token === name || token?.endsWith(`/${name}`);
+  let count = 0;
+  for (const line of table.split('\n')) {
+    const match = /^\s*(\d+)\s+(.*)$/.exec(line);
+    if (!match || exclude.includes(Number(match[1]))) continue;
+    const [program, first] = match[2].trim().split(/\s+/);
+    const programName = program.split('/').pop();
+    if (NOT_AN_AGENT.has(programName)) continue;
+    if (isAgent(program) || (/^(node|bun|deno|python3?)$/.test(programName) && isAgent(first))) count += 1;
+  }
+  return count;
+}
+
 /**
  * Get system-wide Antigravity process load.
  * Counts all `agy` processes on the system, separating ours from external.
@@ -146,20 +174,20 @@ export function listChildren() {
  */
 export function getSystemLoad(options = {}) {
   let total = 0;
+  let notOurs = 0;
   try {
     const antigravityPath = execSync('which agy 2>/dev/null || true', { encoding: 'utf-8' }).trim();
     if (antigravityPath) {
-      const out = execSync(`pgrep -f "${antigravityPath}" 2>/dev/null || true`, { encoding: 'utf-8' }).trim();
-      if (out) {
-        total = out.split('\n').filter(Boolean).length;
-      }
+      const table = execFileSync('ps', ['-axo', 'pid=,args='], { encoding: 'utf-8' });
+      total = countAgentProcesses(table, antigravityPath, { exclude: [process.pid] });
+      notOurs = countAgentProcesses(table, antigravityPath, { exclude: [process.pid, ...children.keys()] });
     }
   } catch {
-    // pgrep not available or failed
+    // ps not available or failed
   }
 
   const ours = children.size;
-  const external = Math.max(0, total - ours);
+  const external = notOurs;
   const cpuCount = os.cpus().length || 1;
   const loadAverage = os.loadavg();
   const loadRatio1m = loadAverage[0] / cpuCount;
@@ -336,9 +364,24 @@ function nonNegativeInteger(value, fallback) {
   return Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
 }
 
+/** @type {Array<(signal: string) => void>} */
+const shutdownHooks = [];
+
+/** Runs `hook` on SIGTERM/SIGINT after children are killed, before exit. */
+export function addShutdownHook(hook) {
+  shutdownHooks.push(hook);
+}
+
+function runShutdownHooks(signal) {
+  for (const hook of shutdownHooks) {
+    try { hook(signal); } catch { /* keep exiting */ }
+  }
+}
+
 // Cleanup on exit signals
 process.on('SIGTERM', () => {
   const count = killAll();
+  runShutdownHooks('SIGTERM');
   if (count > 0) {
     console.error(`[agent-pool] SIGTERM: killed ${count} child process(es)`);
   }
@@ -347,6 +390,7 @@ process.on('SIGTERM', () => {
 
 process.on('SIGINT', () => {
   const count = killAll();
+  runShutdownHooks('SIGINT');
   if (count > 0) {
     console.error(`[agent-pool] SIGINT: killed ${count} child process(es)`);
   }
@@ -354,31 +398,134 @@ process.on('SIGINT', () => {
 });
 
 // ── Rate-limit cooldown / circuit breaker ─────────────────────────────────
-// A 429 or RESOURCE_EXHAUSTED response opens a bounded cooldown window; new
-// dispatches fail closed until it elapses. No retry storm, no hidden probes.
-let rateLimitCooldownUntil = 0;
+// A failed run that reports 429 / RESOURCE_EXHAUSTED opens a cooldown for its
+// provider; new dispatches to that provider fail closed (or fall back to the
+// next profile) until it elapses. The wait comes from the error itself
+// (retryDelayMs, retryDelay, Retry-After, a reset time) and is capped, so a
+// bad number cannot lock a provider for years. Windows are persisted to
+// AGENT_POOL_COOLDOWN_FILE (default <portal home>/rate-limit-cooldown.json),
+// so a restart does not forget them; a successful answer never opens one.
 
-export function recordRateLimit(resetAtMs = null, fallbackMs = 60000) {
+const RATE_LIMIT_PATTERN = /\b429\b|too many requests|rate[ _-]?limit(?:ed)?\b|RESOURCE[_ ]EXHAUSTED/i;
+const DEFAULT_RATE_LIMIT_MS = 60_000;
+const ANY_PROVIDER = '*';
+
+/** @type {Map<string, number>} provider -> cooldown end (epoch ms) */
+let cooldowns = new Map();
+let cooldownsLoaded = false;
+
+function cooldownFile() {
+  if (process.env.AGENT_POOL_COOLDOWN_FILE) return process.env.AGENT_POOL_COOLDOWN_FILE;
+  const home = process.env.AGENT_PORTAL_CONFIG_DIR || `${os.homedir()}/.agent-portal`;
+  return `${home}/rate-limit-cooldown.json`;
+}
+
+function maxCooldownMs() {
+  return positiveIntegerEnv('AGENT_POOL_RATE_LIMIT_MAX_MS', 15 * 60_000);
+}
+
+function loadCooldowns() {
+  if (cooldownsLoaded) return;
+  cooldownsLoaded = true;
+  try {
+    const stored = JSON.parse(fs.readFileSync(cooldownFile(), 'utf-8'));
+    const now = Date.now();
+    for (const [provider, until] of Object.entries(stored || {})) {
+      if (Number.isFinite(until) && until > now) cooldowns.set(provider, Math.min(until, now + maxCooldownMs()));
+    }
+  } catch {
+    // no stored cooldowns
+  }
+}
+
+function saveCooldowns() {
+  try {
+    const file = cooldownFile();
+    fs.mkdirSync(file.slice(0, file.lastIndexOf('/')) || '.', { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(Object.fromEntries(cooldowns)), 'utf-8');
+  } catch {
+    // best effort: the in-memory window still applies
+  }
+}
+
+/**
+ * How long a rate-limit error asks to wait, in ms, or null when it says nothing.
+ * Same formats as the task status parser: retryDelayMs, retryDelay '42s',
+ * Retry-After seconds, and a reset epoch (s or ms) after "reset".
+ *
+ * @param {string} text
+ * @param {number} [now]
+ * @returns {number|null}
+ */
+export function parseRetryDelayMs(text, now = Date.now()) {
+  const ms = text.match(/retryDelayMs[:"'\s]*(\d+)/i);
+  if (ms) return Number(ms[1]);
+  const seconds = text.match(/retryDelay[:"'\s]*'?(\d+)s'?/i) || text.match(/Retry-After[:"'\s]*(\d+)/i);
+  if (seconds) return Number(seconds[1]) * 1000;
+  const reset = text.match(/reset(?:s|_at)?[^0-9]{0,12}(\d{10,13})/i);
+  if (reset) {
+    const raw = Number(reset[1]);
+    const at = raw < 1e12 ? raw * 1000 : raw;
+    return at > now ? at - now : null;
+  }
+  return null;
+}
+
+/**
+ * Opens (or extends) a cooldown. `waitMs` is capped by AGENT_POOL_RATE_LIMIT_MAX_MS.
+ *
+ * @param {{provider?: string, waitMs?: number|null}} [options]
+ * @returns {number} the cooldown end
+ */
+export function recordRateLimit({ provider = ANY_PROVIDER, waitMs = null } = {}) {
+  loadCooldowns();
   const now = Date.now();
-  const candidate = Number.isFinite(resetAtMs) && resetAtMs > now ? resetAtMs : now + fallbackMs;
-  rateLimitCooldownUntil = Math.max(rateLimitCooldownUntil, candidate);
-  return rateLimitCooldownUntil;
+  const wait = Math.min(Number.isFinite(waitMs) && waitMs > 0 ? waitMs : DEFAULT_RATE_LIMIT_MS, maxCooldownMs());
+  const until = Math.max(cooldowns.get(provider) ?? 0, now + wait);
+  cooldowns.set(provider, until);
+  saveCooldowns();
+  return until;
 }
 
-export function getRateLimitCooldown() {
-  return { active: Date.now() < rateLimitCooldownUntil, until: rateLimitCooldownUntil };
+/**
+ * @param {string} [provider] omitted: whether any provider is cooling down
+ * @returns {{active: boolean, until: number, provider: string|null}}
+ */
+export function getRateLimitCooldown(provider) {
+  loadCooldowns();
+  const now = Date.now();
+  const keys = provider ? [provider, ANY_PROVIDER] : [...cooldowns.keys()];
+  let until = 0;
+  let which = null;
+  for (const key of keys) {
+    const end = cooldowns.get(key) ?? 0;
+    if (end > until) [until, which] = [end, key];
+  }
+  return { active: now < until, until, provider: now < until ? which : null };
 }
 
-export function clearRateLimitCooldown() {
-  rateLimitCooldownUntil = 0;
+export function clearRateLimitCooldown(provider) {
+  loadCooldowns();
+  if (provider) cooldowns.delete(provider);
+  else cooldowns.clear();
+  saveCooldowns();
 }
 
-export function recordRateLimitFromResult(result) {
-  const text = [...(result?.errors || []), result?.response || ''].join(' ');
-  if (!/429|too many requests|rate limit|RESOURCE[_ ]EXHAUSTED/i.test(text)) return false;
-  const match = text.match(/reset(?:s|_at)?[^0-9]{0,12}(\d{10,13})/i);
-  const raw = match ? Number(match[1]) : null;
-  const resetAtMs = raw ? (raw < 1e12 ? raw * 1000 : raw) : null;
-  recordRateLimit(resetAtMs);
+/**
+ * Opens a cooldown for the provider of a FAILED run whose errors report a rate
+ * limit. A successful run never opens one, whatever its answer text says.
+ *
+ * @param {object} result runner result
+ * @param {string} [provider]
+ * @returns {boolean} whether a cooldown was opened
+ */
+export function recordRateLimitFromResult(result, provider = ANY_PROVIDER) {
+  const failed = !result
+    || (result.exitCode !== undefined && result.exitCode !== null && result.exitCode !== 0)
+    || (Array.isArray(result.errors) && result.errors.length > 0);
+  if (!failed || result?.softTimeout) return false;
+  const text = [...(result?.errors || []), result?.stderr || ''].join(' ');
+  if (!RATE_LIMIT_PATTERN.test(text)) return false;
+  recordRateLimit({ provider, waitMs: parseRetryDelayMs(text) });
   return true;
 }

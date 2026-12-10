@@ -27,8 +27,13 @@ async function startServer() {
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
   const { createServer } = await import('./src/server.js');
 
-  // Register SIGTERM/SIGINT handlers for process cleanup
-  await import('./src/runner/process-manager.js');
+  // Register SIGTERM/SIGINT handlers for process cleanup; they also fail this
+  // process's own running board nodes.
+  const { addShutdownHook } = await import('./src/runner/process-manager.js');
+  const boardStore = await import('./src/tools/board-store.js');
+  addShutdownHook((signal) => {
+    boardStore.sweepStaleRunning(process.cwd(), `server shutdown: ${signal}`, { scope: 'self' });
+  });
 
   // Recover stale running nodes from a previous process before accepting work.
   try {
@@ -55,7 +60,7 @@ async function startServer() {
     } catch {}
     try {
       const { sweepStaleRunning } = await import('./src/tools/board-store.js');
-      sweepStaleRunning(process.cwd(), `server shutdown: ${reason}`);
+      sweepStaleRunning(process.cwd(), `server shutdown: ${reason}`, { scope: 'self' });
     } catch {}
     process.exit(0);
   }

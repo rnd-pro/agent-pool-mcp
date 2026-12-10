@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import { dirname } from 'node:path';
 import { getProjectStatePath } from '../runtime/paths.js';
 
@@ -69,6 +70,8 @@ export class BoardStore {
       completedAt: node.completedAt,
       cost: node.cost || 0,
       tokens: node.tokens || 0,
+      // The process that runs the task: a sweep only fails nodes whose owner is this process or is gone.
+      owner: node.owner || { pid: process.pid, host: os.hostname() },
     };
     
     this.state.nodes.push(newNode);
@@ -111,22 +114,40 @@ export class BoardStore {
     this._saveSafe();
   }
 
-  // A running/queued node cannot survive a server restart: its child process is
-  // gone. Mark such nodes failed so no task stays "running" forever.
-  sweepStaleRunning(reason = 'stale running task after server restart') {
-    if (!this.initialized) this.load();
+  // A running/queued node cannot outlive the process that runs it. `scope`:
+  //   'dead' (startup): nodes whose owner process on this host is gone, and
+  //          legacy nodes without an owner;
+  //   'self' (shutdown): only nodes this process owns.
+  // A sibling Pool process in the same project keeps its live nodes.
+  // Swept nodes get the board's failure status, 'error'.
+  sweepStaleRunning(reason = 'stale running task after server restart', { scope = 'dead', isAlive = pidAlive } = {}) {
+    this.load();
     const now = new Date().toISOString();
+    const host = os.hostname();
     let changed = 0;
     for (const node of this.state.nodes) {
-      if (node.status === 'running' || node.status === 'queued') {
-        node.status = 'failed';
-        node.completedAt = now;
-        node.error = reason;
-        changed += 1;
-      }
+      if (node.status !== 'running' && node.status !== 'queued') continue;
+      const owner = node.owner;
+      const stale = scope === 'self'
+        ? owner?.pid === process.pid && owner?.host === host
+        : !owner || (owner.host === host && owner.pid !== process.pid && !isAlive(owner.pid));
+      if (!stale) continue;
+      node.status = 'error';
+      node.completedAt = now;
+      node.error = reason;
+      changed += 1;
     }
     if (changed > 0) this._saveSafe();
     return changed;
+  }
+}
+
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
   }
 }
 
@@ -143,8 +164,8 @@ export function getBoardStore(cwd) {
   return storeCache.get(cwd);
 }
 
-/** Sweep stale running/queued nodes for a workspace (idempotent). */
-export function sweepStaleRunning(cwd = process.cwd(), reason) {
+/** Sweep stale running/queued nodes for a workspace (idempotent); see BoardStore#sweepStaleRunning. */
+export function sweepStaleRunning(cwd = process.cwd(), reason, options) {
   const store = getBoardStore(cwd);
-  return store.sweepStaleRunning(reason);
+  return store.sweepStaleRunning(reason, options);
 }
