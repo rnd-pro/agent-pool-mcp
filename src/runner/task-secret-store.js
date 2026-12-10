@@ -25,9 +25,10 @@
  */
 
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+
+import { getPortalStatePath } from '../runtime/paths.js';
 
 const SECRET_BYTES = 32;
 // Entries older than this are swept on read so the map does not grow without
@@ -35,7 +36,6 @@ const SECRET_BYTES = 32;
 // can still connect; a generous TTL covers long-running agents.
 const DEFAULT_SECRET_TTL_MS = 24 * 60 * 60 * 1000;
 
-const DEFAULT_DIR = path.join(os.homedir(), '.agent-portal', 'agent-pool-ledger');
 
 function hashSecret(secret) {
   return crypto.createHash('sha256').update(String(secret)).digest('hex');
@@ -50,7 +50,7 @@ export class TaskSecretStore {
    * @param {number} [opts.ttlMs]
    */
   constructor(opts = {}) {
-    this._dir = opts.dir || process.env.AGENT_POOL_LEDGER_DIR || DEFAULT_DIR;
+    this._dir = opts.dir || process.env.AGENT_POOL_LEDGER_DIR || getPortalStatePath('agent-pool-ledger');
     this._path = path.join(this._dir, 'task-secrets.json');
     this._now = opts.now || (() => Date.now());
     this._ttlMs = Number.isFinite(opts.ttlMs) ? opts.ttlMs : DEFAULT_SECRET_TTL_MS;

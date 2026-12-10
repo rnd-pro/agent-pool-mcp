@@ -25,6 +25,8 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
+import { getPortalStatePath } from '../runtime/paths.js';
+
 const DEFAULT_LOCK_TIMEOUT_MS = 5000;    // give up acquiring → transient (re-enqueue)
 const DEFAULT_LOCK_MAX_HOLD_MS = 10000;  // a lock older than this is broken as stale
 const DEFAULT_RESERVATION_TTL_MS = 60000; // an unredeemed reservation is swept after this
@@ -501,7 +503,6 @@ export class SlotLedger {
 
 // ── Singleton (the one ledger shared by the server, the daemon, and tasks) ──
 
-const DEFAULT_LEDGER_DIR = path.join(os.homedir(), '.agent-portal', 'agent-pool-ledger');
 let _singleton = null;
 
 /**
@@ -513,7 +514,7 @@ let _singleton = null;
  */
 export function getSlotLedger(opts = {}) {
   if (!_singleton) {
-    let dir = opts.dir || process.env.AGENT_POOL_LEDGER_DIR || DEFAULT_LEDGER_DIR;
+    let dir = opts.dir || process.env.AGENT_POOL_LEDGER_DIR || getPortalStatePath('agent-pool-ledger');
     _singleton = new SlotLedger({ ...opts, dir });
   }
   return _singleton;

@@ -11,6 +11,8 @@ import { execFileSync, execSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 
+import { getPortalStatePath } from '../runtime/paths.js';
+
 /** @type {Map<number, {taskId: string, startTime: number, label: string}>} */
 const children = new Map();
 const DEFAULT_KILL_GRACE_MS = 500;
@@ -416,8 +418,7 @@ let cooldownsLoaded = false;
 
 function cooldownFile() {
   if (process.env.AGENT_POOL_COOLDOWN_FILE) return process.env.AGENT_POOL_COOLDOWN_FILE;
-  const home = process.env.AGENT_PORTAL_CONFIG_DIR || `${os.homedir()}/.agent-portal`;
-  return `${home}/rate-limit-cooldown.json`;
+  return getPortalStatePath('rate-limit-cooldown.json');
 }
 
 function maxCooldownMs() {

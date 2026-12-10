@@ -42,7 +42,7 @@ import { handleResolveContext } from './tools/context-resolver.js';
 import { buildResolvedContextPackage } from './tools/context-package.js';
 import { buildDelegatePrompt } from './tools/delegate-prompt.js';
 import { createToolRouter } from './tools/toolRouter.js';
-import { getGlobalConfigPath } from './runtime/paths.js';
+import { getPortalConfigPath } from './runtime/paths.js';
 
 import { getToolDefinitions } from './tool-definitions.js';
 
@@ -196,7 +196,7 @@ function discoverModels() {
   return new Promise((resolve) => {
     // 1. Try user config first
     try {
-      let configPath = getGlobalConfigPath('agent-portal.json');
+      let configPath = getPortalConfigPath();
       if (fs.existsSync(configPath)) {
         let config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
         let userModels = config.providerModels?.opencode;

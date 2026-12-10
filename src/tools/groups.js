@@ -7,7 +7,7 @@
  */
 
 import fs from 'node:fs';
-import { ensureDirFor, getGlobalConfigPath } from '../runtime/paths.js';
+import { ensureDirFor, getGlobalConfigPath, getPortalStatePath } from '../runtime/paths.js';
 
 const GROUPS_FILE = 'resource-groups.json';
 const GROUPS_STATE_FILE = 'resource-group-states.json';
@@ -19,7 +19,7 @@ const GROUPS_STATE_FILE = 'resource-group-states.json';
  * @returns {string}
  */
 function getGroupsStatePath(cwd) {
-  return getGlobalConfigPath(GROUPS_STATE_FILE);
+  return getPortalStatePath(GROUPS_STATE_FILE);
 }
 
 /**
