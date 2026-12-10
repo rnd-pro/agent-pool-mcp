@@ -4,9 +4,10 @@
  * home apart from the others and from the user's own interactive CLIs.
  *
  * AGENT_POOL_PROFILE_DIR=<root> points Claude Code (CLAUDE_CONFIG_DIR), Codex
- * (CODEX_HOME), Kimi Code (KIMI_CODE_HOME) and the portal state
- * (AGENT_PORTAL_CONFIG_DIR: board, slot ledger, cooldowns) at folders under
- * <root>. A variable already set explicitly wins. Credentials are never copied
+ * (CODEX_HOME) and Kimi Code (KIMI_CODE_HOME) at folders under <root>. A
+ * variable already set explicitly wins. Portal state (board, ledger,
+ * cooldowns) is not moved here: the Agent Portal process that hosts the pool
+ * reads the same state, so its host moves both together (AGENT_PORTAL_CONFIG_DIR). Credentials are never copied
  * between homes: each profile signs in to each CLI through that CLI's own
  * login, under the account the user chooses.
  *
@@ -21,7 +22,6 @@ export const PROFILE_HOMES = Object.freeze({
   claude: { variable: 'CLAUDE_CONFIG_DIR', folder: 'claude', login: 'claude  (then /login)' },
   codex: { variable: 'CODEX_HOME', folder: 'codex', login: 'codex login' },
   kimi: { variable: 'KIMI_CODE_HOME', folder: 'kimi', login: 'kimi login' },
-  portal: { variable: 'AGENT_PORTAL_CONFIG_DIR', folder: 'portal', login: null },
 });
 
 /**
