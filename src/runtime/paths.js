@@ -7,10 +7,17 @@ function portalHome(env = process.env) {
   return path.resolve(env.AGENT_PORTAL_CONFIG_DIR || path.join(os.homedir(), '.agent-portal'));
 }
 
+/**
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string}
+ */
+export function getPortalConfigPath(env = process.env) {
+  return path.resolve(env.PORTAL_CONFIG_PATH || path.join(portalHome(env), 'agent-portal.json'));
+}
+
 function readPortalConfig(env = process.env) {
-  let configPath = env.PORTAL_CONFIG_PATH || path.join(portalHome(env), 'agent-portal.json');
   try {
-    return JSON.parse(readFileSync(configPath, 'utf8'));
+    return JSON.parse(readFileSync(getPortalConfigPath(env), 'utf8'));
   } catch {
     return {};
   }

@@ -119,6 +119,8 @@ Claude Code tasks use `provider: "claude"` and require the `claude` CLI to be in
 
 OpenCode tasks use `provider: "opencode"`. Install and authenticate OpenCode separately, then connect DeepSeek with `/connect deepseek`. DeepSeek V4 models use OpenCode's native model ids, for example `deepseek/deepseek-v4-pro`.
 
+Model pools from a local model pool gateway appear as OpenCode models `model-pool/<virtual model>` (for example `model-pool/pool/free`) once the Agent Portal `model-pool` plugin has written `<settings dir>/model-pool/provider.json`. The runner declares the provider in its process-local OpenCode config with an `{env:...}` key reference, passes the tenant token only in the child environment, and runs OpenCode with `--standalone` so that config is used. A missing descriptor or token fails the task before OpenCode starts.
+
 Add to your IDE's MCP configuration:
 
 ```json
