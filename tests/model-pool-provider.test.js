@@ -193,6 +193,8 @@ fs.writeFileSync(process.env.RUN_RECORD, JSON.stringify({
   args,
   config: fs.readFileSync(process.env.OPENCODE_CONFIG, 'utf8'),
   tokenInEnv: process.env.MPG_TENANT_HARNESS_TOKEN === ${JSON.stringify(TOKEN)},
+  pwd: process.env.PWD,
+  cwd: process.cwd(),
 }));
 console.log(JSON.stringify({ type: 'text', text: 'pool answered', sessionID: 'ses-pool' }));
 `);
@@ -259,6 +261,7 @@ console.log(JSON.stringify({ type: 'text', text: 'pool answered', sessionID: 'se
       assert.ok(run.args.includes('--standalone'));
       assert.equal(run.args[run.args.indexOf('-m') + 1], 'model-pool/pool/free');
       assert.equal(run.tokenInEnv, true);
+      assert.equal(fs.realpathSync(run.pwd), run.cwd);
       assert.ok(!run.config.includes(TOKEN));
       let config = JSON.parse(run.config);
       assert.equal(config.provider['model-pool'].options.apiKey, '{env:MPG_TENANT_HARNESS_TOKEN}');

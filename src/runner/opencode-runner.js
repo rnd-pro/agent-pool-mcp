@@ -169,6 +169,8 @@ async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessi
         ...(portalUrl ? { PORTAL_MCP_URL: portalUrl } : {}),
         ...envOverrides,
         ...modelPool?.childEnv,
+        // A standalone run takes its project directory from PWD, which spawn() does not update with cwd.
+        ...(modelPool ? { PWD: effectiveCwd } : {}),
         // Set last and unconditionally: the freshly minted per-task secret, or
         // undefined to scrub any value inherited from the parent process so a
         // child can never impersonate the parent's verified slug.
