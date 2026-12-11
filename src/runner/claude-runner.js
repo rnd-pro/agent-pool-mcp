@@ -21,6 +21,11 @@ function permissionMode(approvalMode) {
   return 'bypassPermissions';
 }
 
+/** Prompts larger than this go through stdin instead of argv. */
+export const CLAUDE_ARGV_PROMPT_LIMIT = 64 * 1024;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const isUuid = (value) => typeof value === 'string' && UUID.test(value);
+
 const CLAUDE_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 
 function normalizeClaudeReasoningEffort(value) {
@@ -88,22 +93,27 @@ export function runClaudeStreaming({
   allowedTools,
   chat_id,
   taskSecret,
+  systemPrompt,
+  newSessionId = taskId,
 }) {
   return new Promise((resolve) => {
-    let finalPrompt = prompt;
+    // Team rules and the caller's system prompt go to Claude's system channel, not into the task text.
+    let systemParts = [];
     try {
       let teamRulesPath = join(process.env.PORTAL_CONFIG_DIR || join(homedir(), '.agent-portal'), 'context', 'team', 'team-rules.md');
       if (existsSync(teamRulesPath)) {
         let rules = readFileSync(teamRulesPath, 'utf8').trim();
-        if (rules) {
-          finalPrompt = `[GLOBAL TEAM CONTEXT AND RULES]\n${rules}\n[/GLOBAL TEAM CONTEXT AND RULES]\n\nTask:\n${prompt}`;
-        }
+        if (rules) systemParts.push(`[GLOBAL TEAM CONTEXT AND RULES]\n${rules}\n[/GLOBAL TEAM CONTEXT AND RULES]`);
       }
     } catch {
       // Team rules are optional.
     }
+    if (systemPrompt) systemParts.push(systemPrompt);
 
-    let args = ['-p', finalPrompt, '--output-format', 'stream-json', '--verbose', '--permission-mode', permissionMode(approvalMode)];
+    // A long prompt goes through stdin: argv is limited (ARG_MAX) and visible in the process table.
+    let viaStdin = Buffer.byteLength(prompt, 'utf8') > CLAUDE_ARGV_PROMPT_LIMIT;
+    let args = ['-p', ...(viaStdin ? [] : [prompt]), '--output-format', 'stream-json', '--verbose', '--permission-mode', permissionMode(approvalMode)];
+    if (systemParts.length > 0) args.push('--append-system-prompt', systemParts.join('\n\n'));
     let effectiveAllowedTools = normalizeAllowedTools(allowedTools);
     if (effectiveAllowedTools.length > 0) args.push('--allowedTools', ...effectiveAllowedTools);
 
@@ -111,7 +121,11 @@ export function runClaudeStreaming({
     if (effectiveModel) args.push('--model', effectiveModel);
     let effectiveReasoningEffort = normalizeClaudeReasoningEffort(reasoningEffort);
     if (effectiveReasoningEffort) args.push('--effort', effectiveReasoningEffort);
+    // A new session gets a known id up front (the task id when it is a UUID), so the caller can
+    // record and resume it even when the run dies before reporting one.
+    let presetSessionId = !sessionId && isUuid(newSessionId) ? newSessionId : null;
     if (sessionId) args.push('--resume', sessionId);
+    else if (presetSessionId) args.push('--session-id', presetSessionId);
     if (includeDirs?.length > 0) {
       for (let dir of includeDirs) args.push('--add-dir', dir);
     }
@@ -176,7 +190,7 @@ export function runClaudeStreaming({
       resolved = true;
       let responseText = extractResponseText(events);
       resolve({
-        sessionId: extractSessionId(events),
+        sessionId: extractSessionId(events) ?? presetSessionId,
         response: responseText || '[WAIT] Agent is still working (soft inactivity timeout reached). Partial results returned.',
         stats: extractStats(events),
         toolCalls: extractToolCalls(events),
@@ -270,7 +284,7 @@ export function runClaudeStreaming({
       }
 
       let result = {
-        sessionId: extractSessionId(events),
+        sessionId: extractSessionId(events) ?? presetSessionId,
         response: extractResponseText(events),
         stats: extractStats(events),
         toolCalls: extractToolCalls(events),
@@ -289,7 +303,8 @@ export function runClaudeStreaming({
       resolve(result);
     });
 
-    child.stdin.end();
+    if (viaStdin) child.stdin.end(prompt);
+    else child.stdin.end();
   });
 }
 

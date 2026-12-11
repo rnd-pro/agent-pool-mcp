@@ -21,6 +21,7 @@ import { buildSshSpawn } from '../runner/ssh.js';
 import { killGroup } from '../runner/process-manager.js';
 import { consumeSignals, deleteSignals } from './run-signals.js';
 import { createClaudeDirectEnv } from '../runner/provider-config.js';
+import { providerBinary } from '../runner/provider-registry.js';
 import { boundedProcessError } from '../runner/process-error.js';
 import { getProjectStatePath, getTeamMemoryPath } from '../runtime/paths.js';
 import { getSlotLedger } from '../runner/slot-ledger.js';
@@ -271,6 +272,24 @@ function executeSchedule(schedule) {
   mkdirSync(dir, { recursive: true });
 
   const provider = schedule.provider || DEFAULT_PROVIDER;
+  let binary;
+  try {
+    binary = providerBinary(provider);
+  } catch (error) {
+    // A stored schedule with an unknown provider never spawns a command of that name.
+    try {
+      writeFileSync(resultFile, JSON.stringify({
+        scheduleId: schedule.id,
+        provider,
+        executedAt: new Date(timestamp).toISOString(),
+        exitCode: null,
+        error: error.message,
+      }, null, 2));
+    } catch { /* ignore write errors */ }
+    updateSchedule(schedule.id, { lastRun: new Date().toISOString() });
+    console.error(`[scheduler] Refused: ${schedule.id}: ${error.message}`);
+    return;
+  }
   let prompt = schedule.prompt;
   if (schedule.skill) {
     // Skills are pre-provisioned, just pass as part of prompt
@@ -283,7 +302,7 @@ function executeSchedule(schedule) {
     serviceTier: schedule.serviceTier ?? schedule.service_tier,
   });
 
-  const child = spawn(provider, args, {
+  const child = spawn(binary, args, {
     cwd: schedule.cwd || cwd,
     env: createProviderEnv(provider, { ...process.env, TERM: 'dumb', CI: '1' }),
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -487,6 +506,22 @@ function spawnStep(stepDef, run, runId, bounceReason) {
   const skill = stepDef.skill || groupConfig.skill;
   const policy = groupConfig.policy; // currently policy only from group
   const provider = stepDef.provider || groupProfile.provider || groupConfig.provider || DEFAULT_PROVIDER;
+  // An unknown provider fails the step instead of spawning a command of that name.
+  let binary = null;
+  if (stepDef.type !== 'execution_node') {
+    try {
+      binary = providerBinary(provider);
+    } catch (error) {
+      const step = runCache.get(runId)?.steps[stepDef.name] ?? run.steps[stepDef.name];
+      if (step) {
+        step.exitCode = 127;
+        step.error = error.message;
+        persistRun(runId, runCache.get(runId) ?? run);
+      }
+      console.error(`[pipeline] Refused step "${stepDef.name}" (run: ${runId}): ${error.message}`);
+      return [];
+    }
+  }
   const runnerId = groupConfig.runner;
   const runner = runnerId ? getRunner(runnerId) : { type: 'local' };
   const isRemote = runner && runner.type === 'ssh';
@@ -568,12 +603,12 @@ function spawnStep(stepDef, run, runId, bounceReason) {
       };
       if (count > 1) spawnOpts.env.AGENT_INDEX = String(i);
     } else if (isRemote) {
-      const ssh = buildSshSpawn(runner, args, run.cwd || cwd, provider === 'antigravity' ? 'agy' : provider);
+      const ssh = buildSshSpawn(runner, args, run.cwd || cwd, binary);
       spawnCmd = ssh.command;
       spawnArgs = ssh.args;
       spawnOpts = { stdio: ['pipe', 'pipe', 'pipe'], detached: true };
     } else {
-      spawnCmd = provider === 'antigravity' ? 'agy' : provider;
+      spawnCmd = binary;
       spawnArgs = args;
       const currentDepth = parseInt(process.env.AGENT_POOL_DEPTH ?? '0');
       spawnOpts = {
@@ -726,7 +761,21 @@ function tickPipelines() {
       // ── Handle running steps: check if process died ──
       if (step.status === 'running') {
         const pids = step.pids?.length > 0 ? step.pids : (step.pid ? [step.pid] : []);
-        if (pids.length === 0) continue;
+        if (pids.length === 0) {
+          // Refused before spawn (unknown provider): fail the step and free its slot.
+          if (step.exitCode !== null && step.exitCode !== undefined && step.exitCode !== 0) {
+            step.status = 'failed';
+            step.completedAt = new Date().toISOString();
+            releaseStepSlot(getSlotLedger(), step.admissionId);
+            step.admissionId = null;
+            if (pipeline.onError === 'stop') {
+              run.status = 'failed';
+              run.completedAt = new Date().toISOString();
+            }
+            modified = true;
+          }
+          continue;
+        }
 
         let livingPids = 0;
         for (const pid of pids) if (isAlive(pid)) livingPids++;

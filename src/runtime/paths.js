@@ -3,8 +3,15 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-function portalHome(env = process.env) {
+// Settings (agent-portal.json, resource-groups.json) live in the config home; state (per-project files, the slot
+// ledger, cooldowns, group rotation) lives in the state home. A host running its own installation beside the
+// shared one (the desktop app) sets PORTAL_STATE_DIR and keeps reading the shared settings.
+function configHome(env = process.env) {
   return path.resolve(env.AGENT_PORTAL_CONFIG_DIR || path.join(os.homedir(), '.agent-portal'));
+}
+
+function stateHome(env = process.env) {
+  return path.resolve(env.PORTAL_STATE_DIR || configHome(env));
 }
 
 /**
@@ -12,10 +19,14 @@ function portalHome(env = process.env) {
  * @returns {string}
  */
 export function getPortalConfigPath(env = process.env) {
-  return path.resolve(env.PORTAL_CONFIG_PATH || path.join(portalHome(env), 'agent-portal.json'));
+  return path.resolve(env.PORTAL_CONFIG_PATH || path.join(configHome(env), 'agent-portal.json'));
 }
 
-function readPortalConfig(env = process.env) {
+/**
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {object}
+ */
+export function readPortalConfig(env = process.env) {
   try {
     return JSON.parse(readFileSync(getPortalConfigPath(env), 'utf8'));
   } catch {
@@ -77,11 +88,15 @@ function projectKey(cwd = process.cwd()) {
 }
 
 export function getGlobalConfigPath(...parts) {
-  return path.join(portalHome(), ...parts);
+  return path.join(configHome(), ...parts);
+}
+
+export function getPortalStatePath(...parts) {
+  return path.join(stateHome(), ...parts);
 }
 
 export function getProjectStateDir(cwd = process.cwd()) {
-  return path.join(portalHome(), 'projects', projectKey(cwd));
+  return path.join(stateHome(), 'projects', projectKey(cwd));
 }
 
 export function getProjectStatePath(cwd = process.cwd(), ...parts) {

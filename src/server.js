@@ -24,6 +24,7 @@ import { runKimiStreaming } from './runner/kimi-runner.js';
 import { loadConfig } from './runner/config.js';
 import { runHistoryCleanup } from './runner/history-cleanup.js';
 import { getSystemLoad, getRateLimitCooldown, recordRateLimitFromResult } from './runner/process-manager.js';
+import { VALID_PROVIDERS, isValidProvider, unknownProviderMessage } from './runner/provider-registry.js';
 import { getSlotLedger } from './runner/slot-ledger.js';
 import { getTaskSecretStore } from './runner/task-secret-store.js';
 import { createTask, completeTask, failTask, formatTaskResult, getActiveTasks, listAllTasks, listTaskState, cancelTask, finishTask, setNotifyCallback, pushTaskEvent } from './tools/results.js';
@@ -42,7 +43,7 @@ import { handleResolveContext } from './tools/context-resolver.js';
 import { buildResolvedContextPackage } from './tools/context-package.js';
 import { buildDelegatePrompt } from './tools/delegate-prompt.js';
 import { createToolRouter } from './tools/toolRouter.js';
-import { getGlobalConfigPath } from './runtime/paths.js';
+import { getPortalConfigPath } from './runtime/paths.js';
 
 import { getToolDefinitions } from './tool-definitions.js';
 
@@ -56,14 +57,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const defaultCwd = process.cwd();
 const DEFAULT_PROVIDER = 'codex';
 
-// Canonical provider allow-list. Anything else must be rejected before a slot,
-// board node or child process is created (see handleDelegate). `mock` is the
-// built-in no-spawn runner used by the test suite.
-export const VALID_PROVIDERS = new Set(['codex', 'antigravity', 'opencode', 'claude', 'kimi', 'mock']);
-
-export function isValidProvider(value) {
-  return VALID_PROVIDERS.has(String(value));
-}
+// Canonical provider allow-list (src/runner/provider-registry.js). Anything else
+// is rejected before a slot, board node or child process is created.
+export { VALID_PROVIDERS, isValidProvider };
 
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
@@ -214,7 +210,7 @@ function discoverModels() {
   return new Promise((resolve) => {
     // 1. Try user config first
     try {
-      let configPath = getGlobalConfigPath('agent-portal.json');
+      let configPath = getPortalConfigPath();
       if (fs.existsSync(configPath)) {
         let config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
         let userModels = config.providerModels?.opencode;
@@ -355,10 +351,13 @@ function selectStreamingRunner(provider, taskId) {
   if (provider === 'claude') return runClaudeStreaming;
   if (provider === 'kimi') return runKimiStreaming;
   if (provider === 'antigravity') return runAntigravityStreaming;
-  return runCodexStreaming;
+  throw new Error(`Unknown provider "${provider}": no runner`);
 }
 
 function providerRequirementError(provider) {
+  if (!isValidProvider(provider)) {
+    return { content: [{ type: 'text', text: unknownProviderMessage(provider, 'run profile') }], isError: true };
+  }
   if (isDepthExceeded() && provider === 'antigravity') return DEPTH_EXCEEDED_ERROR;
   if (provider === 'antigravity' && !checkAntigravity()) return ANTIGRAVITY_REQUIRED_ERROR;
   if (provider === 'opencode' && !checkOpencode()) {
@@ -814,13 +813,15 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     };
   }
 
-  // Pre-dispatch guard: honour an active 429/rate-limit cooldown.
-  const cooldown = getRateLimitCooldown();
+  // Pre-dispatch guard: honour an active 429/rate-limit cooldown of the named
+  // provider. Group profiles are checked per attempt (a cooling provider falls
+  // back to the next profile).
+  const cooldown = args.provider ? getRateLimitCooldown(args.provider) : { active: false };
   if (cooldown.active) {
     return {
       content: [{
         type: 'text',
-        text: `⏸️ Provider cooldown active until ${new Date(cooldown.until).toISOString()} after a 429/rate-limit response. Task not started.`,
+        text: `⏸️ Provider ${cooldown.provider === '*' ? 'cooldown' : `"${cooldown.provider}" cooldown`} active until ${new Date(cooldown.until).toISOString()} after a 429/rate-limit response. Task not started.`,
       }],
       isError: true,
     };
@@ -852,14 +853,15 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     };
   }
 
-  // Resource-aware admission: fail closed when the host is under pressure
-  // instead of piling on another expensive child process.
-  const admissionLoad = getSystemLoad();
-  if (admissionLoad?.capacity?.state === 'busy') {
+  // Resource-aware admission: fail closed only when the host is constrained
+  // (no memory headroom, or 1m load >= 1.5 per CPU). `busy` (load >= 1 or other
+  // agents running) only warns. AGENT_POOL_ADMISSION=off disables the gate.
+  const admissionLoad = process.env.AGENT_POOL_ADMISSION === 'off' ? null : getSystemLoad();
+  if (admissionLoad?.capacity?.state === 'constrained') {
     return {
       content: [{
         type: 'text',
-        text: `⏸️ Host is busy (${admissionLoad.capacity.reason || 'resource pressure'}). Recommended parallel tasks: ${admissionLoad.capacity.recommendedMaxParallelTasks}. Task not started.`,
+        text: `⏸️ Host is constrained (${admissionLoad.capacity.reason || 'resource pressure'}). Recommended parallel tasks: ${admissionLoad.capacity.recommendedMaxParallelTasks}. Task not started.`,
       }],
       isError: true,
     };
@@ -923,8 +925,8 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
   const providerSources = [
     ['resource_group', resourceGroup?.provider],
     ['agent', agentDef?.provider],
-    ...(Array.isArray(resourceGroup?.providers)
-      ? resourceGroup.providers.map((value, index) => [`resource_group.providers[${index}]`, value])
+    ...(Array.isArray(resourceGroup?.profiles)
+      ? resourceGroup.profiles.map((profile, index) => [`resource_group.profiles[${index}].provider`, profile?.provider])
       : []),
   ];
   for (const [source, value] of providerSources) {
@@ -1189,10 +1191,13 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     for (let index = 0; index < runtimeProfiles.length; index++) {
       let profile = resolveRunProfile(runtimeProfiles[index], resourceGroup, agentDef);
       let requirementError = providerRequirementError(profile.provider);
+      let cooling = getRateLimitCooldown(profile.provider);
       let result;
 
       if (requirementError) {
         result = makeProviderFailureResult(errorResponseText(requirementError));
+      } else if (cooling.active) {
+        result = makeProviderFailureResult(`provider ${profile.provider} cooling down after a rate limit until ${new Date(cooling.until).toISOString()}`);
       } else {
         let runFn = selectStreamingRunner(profile.provider, taskId);
         let attemptOpts = {
@@ -1202,6 +1207,8 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
           serviceTier: profile.serviceTier,
           allowedTools: mergeStringLists(args.allowedTools, args.allowed_tools, profile.allowedTools, taskOpts.allowedTools),
           sessionId: index > 0 && profile.provider !== provider ? undefined : taskOpts.sessionId,
+          // The first attempt's native session id is the task id; a retry needs a fresh one.
+          newSessionId: index === 0 ? taskId : randomUUID(),
         };
         try {
           result = await runFn(attemptOpts);
@@ -1211,6 +1218,8 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
         }
       }
 
+      // A failed attempt that reports a rate limit opens a cooldown for its provider only.
+      if (!cooling.active) recordRateLimitFromResult(result, profile.provider);
       lastResult = result;
       if (!isFailedRunResult(result) || index >= runtimeProfiles.length - 1) {
         return result;
@@ -1233,9 +1242,6 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
 
   runWithProfileFallback()
     .then((result) => {
-      // Persist a bounded cooldown when a run reports a rate limit, so the next
-      // dispatch fails closed instead of retrying immediately.
-      recordRateLimitFromResult(result);
       if (isFailedRunResult(result)) {
         failTask(taskId, resultFailureReason(result), result);
         return;
@@ -1395,6 +1401,9 @@ function handleScheduleTask(args = {}) {
   }
 
   const cwd = args.cwd ?? defaultCwd;
+  if (args.provider && !isValidProvider(args.provider)) {
+    return { content: [{ type: 'text', text: unknownProviderMessage(args.provider, 'schedule_task') }], isError: true };
+  }
   try {
     let provider = args.provider || DEFAULT_PROVIDER;
     const result = addSchedule(cwd, {
@@ -1496,6 +1505,10 @@ function handleGetScheduledResults(args) {
  */
 function handleCreatePipeline(args) {
   const cwd = args.cwd ?? defaultCwd;
+  let badStep = args.steps.findIndex(step => step.provider && !isValidProvider(step.provider));
+  if (badStep >= 0) {
+    return { content: [{ type: 'text', text: unknownProviderMessage(args.steps[badStep].provider, `create_pipeline steps[${badStep}]`) }], isError: true };
+  }
   let steps = args.steps.map(step => {
     let provider = step.provider || DEFAULT_PROVIDER;
     return {
