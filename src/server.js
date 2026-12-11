@@ -17,6 +17,7 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import { runAntigravityStreaming, listAntigravitySessions } from './runner/antigravity-runner.js';
 import { runOpencodeStreaming } from './runner/opencode-runner.js';
+import { modelPoolModelIds } from './runner/model-pool-provider.js';
 import { runCodexStreaming } from './runner/codex-runner.js';
 import { runClaudeStreaming } from './runner/claude-runner.js';
 import { runKimiStreaming } from './runner/kimi-runner.js';
@@ -190,6 +191,19 @@ function checkKimi() {
 // ─── Dynamic model discovery (cached) ────────────────────────
 
 let _cachedModels = [];
+
+/**
+ * Discovered OpenCode models plus the model pool's virtual models, read live because the portal plugin
+ * writes its descriptor after this server may have started.
+ * @returns {Array<string|{ id: string }>}
+ */
+function knownOpenCodeModels() {
+  let ids = new Set(_cachedModels.map(model => typeof model === 'string' ? model : model?.id));
+  return [
+    ..._cachedModels,
+    ...modelPoolModelIds().filter(id => !ids.has(id)),
+  ];
+}
 
 /**
  * Discover available models from OpenCode CLI + user config.
@@ -631,7 +645,7 @@ export function createServer() {
   });
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: getToolDefinitions({ openCodeModels: _cachedModels }),
+    tools: getToolDefinitions({ openCodeModels: knownOpenCodeModels() }),
   }));
 
   server.setRequestHandler(CallToolRequestSchema, createToolRouter({
@@ -1050,7 +1064,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
 
   const runtimeProfiles = buildRuntimeFallbackProfiles(args, resourceGroup, resourceProfile);
   if (_cachedModels.length > 0) {
-    const knownIds = _cachedModels
+    const knownIds = knownOpenCodeModels()
       .map(model => typeof model === 'string' ? model : model?.id)
       .filter(Boolean);
     const unknownProfile = runtimeProfiles

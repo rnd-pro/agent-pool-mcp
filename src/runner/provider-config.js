@@ -87,19 +87,23 @@ export function createProviderRuntimeEnv(baseEnv = process.env) {
  * portal can verify the agent's identity; absent it, no headers are written and
  * the connection resolves to the anonymous read-only principal.
  *
- * @param {string} portalUrl - Portal MCP URL
+ * @param {string|null} portalUrl - Portal MCP URL; the MCP entry is written only when set
  * @param {string} [taskSecret] - Per-task secret for verified identity
  * @param {object} [options]
  * @param {string} [options.model] - Exact OpenCode provider/model identifier
  * @param {boolean} [options.modelCatalogOverride=false] - Declare the exact model in the process-local OpenCode catalog
+ * @param {Record<string, object>} [options.providers] - Complete OpenCode provider entries to declare (no key values)
  * @returns {{ envOverrides: object, tmpDir: string }}
  */
 export function createOpenCodeEnv(portalUrl, taskSecret, options = {}) {
   let tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-hub-'));
   let configPath = path.join(tmpDir, 'opencode.json');
+  /** @type {Record<string, any>} */
   let config = {
     $schema: 'https://opencode.ai/config.json',
-    mcp: {
+  };
+  if (portalUrl) {
+    config.mcp = {
       'agent-portal': {
         type: 'remote',
         url: portalUrl,
@@ -107,8 +111,13 @@ export function createOpenCodeEnv(portalUrl, taskSecret, options = {}) {
         oauth: false,
         ...(taskSecret ? { headers: { [TASK_SECRET_HEADER]: taskSecret } } : {}),
       },
-    },
-  };
+    };
+  }
+  if (options.providers) {
+    config.provider = {
+      ...options.providers,
+    };
+  }
 
   if (options.modelCatalogOverride === true) {
     let model = typeof options.model === 'string' ? options.model.trim() : '';
@@ -121,13 +130,16 @@ export function createOpenCodeEnv(portalUrl, taskSecret, options = {}) {
       fs.rmSync(tmpDir, { recursive: true, force: true });
       throw new Error(`Invalid OpenCode model catalog override: ${model || '(empty)'}`);
     }
-    config.provider = {
-      [providerId]: {
-        models: {
-          [providerModelId]: { name: providerModelId },
+    if (!config.provider?.[providerId]) {
+      config.provider = {
+        ...config.provider,
+        [providerId]: {
+          models: {
+            [providerModelId]: { name: providerModelId },
+          },
         },
-      },
-    };
+      };
+    }
   }
 
   fs.writeFileSync(configPath, JSON.stringify(config, null, 2));

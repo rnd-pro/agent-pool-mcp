@@ -8,6 +8,7 @@ import { setTaskPid, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../
 import { loadConfig } from './config.js';
 import { createProcessWatchdog } from './timeout-manager.js';
 import { createOpenCodeEnv, cleanupTmpConfig, createProviderRuntimeEnv } from './provider-config.js';
+import { isModelPoolModel, prepareModelPoolRun } from './model-pool-provider.js';
 import { resolvePortalUrl } from './url-resolver.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
 
@@ -89,7 +90,17 @@ export async function runOpencodeStreaming(options) {
 
 async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessionId, taskId, skill, groupConfig, chat_id, taskSecret }) {
   return new Promise((resolve, reject) => {
+    let modelPool = isModelPoolModel(model) ? prepareModelPoolRun(model) : null;
+    if (modelPool?.error) {
+      reject(new Error(modelPool.error));
+      return;
+    }
+
     let args = ['run', '--format', 'json'];
+    // A process-local provider is only read by a standalone run; the shared background service ignores it.
+    if (modelPool) {
+      args.push('--standalone');
+    }
 
     if (model) {
       args.push('-m', model);
@@ -136,10 +147,11 @@ async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessi
     }
     let envOverrides = {};
     let hubTmpDir = null;
-    if (portalUrl) {
+    if (portalUrl || modelPool) {
       let hub = createOpenCodeEnv(portalUrl, taskSecret, {
         model,
         modelCatalogOverride: groupConfig?.opencode_catalog_override === true,
+        providers: modelPool?.provider,
       });
       hubTmpDir = hub.tmpDir;
       envOverrides = hub.envOverrides;
@@ -156,6 +168,7 @@ async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessi
         AGENT_POOL_DEPTH: String(currentDepth + 1),
         ...(portalUrl ? { PORTAL_MCP_URL: portalUrl } : {}),
         ...envOverrides,
+        ...modelPool?.childEnv,
         // Set last and unconditionally: the freshly minted per-task secret, or
         // undefined to scrub any value inherited from the parent process so a
         // child can never impersonate the parent's verified slug.
