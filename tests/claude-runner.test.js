@@ -237,6 +237,45 @@ for (const event of events) console.log(JSON.stringify(event));
     assert.equal(args[args.indexOf('--effort') + 1], 'max');
   });
 
+  it('limits a portal run to the portal MCP hub', async () => {
+    let argsFile = path.join(tmpDir, 'args-hub.json');
+    process.env.CLAUDE_RUNNER_ARGS_FILE = argsFile;
+    let oldPortalMcpUrl = process.env.PORTAL_MCP_URL;
+    process.env.PORTAL_MCP_URL = 'http://portal.test/mcp';
+    try {
+      let { runClaudeStreaming } = await import('../src/runner/claude-runner.js');
+      await runClaudeStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+    } finally {
+      if (oldPortalMcpUrl === undefined) delete process.env.PORTAL_MCP_URL;
+      else process.env.PORTAL_MCP_URL = oldPortalMcpUrl;
+    }
+
+    let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
+    assert.ok(args.includes('--mcp-config'));
+    assert.ok(args.includes('--strict-mcp-config'));
+  });
+
+  it('keeps the profile MCP servers out of a portal run without a reachable hub', async () => {
+    let argsFile = path.join(tmpDir, 'args-portal.json');
+    process.env.CLAUDE_RUNNER_ARGS_FILE = argsFile;
+    let oldPortalMode = process.env.PORTAL_MODE;
+    let oldPortalMcpUrl = process.env.PORTAL_MCP_URL;
+    process.env.PORTAL_MODE = 'standalone';
+    process.env.PORTAL_MCP_URL = '';
+    try {
+      let { runClaudeStreaming } = await import('../src/runner/claude-runner.js');
+      await runClaudeStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+    } finally {
+      if (oldPortalMode === undefined) delete process.env.PORTAL_MODE;
+      else process.env.PORTAL_MODE = oldPortalMode;
+      if (oldPortalMcpUrl === undefined) delete process.env.PORTAL_MCP_URL;
+      else process.env.PORTAL_MCP_URL = oldPortalMcpUrl;
+    }
+
+    let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
+    assert.ok(args.includes('--strict-mcp-config'));
+  });
+
   it('does not inherit Anthropic proxy or API env into direct Claude runs', async () => {
     let envFile = path.join(tmpDir, 'env-direct.json');
     process.env.CLAUDE_RUNNER_ENV_FILE = envFile;

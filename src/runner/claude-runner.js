@@ -141,6 +141,10 @@ export function runClaudeStreaming({
       hubTmpDir = hub.tmpDir;
       args.push('--mcp-config', hub.configPath);
     }
+    // A run started by a portal (PORTAL_MODE, set by the portal backend) or given its hub sees only the
+    // MCP servers the portal configures: the hub, or none when it is unreachable. The profile's own
+    // servers (plugin servers, connectors and their stored credentials) stay out.
+    if (portalUrl || process.env.PORTAL_MODE) args.push('--strict-mcp-config');
 
     let config = loadConfig();
     let effectiveTimeout = timeout ?? config.limits.timeout;
