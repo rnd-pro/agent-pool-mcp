@@ -33,6 +33,14 @@ const DELEGATE_CONTEXT_PROPERTIES = {
     type: 'object',
     description: 'Portal-provided compact project-graph focus context for files[], including symbols, imports, dependencies, and web component summaries when present. Usually injected automatically; direct callers should prefer files[].',
   },
+  team_instructions: {
+    type: 'string',
+    description: 'Durable team instructions the Portal resolved from Team Memory for this run. Without them the local context/team/team-rules.md applies, marked as a local fallback.',
+  },
+  run_context: {
+    type: 'string',
+    description: 'Run context the Portal rebuilt for this run (roles, project, permissions, focus, task, acceptance, skills). Claude Code receives it and the team instructions on the system channel of every invocation, a resumed session included.',
+  },
 };
 
 const DELEGATE_ADMISSION_PROPERTY = {

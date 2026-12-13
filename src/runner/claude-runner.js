@@ -1,7 +1,4 @@
 import { spawn } from 'node:child_process';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { existsSync, readFileSync } from 'node:fs';
 import { trackChild, untrackChild } from './process-manager.js';
 import { setTaskPid, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
 import { loadConfig } from './config.js';
@@ -17,6 +14,7 @@ import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { extractClaudeResponseText, extractClaudeStats } from './claude-usage.js';
 import { readSessionTotals, writeSessionTotals } from './claude-session-usage.js';
 import { claudeRunControls, claudeRunGuard, countGuardRefusals } from './claude-run-guard.js';
+import { instructionParts } from './team-instructions.js';
 import { killGroup } from './process-manager.js';
 import { claudeRunObservation, loginViolation, recordProviderObservation } from './provider-availability.js';
 
@@ -99,6 +97,8 @@ export function runClaudeStreaming({
   chat_id,
   taskSecret,
   systemPrompt,
+  teamInstructions: teamInstructionsText = null,
+  runContext = null,
   newSessionId = taskId,
   stage = null,
   hardTimeoutSeconds = null,
@@ -108,16 +108,12 @@ export function runClaudeStreaming({
 }) {
   return new Promise((resolve) => {
     // Team rules and the caller's system prompt go to Claude's system channel, not into the task text.
-    let systemParts = [];
-    try {
-      let teamRulesPath = join(process.env.PORTAL_CONFIG_DIR || join(homedir(), '.agent-portal'), 'context', 'team', 'team-rules.md');
-      if (existsSync(teamRulesPath)) {
-        let rules = readFileSync(teamRulesPath, 'utf8').trim();
-        if (rules) systemParts.push(`[GLOBAL TEAM CONTEXT AND RULES]\n${rules}\n[/GLOBAL TEAM CONTEXT AND RULES]`);
-      }
-    } catch {
-      // Team rules are optional.
-    }
+    // The system channel is sent again with every invocation, a resumed session included, and never becomes
+    // part of the session history: the current instructions and run context always apply, earlier ones do not.
+    let systemParts = instructionParts({
+      teamInstructions: teamInstructionsText,
+      runContext,
+    });
     if (systemPrompt) systemParts.push(systemPrompt);
 
     // A long prompt goes through stdin: argv is limited (ARG_MAX) and visible in the process table.

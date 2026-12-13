@@ -1,7 +1,4 @@
 import { spawn } from 'node:child_process';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { existsSync, readFileSync } from 'node:fs';
 import { killGroup, trackChild, untrackChild } from './process-manager.js';
 import { setTaskPid, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
 import { loadConfig } from './config.js';
@@ -9,6 +6,7 @@ import { createProcessWatchdog } from './timeout-manager.js';
 import { createProviderRuntimeEnv } from './provider-config.js';
 import { resolvePortalUrl } from './url-resolver.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
+import { withTeamInstructions } from './team-instructions.js';
 
 function normalizeCodexEvent(ev) {
   if (ev.type === 'item.completed' && ev.item) {
@@ -128,7 +126,7 @@ function isMissingRolloutError(errors) {
   return errors.some(error => /thread\/resume failed: no rollout found|no rollout found for thread id/i.test(String(error)));
 }
 
-export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, serviceTier, approvalMode, timeout, sessionId, taskId, chat_id, taskSecret, resumeFallbackAttempted = false }) {
+export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, serviceTier, approvalMode, timeout, sessionId, taskId, chat_id, taskSecret, teamInstructions = null, runContext = null, resumeFallbackAttempted = false }) {
   return new Promise((resolve, reject) => {
     let normalizedReasoningEffort;
     let normalizedServiceTier;
@@ -140,18 +138,10 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
       return;
     }
 
-    let finalPrompt = prompt;
-    try {
-      let teamRulesPath = join(process.env.PORTAL_CONFIG_DIR || join(homedir(), '.agent-portal'), 'context', 'team', 'team-rules.md');
-      if (existsSync(teamRulesPath)) {
-        let rules = readFileSync(teamRulesPath, 'utf8').trim();
-        if (rules) {
-          finalPrompt = `[GLOBAL TEAM CONTEXT AND RULES]\n${rules}\n[/GLOBAL TEAM CONTEXT AND RULES]\n\nTask:\n${prompt}`;
-        }
-      }
-    } catch {
-      // Team rules are optional.
-    }
+    let finalPrompt = withTeamInstructions(prompt, {
+      teamInstructions,
+      runContext,
+    });
 
     let args = sessionId
       ? [...CODEX_HEADLESS_APPROVAL_ARGS, 'exec', 'resume', '--json']
@@ -408,6 +398,8 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
           sessionId: null,
           taskId,
           chat_id,
+          teamInstructions,
+          runContext,
           resumeFallbackAttempted: true,
         }).then(resolve);
         return;

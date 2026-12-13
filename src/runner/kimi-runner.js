@@ -1,8 +1,6 @@
 import { spawn } from 'node:child_process';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { existsSync, readFileSync } from 'node:fs';
 import { trackChild, untrackChild } from './process-manager.js';
+import { withTeamInstructions } from './team-instructions.js';
 import { setTaskPid, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
 import { loadConfig } from './config.js';
 import { createProcessWatchdog } from './timeout-manager.js';
@@ -83,20 +81,14 @@ export function runKimiStreaming({
   taskId,
   chat_id,
   taskSecret,
+  teamInstructions = null,
+  runContext = null,
 }) {
   return new Promise((resolve) => {
-    let finalPrompt = prompt;
-    try {
-      let teamRulesPath = join(process.env.PORTAL_CONFIG_DIR || join(homedir(), '.agent-portal'), 'context', 'team', 'team-rules.md');
-      if (existsSync(teamRulesPath)) {
-        let rules = readFileSync(teamRulesPath, 'utf8').trim();
-        if (rules) {
-          finalPrompt = `[GLOBAL TEAM CONTEXT AND RULES]\n${rules}\n[/GLOBAL TEAM CONTEXT AND RULES]\n\nTask:\n${prompt}`;
-        }
-      }
-    } catch {
-      // Team rules are optional.
-    }
+    let finalPrompt = withTeamInstructions(prompt, {
+      teamInstructions,
+      runContext,
+    });
 
     // Kimi Code 0.27: -p cannot combine with --yolo/--plan/--auto and there is
     // no --permission-mode flag, so approvalMode is accepted for interface

@@ -1,7 +1,4 @@
 import { spawn } from 'node:child_process';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { existsSync, readFileSync } from 'node:fs';
 import { trackChild, killGroup, untrackChild } from './process-manager.js';
 import { getRunner, loadConfig } from './config.js';
 import { buildSshSpawn, parseRemotePid } from './ssh.js';
@@ -10,23 +7,12 @@ import { createProcessWatchdog } from './timeout-manager.js';
 import { createAntigravityEnv, cleanupTmpConfig, createProviderRuntimeEnv } from './provider-config.js';
 import { resolvePortalUrl } from './url-resolver.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
+import { withTeamInstructions } from './team-instructions.js';
 
 const ANTIGRAVITY_BINARY = 'agy';
 const DEFAULT_APPROVAL_MODE = 'yolo';
 
 export { DEFAULT_APPROVAL_MODE };
-
-function withGlobalTeamRules(prompt) {
-  try {
-    let teamRulesPath = join(process.env.PORTAL_CONFIG_DIR || join(homedir(), '.agent-portal'), 'context', 'team', 'team-rules.md');
-    if (!existsSync(teamRulesPath)) return prompt;
-    let rules = readFileSync(teamRulesPath, 'utf8').trim();
-    if (!rules) return prompt;
-    return `[GLOBAL TEAM CONTEXT AND RULES]\n${rules}\n[/GLOBAL TEAM CONTEXT AND RULES]\n\nTask:\n${prompt}`;
-  } catch {
-    return prompt;
-  }
-}
 
 function withExecutionNotes(prompt, policy, includeDirs) {
   let notes = [];
@@ -38,8 +24,11 @@ function withExecutionNotes(prompt, policy, includeDirs) {
   return `[AGENT POOL EXECUTION NOTES]\n${notes.join('\n')}\n[/AGENT POOL EXECUTION NOTES]\n\n${prompt}`;
 }
 
-function buildAntigravityArgs({ prompt, cwd, model, approvalMode, sessionId, policy, includeDirs }) {
-  let finalPrompt = withExecutionNotes(withGlobalTeamRules(prompt), policy, includeDirs);
+function buildAntigravityArgs({ prompt, cwd, model, approvalMode, sessionId, policy, includeDirs, teamInstructions, runContext }) {
+  let finalPrompt = withExecutionNotes(withTeamInstructions(prompt, {
+    teamInstructions,
+    runContext,
+  }), policy, includeDirs);
   let args = [];
   if (sessionId) args.push('--conversation', sessionId);
   args.push('-p', finalPrompt);
@@ -120,12 +109,12 @@ function buildRunResult({ events, plainText, stderrData, code, sessionId, softTi
   };
 }
 
-export function runAntigravityStreaming({ prompt, cwd, model, approvalMode, timeout, sessionId, taskId, runner: runnerId, policy, includeDirs, chat_id, taskSecret }) {
+export function runAntigravityStreaming({ prompt, cwd, model, approvalMode, timeout, sessionId, taskId, runner: runnerId, policy, includeDirs, chat_id, taskSecret, teamInstructions = null, runContext = null }) {
   return new Promise((resolve) => {
     let runner = getRunner(runnerId);
     let isRemote = runner.type === 'ssh';
     let effectiveCwd = cwd ?? process.cwd();
-    let args = buildAntigravityArgs({ prompt, cwd: isRemote ? null : effectiveCwd, model, approvalMode, sessionId, policy, includeDirs });
+    let args = buildAntigravityArgs({ prompt, cwd: isRemote ? null : effectiveCwd, model, approvalMode, sessionId, policy, includeDirs, teamInstructions, runContext });
 
     let config = loadConfig();
     let effectiveTimeout = timeout ?? config.limits.timeout;

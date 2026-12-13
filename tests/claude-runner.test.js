@@ -173,9 +173,39 @@ for (const event of events) console.log(JSON.stringify(event));
     assert.equal(args[1], 'hello', 'the task text stays as it was given');
     let system = args[args.indexOf('--append-system-prompt') + 1];
     assert.match(system, /Use semicolons\./);
+    assert.match(system, /LOCAL FALLBACK, not from Team Memory/, 'the local rules file is marked as a fallback');
     assert.match(system, /You are the reviewer\./);
     assert.equal(args[args.indexOf('--session-id') + 1], taskId);
     assert.equal(args.includes('--resume'), false);
+  });
+
+  it('uses the Team Memory instructions and the run context of every invocation, a resume included, instead of the local file', async () => {
+    let argsFile = path.join(tmpDir, 'args.json');
+    process.env.CLAUDE_RUNNER_ARGS_FILE = argsFile;
+    fs.mkdirSync(path.join(tmpDir, 'context', 'team'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'context', 'team', 'team-rules.md'), 'Local rule.');
+    let { runClaudeStreaming } = await import('../src/runner/claude-runner.js');
+    for (let [sessionId, revision] of [
+      [null, 'r1'],
+      ['session-test', 'r2'],
+    ]) {
+      await runClaudeStreaming({
+        prompt: 'next step',
+        cwd: tmpDir,
+        timeout: 5,
+        sessionId,
+        taskId: '3f0c8a52-1c3d-4e5f-9a7b-0c1d2e3f4a5b',
+        teamInstructions: '[TEAM MEMORY contexts/global/core.md rev 7] Core rules.',
+        runContext: `[RUN CONTEXT ${revision}] stage execute`,
+      });
+      let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
+      let system = args[args.indexOf('--append-system-prompt') + 1];
+      assert.match(system, /Core rules\./);
+      assert.match(system, new RegExp(`RUN CONTEXT ${revision}`));
+      assert.doesNotMatch(system, /Local rule\.|LOCAL FALLBACK/);
+      assert.equal(args.includes('--resume'), Boolean(sessionId));
+      assert.ok(!args[1].includes('RUN CONTEXT'), 'the run context stays out of the session history');
+    }
   });
 
   it('resumes instead of presetting a session id, and sends a long prompt through stdin', async () => {

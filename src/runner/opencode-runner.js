@@ -1,8 +1,5 @@
 
 import { spawn } from 'node:child_process';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { existsSync, readFileSync } from 'node:fs';
 import { trackChild, killGroup, untrackChild } from './process-manager.js';
 import { setTaskPid, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
 import { loadConfig } from './config.js';
@@ -10,6 +7,7 @@ import { createProcessWatchdog } from './timeout-manager.js';
 import { createOpenCodeEnv, cleanupTmpConfig, createProviderRuntimeEnv } from './provider-config.js';
 import { isModelPoolModel, prepareModelPoolRun } from './model-pool-provider.js';
 import { resolvePortalUrl } from './url-resolver.js';
+import { withTeamInstructions } from './team-instructions.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
 
 function extractEventErrorMessage(ev) {
@@ -88,7 +86,7 @@ export async function runOpencodeStreaming(options) {
   return runOpencodeStreamingInternal(options);
 }
 
-async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessionId, taskId, skill, groupConfig, chat_id, taskSecret }) {
+async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessionId, taskId, skill, groupConfig, chat_id, taskSecret, teamInstructions = null, runContext = null }) {
   return new Promise((resolve, reject) => {
     let modelPool = isModelPoolModel(model) ? prepareModelPoolRun(model) : null;
     if (modelPool?.error) {
@@ -119,18 +117,10 @@ async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessi
     let titleString = titleParts.length > 0 ? `${titleParts.join(' ')} Agent Task` : 'Agent Task';
     args.push('--title', titleString);
 
-    let finalPrompt = prompt;
-    try {
-      let teamRulesPath = join(process.env.PORTAL_CONFIG_DIR || join(homedir(), '.agent-portal'), 'context', 'team', 'team-rules.md');
-      if (existsSync(teamRulesPath)) {
-        let rules = readFileSync(teamRulesPath, 'utf8').trim();
-        if (rules) {
-          finalPrompt = `[GLOBAL TEAM CONTEXT AND RULES]\n${rules}\n[/GLOBAL TEAM CONTEXT AND RULES]\n\nTask:\n${prompt}`;
-        }
-      }
-    } catch (e) {
-      // Ignore if team rules file doesn't exist or isn't readable
-    }
+    let finalPrompt = withTeamInstructions(prompt, {
+      teamInstructions,
+      runContext,
+    });
 
     args.push(finalPrompt);
 

@@ -1,0 +1,94 @@
+/**
+ * Durable team instructions and the run context of one run, for every runner.
+ *
+ * Team Memory owns durable instructions: the Portal resolves them from its Team Memory sources and passes
+ * them with the delegation (`team_instructions`), together with the run context it rebuilt for this run
+ * (`run_context`: roles, project, permissions, task, skills). Only when a caller passes no instructions
+ * (a pool-direct path, or a Portal without Team Memory) does the local `context/team/team-rules.md` of the
+ * Portal config dir apply, marked as a local fallback so nobody mistakes it for Team Memory.
+ *
+ * @module agent-pool/runner/team-instructions
+ */
+
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+
+import { getGlobalConfigPath } from '../runtime/paths.js';
+
+export const LOCAL_FALLBACK_MARK = '[LOCAL FALLBACK, not from Team Memory]';
+
+/**
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string}
+ */
+export function localTeamRulesPath(env = process.env) {
+  return path.join(env.PORTAL_CONFIG_DIR || getGlobalConfigPath(), 'context', 'team', 'team-rules.md');
+}
+
+/**
+ * The team instructions of a run and where they came from.
+ *
+ * @param {string|null|undefined} provided instructions the Portal resolved from Team Memory
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {{text: string, source: 'team-memory'|'local-fallback'|'none', path: string|null}}
+ */
+export function teamInstructions(provided, env = process.env) {
+  if (typeof provided === 'string' && provided.trim()) {
+    return {
+      text: provided.trim(),
+      source: 'team-memory',
+      path: null,
+    };
+  }
+  let filePath = localTeamRulesPath(env);
+  let rules = '';
+  try {
+    if (existsSync(filePath)) rules = readFileSync(filePath, 'utf8').trim();
+  } catch {
+    rules = '';
+  }
+  if (!rules) {
+    return {
+      text: '',
+      source: 'none',
+      path: null,
+    };
+  }
+  return {
+    text: [
+      '[GLOBAL TEAM CONTEXT AND RULES]',
+      `${LOCAL_FALLBACK_MARK} ${filePath}. Durable instructions belong in Team Memory; this local copy applies only because no Team Memory instructions were passed for this run.`,
+      rules,
+      '[/GLOBAL TEAM CONTEXT AND RULES]',
+    ].join('\n'),
+    source: 'local-fallback',
+    path: filePath,
+  };
+}
+
+/**
+ * The instruction parts every runner puts before the task: team instructions, then the run context.
+ *
+ * @param {object} options
+ * @param {string|null} [options.teamInstructions]
+ * @param {string|null} [options.runContext]
+ * @returns {string[]}
+ */
+export function instructionParts({ teamInstructions: provided = null, runContext = null } = {}) {
+  return [
+    teamInstructions(provided).text,
+    typeof runContext === 'string' ? runContext.trim() : '',
+  ].filter(Boolean);
+}
+
+/**
+ * The prompt of a runner without a system channel: the instruction parts, then the task.
+ *
+ * @param {string} prompt
+ * @param {object} [options] see instructionParts
+ * @returns {string}
+ */
+export function withTeamInstructions(prompt, options = {}) {
+  let parts = instructionParts(options);
+  return parts.length ? `${parts.join('\n\n')}\n\nTask:\n${prompt}` : prompt;
+}
