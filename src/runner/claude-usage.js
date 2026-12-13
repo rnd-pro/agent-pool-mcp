@@ -109,7 +109,8 @@ function resultEvents(events) {
 }
 
 /**
- * The run's final answer: the last result event that carries text, else the assistant text.
+ * The run's final answer: the last result event that carries text, else the main thread's assistant text
+ * (a native sub-agent's text is its report to the main thread, not the answer).
  *
  * @param {object[]} events
  * @returns {string}
@@ -118,7 +119,7 @@ export function extractClaudeResponseText(events) {
   let last = resultEvents(events).findLast(event => typeof event.result === 'string' && event.result);
   if (last) return last.result;
   return events
-    .filter(event => event?.type === 'assistant' && event.message?.content)
+    .filter(event => event?.type === 'assistant' && event.message?.content && !event.parent_tool_use_id)
     .flatMap(event => event.message.content)
     .filter(block => block.type === 'text' && block.text)
     .map(block => block.text)

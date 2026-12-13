@@ -17,11 +17,17 @@ import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { extractClaudeResponseText, extractClaudeStats } from './claude-usage.js';
 import { readSessionTotals, writeSessionTotals } from './claude-session-usage.js';
 import { claudeRunControls, claudeRunGuard, countGuardRefusals } from './claude-run-guard.js';
-import { instructionParts } from './team-instructions.js';
+import { instructionParts, teamInstructions } from './team-instructions.js';
 import { killGroup } from './process-manager.js';
 import { claudeRunObservation } from './provider-availability.js';
 import { createModelWatch } from './model-watch.js';
 import { runControlFile, takeSuspension } from './run-controls.js';
+import {
+  createClaudeStreamNormalizer,
+  extractToolCalls,
+  extractToolResults,
+  routeViolationEvent,
+} from './claude-stream-events.js';
 
 function permissionMode(approvalMode) {
   if (approvalMode === 'plan') return 'plan';
@@ -50,42 +56,6 @@ function normalizeAllowedTools(value) {
     return value.split(',').map((tool) => tool.trim()).filter(Boolean);
   }
   return [];
-}
-
-function normalizeClaudeEvent(ev) {
-  if (ev.type === 'assistant' && ev.message?.content) {
-    let normalized = [];
-    for (let block of ev.message.content) {
-      if (block.type === 'text' && block.text?.trim()) {
-        normalized.push({ type: 'message', role: 'assistant', content: block.text });
-      } else if (block.type === 'tool_use') {
-        normalized.push({
-          type: 'tool_use',
-          name: block.name ?? 'unknown',
-          parameters: block.input ?? {},
-        });
-      }
-    }
-    return normalized.length === 1 ? normalized[0] : normalized;
-  }
-
-  if (ev.type === 'tool_result' || ev.type === 'result_tool_use') {
-    return {
-      type: 'tool_result',
-      output: extractToolResultText(ev),
-      status: ev.is_error ? 'error' : 'success',
-    };
-  }
-
-  if (ev.type === 'error') {
-    return {
-      type: 'error',
-      message: ev.error?.message ?? ev.message ?? JSON.stringify(ev.error ?? ev),
-      error: ev.error?.message ?? ev.message ?? JSON.stringify(ev.error ?? ev),
-    };
-  }
-
-  return null;
 }
 
 export function runClaudeStreaming({
@@ -122,6 +92,7 @@ export function runClaudeStreaming({
       runContext,
     });
     if (systemPrompt) systemParts.push(systemPrompt);
+    let instructionSource = teamInstructions(teamInstructionsText).source;
 
     // A long prompt goes through stdin: argv is limited (ARG_MAX) and visible in the process table.
     let viaStdin = Buffer.byteLength(prompt, 'utf8') > CLAUDE_ARGV_PROMPT_LIMIT;
@@ -216,26 +187,50 @@ export function runClaudeStreaming({
         role: 'system',
         content: '[WAIT] Spawning Claude Code process...',
       });
+      // What this launch passed, never the text: Claude Code does not confirm that it applied it.
+      pushTaskEvent(taskId, {
+        type: 'run_instructions',
+        source: instructionSource,
+        channel: systemParts.length > 0 ? 'system' : null,
+        chars: {
+          teamInstructions: typeof teamInstructionsText === 'string' ? teamInstructionsText.trim().length : 0,
+          runContext: typeof runContext === 'string' ? runContext.trim().length : 0,
+          systemPrompt: typeof systemPrompt === 'string' ? systemPrompt.length : 0,
+        },
+        resumed: Boolean(sessionId),
+      });
     }
 
     trackChild(child.pid, taskId ?? 'streaming', 'claude-local');
     if (taskId) setTaskPid(taskId, child.pid);
 
     let events = [];
-    // The live check of the run's login, quota and models: a violation stops the run at once.
+    let watchedRoute = route ?? {
+      model: effectiveModel,
+      provider: 'claude',
+    };
+    let normalizer = createClaudeStreamNormalizer({
+      requestedModel: watchedRoute.model ?? null,
+      subagentModel: runGuard.subagents?.model ?? null,
+    });
+    // The live check of the run's login, quota and models: a violation stops the run at once. Events from the
+    // violating one on are kept for the route check but neither forwarded nor used as the answer.
     let violation = null;
+    let violationIndex = -1;
     let watch = createModelWatch({
-      route: route ?? {
-        model: effectiveModel,
-        provider: 'claude',
-      },
+      route: watchedRoute,
       subagentModel: runGuard.subagents?.model ?? null,
       onStop: (stop) => {
         violation = stop;
-        if (taskId) pushTaskStderr(taskId, `${stop.message} The run was stopped.`);
+        violationIndex = events.length - 1;
+        if (taskId) {
+          pushTaskStderr(taskId, `${stop.message} The run was stopped.`);
+          pushTaskEvent(taskId, routeViolationEvent(stop, watchedRoute));
+        }
         killGroup(child.pid);
       },
     });
+    let answerEvents = () => violationIndex >= 0 ? events.slice(0, violationIndex) : events;
     let stderrData = '';
     let buffer = '';
     let resolved = false;
@@ -243,7 +238,7 @@ export function runClaudeStreaming({
 
     let watchdog = createProcessWatchdog(timeoutMs, () => {
       resolved = true;
-      let responseText = extractClaudeResponseText(events);
+      let responseText = extractClaudeResponseText(answerEvents());
       resolve({
         sessionId: extractSessionId(events) ?? presetSessionId,
         response: responseText || '[WAIT] Agent is still working (soft inactivity timeout reached). Partial results returned.',
@@ -305,13 +300,8 @@ export function runClaudeStreaming({
           // The init report comes before the first model call, and each assistant message names its model.
           watch.observe(parsed);
 
-          if (taskId) {
-            let normalized = normalizeClaudeEvent(parsed);
-            if (Array.isArray(normalized)) {
-              normalized.forEach(n => pushTaskEvent(taskId, n));
-            } else if (normalized) {
-              pushTaskEvent(taskId, normalized);
-            }
+          if (taskId && !violation) {
+            for (let normalized of normalizer.normalize(parsed)) pushTaskEvent(taskId, normalized);
           }
         } catch (err) {
           console.error('[claude-runner] Failed to parse JSON:', trimmed, err.message);
@@ -346,7 +336,7 @@ export function runClaudeStreaming({
 
       let result = {
         sessionId: extractSessionId(events) ?? presetSessionId,
-        response: extractClaudeResponseText(events),
+        response: extractClaudeResponseText(answerEvents()),
         stats: runStats(events, Boolean(sessionId), runGuard, previousSession, started),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
@@ -421,34 +411,6 @@ function extractSessionId(events) {
   return events.find(e => e.session_id)?.session_id
     ?? events.find(e => e.message?.id)?.message?.id
     ?? null;
-}
-
-function extractToolCalls(events) {
-  return events
-    .filter(e => e.type === 'assistant' && e.message?.content)
-    .flatMap(e => e.message.content)
-    .filter(block => block.type === 'tool_use')
-    .map(block => ({
-      name: block.name ?? 'unknown',
-      args: block.input ?? {},
-    }));
-}
-
-function extractToolResultText(ev) {
-  if (typeof ev.content === 'string') return ev.content;
-  if (Array.isArray(ev.content)) {
-    return ev.content.map(c => c.text ?? c.content ?? JSON.stringify(c)).join('');
-  }
-  return ev.output ?? ev.result ?? '';
-}
-
-function extractToolResults(events) {
-  return events
-    .filter(e => e.type === 'tool_result' || e.type === 'result_tool_use')
-    .map(e => ({
-      name: e.name ?? 'tool',
-      output: extractToolResultText(e).toString().substring(0, 500),
-    }));
 }
 
 function extractErrors(events) {

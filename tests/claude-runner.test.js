@@ -70,7 +70,7 @@ const events = [
     { type: 'tool_use', id: 'tool-1', name: 'Bash', input: { command: 'pwd' } },
     { type: 'text', text: 'Claude response' }
   ] } },
-  { type: 'tool_result', tool_use_id: 'tool-1', content: [{ type: 'text', text: 'ok' }] },
+  { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tool-1', content: 'ok' }] }, tool_result_meta: [{ id: 'tool-1', permission_decision: { decision: 'accept', source: 'config' } }] },
   { type: 'result', result: 'Claude final response', total_cost_usd: 0.01, duration_ms: 123, num_turns: 1 }
 ];
 for (const event of events) console.log(JSON.stringify(event));
@@ -240,8 +240,8 @@ for (const event of events) console.log(JSON.stringify(event));
     assert.equal(result.sessionId, 'session-test');
     assert.equal(result.response, 'Claude final response');
     assert.equal(result.stats.costUsd, 0.01);
-    assert.deepEqual(result.toolCalls, [{ name: 'Bash', args: { command: 'pwd' } }]);
-    assert.deepEqual(result.toolResults, [{ name: 'tool', output: 'ok' }]);
+    assert.deepEqual(result.toolCalls, [{ id: 'tool-1', name: 'Bash', args: { command: 'pwd' } }]);
+    assert.deepEqual(result.toolResults, [{ id: 'tool-1', name: 'Bash', status: 'success', output: 'ok' }]);
 
     let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
     assert.deepEqual(args.slice(0, 6), ['-p', 'hello', '--output-format', 'stream-json', '--verbose', '--permission-mode']);

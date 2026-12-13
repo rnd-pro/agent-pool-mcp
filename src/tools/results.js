@@ -17,7 +17,7 @@ import { getSlotLedger } from '../runner/slot-ledger.js';
 import { releaseAgent } from '../runner/admission-queue.js';
 import { persistTaskResult, readTaskResult, removeTaskResult } from '../runner/result-store.js';
 
-/** @type {Map<string, {cwd: string, status: string, prompt: string, approvalMode: string, result: object|null, error: string|null, startedAt: number, completedAt: number|null, pollCount: number, waitHint: string|null, pid: number|null, liveEvents: object[], lastEventAt: number|null}>} */
+/** @type {Map<string, {cwd: string, status: string, prompt: string, approvalMode: string, result: object|null, error: string|null, startedAt: number, completedAt: number|null, pollCount: number, waitHint: string|null, pid: number|null, liveEvents: object[], lastEventAt: number|null, eventSeq?: number}>} */
 const taskStore = new Map();
 
 // ── Capacity ledger lifecycle (best-effort; the dead-pid sweep is the safety net) ──
@@ -228,6 +228,13 @@ export function createTask(taskId, prompt, waitHint, approvalMode, cwd = process
 export function pushTaskEvent(taskId, event) {
   const entry = taskStore.get(taskId);
   if (entry && entry.status === 'running') {
+    // A per-task sequence and time, so a consumer that receives an event twice (a replay) can recognize it.
+    entry.eventSeq = (entry.eventSeq ?? 0) + 1;
+    event = {
+      ...event,
+      seq: entry.eventSeq,
+      ts: event.ts ?? Date.now(),
+    };
     entry.liveEvents.push(event);
     entry.lastEventAt = Date.now();
     // Ring buffer: keep only the last MAX_LIVE_EVENTS

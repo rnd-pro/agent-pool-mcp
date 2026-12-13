@@ -1315,7 +1315,8 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
           result = makeProviderFailureResult(err.message || 'provider runner failed');
         }
         let routeCheck = checkAttemptRoute(result, profile.routing, runGuard);
-        if (routeCheck.mismatch) {
+        // A run the live model check stopped reported its violation already (claude-runner.js).
+        if (routeCheck.mismatch && !result?.routeViolation) {
           pushTaskEvent(taskId, {
             type: 'route_violation',
             message: routeCheck.message,
