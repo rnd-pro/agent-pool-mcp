@@ -122,7 +122,12 @@ export function decideConsultationTool(tool, input, consultation, mark) {
     let target = mcpCallTarget(tool, input);
     if (target.name === BOARD_TOOL) return `${label} does not use the board: cards, trackers and delegation stay with the initiator and the Portal.`;
     if (isWorkspaceToolName(target.name)) return needs('teamMemory');
-    if (target.server === PROJECT_GRAPH_SERVER || target.forwarded) return needs('projectGraph');
+    if (target.server === PROJECT_GRAPH_SERVER || target.forwarded) {
+      let refused = needs('projectGraph');
+      if (refused) return refused;
+      let outside = outsidePath(FILE_INPUTS.map(key => target.args?.[key]).filter(value => typeof value === 'string'), consultation);
+      return outside ? `${label} reads only its checkout; ${outside} is outside it.` : null;
+    }
     if (target.name === HUB_DISCOVERY) {
       return consultation.resources.some(resource => resource === 'teamMemory' || resource === 'projectGraph')
         ? null

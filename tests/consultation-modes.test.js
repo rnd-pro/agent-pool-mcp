@@ -300,6 +300,7 @@ describe('consultation modes: run guard', () => {
     assert.equal(decide(guard, 'mcp__agent-portal__call_tool', { name: 'get_skeleton', arguments: { path: 'src' } }), null);
     assert.equal(decide(guard, 'mcp__agent-portal__call_tool', { name: 'google_docs_read_doc', arguments: { documentId: 'doc-placeholder' } }), null);
     assert.equal(decide(guard, 'mcp__agent-portal__discover_tools', {}), null);
+    assert.match(decide(guard, 'mcp__agent-portal__call_tool', { name: 'get_skeleton', arguments: { path: '/etc' } }), /outside it/);
   });
 
   it('refuses writes, checks, the board, sub-agents and the web in every reading mode', () => {
