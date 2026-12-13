@@ -15,6 +15,7 @@ import {
 import { getBoardStore } from './board-store.js';
 import { getSlotLedger } from '../runner/slot-ledger.js';
 import { releaseAgent } from '../runner/admission-queue.js';
+import { persistTaskResult, readTaskResult, removeTaskResult } from '../runner/result-store.js';
 
 /** @type {Map<string, {cwd: string, status: string, prompt: string, approvalMode: string, result: object|null, error: string|null, startedAt: number, completedAt: number|null, pollCount: number, waitHint: string|null, pid: number|null, liveEvents: object[], lastEventAt: number|null}>} */
 const taskStore = new Map();
@@ -343,6 +344,7 @@ export function completeTask(taskId, result) {
     const cost = result?.stats?.cost;
     const tokens = result?.stats?.tokens?.total || result?.stats?.total_tokens;
     getBoardStore(entry.cwd).updateNodeStatus(taskId, { status: 'done', completedAt: new Date().toISOString(), cost, tokens });
+    persistEntry(taskId, entry);
 
     if (_notifyCallback) _notifyCallback(taskId, 'done', { ...result, meta: getTaskMeta(taskId) });
   }
@@ -376,6 +378,21 @@ export function updateTaskResult(taskId, result) {
   }
 }
 
+// The result is on disk before the caller is notified (persist, then notify).
+function persistEntry(taskId, entry) {
+  try {
+    persistTaskResult({
+      taskId,
+      status: entry.status,
+      result: entry.result ?? null,
+      error: entry.error ?? null,
+      completedAt: entry.completedAt,
+    });
+  } catch (error) {
+    console.error(`[agent-pool] Could not persist the result of ${taskId}: ${error.message}`);
+  }
+}
+
 /**
  * Mark a task as failed with error.
  *
@@ -395,6 +412,7 @@ export function failTask(taskId, errorMessage, result = null) {
     if (result?.sessionId) entry.sessionId = result.sessionId;
 
     getBoardStore(entry.cwd).updateNodeStatus(taskId, { status: 'error', completedAt: new Date().toISOString() });
+    persistEntry(taskId, entry);
 
     if (_notifyCallback) _notifyCallback(taskId, 'error', { error: errorMessage, result, meta: getTaskMeta(taskId) });
   }
@@ -535,6 +553,7 @@ export function finishTask(taskId, options = {}) {
 
     if (removeFromMemory) {
       taskStore.delete(currentTaskId);
+      removeTaskResult(currentTaskId);
       totalRemoved++;
     }
   }
@@ -693,7 +712,8 @@ function buildTaskList() {
  * @returns {{content: Array<{type: string, text: string}>, isError?: boolean}}
  */
 export function formatTaskResult(taskId) {
-  const entry = taskStore.get(taskId);
+  // A result persisted before an Agent Pool restart is still answered.
+  const entry = taskStore.get(taskId) ?? readTaskResult(taskId);
   if (!entry) {
     return {
       content: [{ type: 'text', text: `❌ Task not found: \`${taskId}\`` }],
