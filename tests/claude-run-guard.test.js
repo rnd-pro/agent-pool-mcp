@@ -113,7 +113,7 @@ describe('orchestrate-only stages', () => {
       let disallowed = args.indexOf('--disallowedTools');
       assert.deepEqual(args.slice(disallowed + 1, disallowed + 5), ['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
       let matcher = JSON.parse(args[args.indexOf('--settings') + 1]).hooks.PreToolUse[0].matcher;
-      assert.equal(matcher, 'Agent|Task|Edit|MultiEdit|Write|NotebookEdit|Bash');
+      assert.equal(matcher, 'Agent|Task|Edit|MultiEdit|Write|NotebookEdit|Bash|mcp__.*');
     }
     assert.equal(claudeRunGuard({
       stage: 'execute',
@@ -162,6 +162,49 @@ describe('orchestrate-only stages', () => {
     assert.equal(decideToolUse({
       tool_name: 'Write',
       tool_input: {},
+    }, execute, {
+      admit: admitted,
+    }), null);
+  });
+
+  it('refuses MCP writes on orchestrate, directly and through the hub call_tool, and keeps reads and decompose', () => {
+    let guard = claudeRunGuard({
+      stage: 'orchestrate',
+    }, policy);
+    let decide = (tool, input) => decideToolUse({
+      tool_name: tool,
+      tool_input: input,
+    }, guard, {
+      admit: admitted,
+    });
+    assert.match(decide('mcp__agent-portal__workflow_board', {
+      action: 'update_item',
+      cardId: 'card-1',
+    }), /Only reading MCP tools/);
+    assert.match(decide('mcp__agent-portal__call_tool', {
+      name: 'update_doc',
+      arguments: {},
+    }), /Only reading MCP tools/);
+    assert.match(decide('mcp__agent-portal__create_chat', {}), /Only reading MCP tools/);
+    assert.match(decide('mcp__agent-portal__remember', {}), /Only reading MCP tools/);
+    assert.equal(decide('mcp__agent-portal__workflow_board', {
+      action: 'decompose',
+    }), null);
+    assert.equal(decide('mcp__agent-portal__call_tool', {
+      name: 'get_skeleton',
+      arguments: {
+        path: 'src',
+      },
+    }), null);
+    assert.equal(decide('mcp__agent-portal__read_doc', {}), null);
+    let execute = claudeRunGuard({
+      stage: 'execute',
+    }, policy);
+    assert.equal(decideToolUse({
+      tool_name: 'mcp__agent-portal__workflow_board',
+      tool_input: {
+        action: 'update_item',
+      },
     }, execute, {
       admit: admitted,
     }), null);
@@ -238,6 +281,29 @@ describe('run guard hook process', () => {
     });
     assert.equal(allowed.status, 0);
     assert.equal(allowed.stdout, '');
+  });
+
+  it('refuses the call when the hook cannot read its event or the run guard (fails closed)', () => {
+    let guard = claudeRunGuard({
+      stage: 'orchestrate',
+    }, policy);
+    for (let [input, env] of [
+      ['not json', JSON.stringify(guard)],
+      [JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'rm -rf x' } }), 'not json'],
+      [JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'rm -rf x' } }), ''],
+    ]) {
+      let result = spawnSync(process.execPath, [guardScript], {
+        input,
+        env: {
+          ...process.env,
+          [RUN_GUARD_ENV]: env,
+        },
+        encoding: 'utf8',
+      });
+      assert.equal(result.status, 0);
+      let output = JSON.parse(result.stdout);
+      assert.equal(output.hookSpecificOutput.permissionDecision, 'deny');
+    }
   });
 
   it('counts the calls the guard refused in a run', () => {

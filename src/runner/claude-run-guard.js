@@ -14,7 +14,10 @@
  *
  * Orchestrate-only stages (planning and delegation, `orchestrateOnlyStages` of the routing policy) cannot
  * execute: the file-writing tools are removed from the run (`--disallowedTools`) and the same PreToolUse
- * hook refuses them, and any shell command that is not read-only, also inside native sub-agents.
+ * hook refuses them, any shell command that is not read-only, and any MCP tool that is not a read (the
+ * Portal hub's `call_tool` is judged by the tool it calls), also inside native sub-agents. The workflow
+ * board's decompose action stays open: it is the delegation path. A hook that cannot read its event or
+ * the run's guard refuses the call.
  *
  * Every control is a per-run flag or environment variable: the user's Claude Code settings stay untouched.
  * Run as a script, this module is the hook: it reads the PreToolUse event on stdin and the run's guard
@@ -78,6 +81,21 @@ const READ_ONLY_GIT = new Set([
   'show',
   'status',
 ]);
+
+// MCP tools an orchestrate-only stage may call: reads by name, and the board actions that read or delegate.
+const READ_ONLY_MCP_TOOL = /^(get|list|read|search|find|discover|describe|recall)(_|$)/;
+const BOARD_TOOL = 'workflow_board';
+const BOARD_READ_OR_DELEGATE_ACTIONS = new Set([
+  'help',
+  'list_boards',
+  'get_board',
+  'queue',
+  'recovery',
+  'list_events',
+  'decompose',
+]);
+const HUB_CALL_TOOL = 'call_tool';
+const MCP_TOOL_MATCHER = 'mcp__.*';
 
 const FIND_ACTIONS = /(^|\s)-(exec|execdir|ok|okdir|delete|fprint|fprintf|fls)\b/;
 const BOARD_CLI = /^node\s+\S*mcp-agent-portal\.js\s+call\s+workflow_board(\s|$)/;
@@ -157,7 +175,7 @@ export function claudeRunControls(guard, { hookCommand = runGuardHookCommand() }
   }
   let matchers = [
     ...(guard.subagents?.admission ? [...AGENT_TOOLS] : []),
-    ...(guard.orchestrateOnly ? [...WRITE_TOOLS, 'Bash'] : []),
+    ...(guard.orchestrateOnly ? [...WRITE_TOOLS, 'Bash', MCP_TOOL_MATCHER] : []),
   ];
   let args = [];
   if (matchers.length) {
@@ -258,6 +276,25 @@ export function isReadOnlyCommand(command) {
 }
 
 /**
+ * Whether an MCP tool call only reads (or delegates through the workflow board). `mcp__<server>__<tool>`;
+ * the hub's `call_tool` is judged by the tool and arguments it forwards.
+ *
+ * @param {string} tool
+ * @param {object} [input]
+ * @returns {boolean}
+ */
+export function isReadOnlyMcpCall(tool, input = {}) {
+  let name = String(tool).split('__').slice(2).join('__');
+  let args = input && typeof input === 'object' ? input : {};
+  if (name === HUB_CALL_TOOL) {
+    name = String(args.name ?? '');
+    args = args.arguments && typeof args.arguments === 'object' ? args.arguments : {};
+  }
+  if (name === BOARD_TOOL) return BOARD_READ_OR_DELEGATE_ACTIONS.has(String(args.action ?? ''));
+  return READ_ONLY_MCP_TOOL.test(name);
+}
+
+/**
  * Decide one PreToolUse event. Null allows the call; a reason refuses it.
  *
  * @param {{tool_name?: string, tool_input?: object}} event
@@ -280,6 +317,9 @@ export function decideToolUse(event, guard, { admit = () => evaluateHostAdmissio
   if (WRITE_TOOLS.includes(tool)) return `${orchestrateOnly} ${tool} is refused. ${redirect}`;
   if (tool === 'Bash' && !isReadOnlyCommand(event?.tool_input?.command)) {
     return `${orchestrateOnly} Only read-only shell commands run here. ${redirect}`;
+  }
+  if (tool.startsWith('mcp__') && !isReadOnlyMcpCall(tool, event?.tool_input)) {
+    return `${orchestrateOnly} Only reading MCP tools run here. ${redirect}`;
   }
   return null;
 }
@@ -321,20 +361,35 @@ export function countGuardRefusals(events) {
   return refused;
 }
 
-async function runHook() {
-  let input = '';
-  for await (let chunk of process.stdin) input += chunk;
+/**
+ * The hook's answer for its raw input: a refusal, or null to allow. Fails closed: an event or a guard it
+ * cannot read refuses the call (the hook is only configured on guarded runs).
+ *
+ * @param {string} input PreToolUse event JSON from stdin
+ * @param {string|undefined} guardJson the run's guard from `AGENT_POOL_RUN_GUARD`
+ * @returns {object|null}
+ */
+export function hookResponse(input, guardJson) {
   let guard;
   let event;
   try {
-    guard = JSON.parse(process.env[RUN_GUARD_ENV] ?? 'null');
-    event = JSON.parse(input || '{}');
+    guard = JSON.parse(guardJson ?? '');
+    event = JSON.parse(input);
   } catch {
-    return;
+    guard = null;
   }
-  if (!guard) return;
+  if (!guard || typeof guard !== 'object' || !event || typeof event !== 'object') {
+    return denyOutput(`${RUN_GUARD_MARK} The run guard could not read this tool call, so it is refused.`);
+  }
   let reason = decideToolUse(event, guard);
-  if (reason) process.stdout.write(JSON.stringify(denyOutput(reason)));
+  return reason ? denyOutput(reason) : null;
+}
+
+async function runHook() {
+  let input = '';
+  for await (let chunk of process.stdin) input += chunk;
+  let response = hookResponse(input, process.env[RUN_GUARD_ENV]);
+  if (response) process.stdout.write(JSON.stringify(response));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
