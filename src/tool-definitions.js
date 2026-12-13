@@ -244,9 +244,9 @@ export function getToolDefinitions(ctx = {}) {
       'Supports iterative rounds: send proposal, get feedback, revise, resend until AGREE.',
       'The peer responds with a structured verdict: AGREE, SUGGEST_CHANGES, or DISAGREE.',
       '',
-      'Returns a task_id immediately (non-blocking). Use get_task_result to check the verdict.',
+      'Returns a task_id immediately; use get_task_result to check the verdict. With wait: true, returns the verdict when the peer settles.',
       'The peer runs within a time limit (the run time limit by default). Progress is visible via get_task_result.',
-      'Pass parent_task_id to make it a child of the initiating task: its usage and cost are added to that task.',
+      'Pass parent_task_id to make it a child of the initiating task: its usage and cost are added to that task, and the delegation limits apply (no consultation from a consultation, at most delegation.maxConsultations per initiator, delegation.maxSpendUsd of their cost).',
     ].join('\n'),
     inputSchema: {
       type: 'object',
@@ -259,6 +259,16 @@ export function getToolDefinitions(ctx = {}) {
         model: { type: 'string', description: 'Model override. Default: the routing policy model for the consult stage.' },
         timeout: { type: 'number', description: 'Run time in seconds, at most the hard limit. Default: the run time limit.' },
         parent_task_id: { type: 'string', description: 'Task id of the initiator; the consultation becomes its child and its cost is added to it.' },
+        project_id: { type: 'string', description: 'Project of the initiator, for its delegation limits.' },
+        limits: {
+          type: 'object',
+          description: 'Lower limits for this initiator: maxConsultations, maxSpendUsd. They never raise the policy.',
+          properties: {
+            maxConsultations: { type: 'number' },
+            maxSpendUsd: { type: 'number' },
+          },
+        },
+        wait: { type: 'boolean', description: 'Return the verdict when the peer settles, within its time limit, instead of the task id now.' },
       },
       required: ['context', 'proposal'],
     },
