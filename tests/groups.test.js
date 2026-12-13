@@ -5,6 +5,9 @@ import path from 'node:path';
 import os from 'node:os';
 import { getSlotLedger } from '../src/runner/slot-ledger.js';
 
+// These tests exercise providers that are disabled by default (src/runner/provider-policy.js).
+process.env.AGENT_POOL_PROVIDERS = 'claude,codex,antigravity,opencode,kimi';
+
 const TEST_CWD = path.join(os.tmpdir(), `agent-pool-groups-test-${Date.now()}`);
 const TEST_HOME = path.join(TEST_CWD, 'portal-home');
 

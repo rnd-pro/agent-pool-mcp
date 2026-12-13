@@ -79,7 +79,7 @@ delegate_task_readonly({ resource_group: "verification", prompt: "Run tests and 
 - **Respect file ownership** — no two sub-tasks edit the same file
 - **Provide enough context** — sub-tasks are stateless
 - **Verify after delegation** — check that sub-task output is correct
-- **Use Codex resource groups** — use `delegate_task_readonly({ resource_group: "review", ... })` for peer review; `consult_peer` is legacy Gemini-only.
+- **Use Codex resource groups** — use `delegate_task_readonly({ resource_group: "review", ... })` for peer review; `consult_peer` runs on the default enabled provider unless `provider` names another enabled one.
 
 ## Post-Workflow Reflection (Self-Learning)
 

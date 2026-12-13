@@ -75,8 +75,9 @@ function writeSchedules(cwd, schedules) {
  * @param {object} opts
  * @param {string} opts.prompt - Task prompt
  * @param {string} opts.cron - Cron expression (5-field)
- * @param {string} [opts.provider] - CLI provider
- * @param {string} [opts.model] - Model ID
+ * @param {string} [opts.provider] - CLI provider; unset means the enabled-provider default at each run
+ * @param {string} [opts.model] - Model ID; unset means the model routing policy at each run
+ * @param {string} [opts.complexity] - low | normal | high, for the model routing policy
  * @param {string} [opts.reasoningEffort] - Provider reasoning effort
  * @param {string} [opts.serviceTier] - Codex service tier
  * @param {string} [opts.skill] - Skill to activate
@@ -85,15 +86,16 @@ function writeSchedules(cwd, schedules) {
  * @param {string} [opts.taskCwd] - Working directory for the task
  * @returns {{ scheduleId: string, nextRun: string | null }}
  */
-export function addSchedule(cwd, { prompt, cron, provider, model, reasoningEffort, serviceTier, skill, approvalMode, catchup, taskCwd }) {
+export function addSchedule(cwd, { prompt, cron, provider, model, complexity, reasoningEffort, serviceTier, skill, approvalMode, catchup, taskCwd }) {
   const schedules = readSchedules(cwd);
   const id = randomUUID().split('-')[0]; // short ID
   const schedule = {
     id,
     prompt,
     cron,
-    provider: provider || 'codex',
+    provider: provider || null,
     model: model || null,
+    complexity: complexity || null,
     reasoningEffort: normalizeOptionalSetting(reasoningEffort, 'reasoningEffort'),
     serviceTier: normalizeOptionalSetting(serviceTier, 'serviceTier'),
     cwd: taskCwd || cwd,

@@ -7,6 +7,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getProjectStatePath } from '../src/runtime/paths.js';
 
+// These tests exercise providers that are disabled by default (src/runner/provider-policy.js).
+process.env.AGENT_POOL_PROVIDERS = 'claude,codex,antigravity,opencode,kimi';
+
 let PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function sendRequest(server, method, params, id) {

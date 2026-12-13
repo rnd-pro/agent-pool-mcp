@@ -10,7 +10,7 @@ Compatible with [Antigravity](https://antigravity.google), Cursor, Windsurf, Cla
 
 Your primary IDE agent delegates background tasks to local CLI workers in parallel — each provider uses its own installed CLI authentication.
 
-When the primary agent and Antigravity workers are **different foundation models** (e.g. Claude + Gemini), `consult_peer` gives you cross-model review — two models check each other's reasoning independently.
+When the primary agent and the peer worker are **different foundation models** (e.g. Claude + Gemini, with that provider enabled), `consult_peer` gives you cross-model review — two models check each other's reasoning independently.
 
 ```
 ┌─────────────────────────────────┐
@@ -98,7 +98,11 @@ Restrict tool usage for specific tasks using YAML policies:
 
 ### Cross-Model Peer Review
 
-`consult_peer` sends architectural proposals to an Antigravity worker for structured review. The worker responds with a verdict: **AGREE**, **SUGGEST_CHANGES**, or **DISAGREE**. Supports iterative rounds until consensus.
+`consult_peer` sends architectural proposals to a peer worker for structured review, on an enabled provider and the routing policy's consult-tier model. The worker responds with a verdict: **AGREE**, **SUGGEST_CHANGES**, or **DISAGREE**. Supports iterative rounds until consensus.
+
+### Providers and model routing
+
+One configuration names the enabled providers (built in: Claude Code only) and the default; a disabled provider is refused on every launch path and never used as a fallback. One routing policy picks the exact model of every run by stage, role and complexity, with explicit overrides, escalation with a recorded reason and a tier guard against unapproved premium models. See [GUIDE.md](GUIDE.md#providers-and-models).
 
 ### Security
 

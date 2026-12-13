@@ -12,11 +12,15 @@
  *   (`recommendedMaxParallelTasks`); retry when a task ends or the load drops.
  * - `group_capacity`: a resource group's `max_agents` slots are taken (decided by the slot ledger).
  *
+ * One reason is not a wait: `provider_disabled` (the provider is not enabled in the enabled-provider
+ * policy, provider-policy.js) is `terminal`; the work must not wait for it and never falls back to it.
+ *
  * AGENT_POOL_ADMISSION=off disables the host checks (not the cooldown or concurrency limits).
  *
  * @module agent-pool/runner/host-admission
  */
 import { getRateLimitCooldown, getSystemLoad } from './process-manager.js';
+import { isProviderEnabled, readProviderSettings } from './provider-policy.js';
 
 export const ADMISSION_REASONS = [
   'cooldown',
@@ -25,6 +29,7 @@ export const ADMISSION_REASONS = [
   'host_cpu',
   'host_processes',
   'group_capacity',
+  'provider_disabled',
 ];
 
 /** Interval of the deterministic re-check while a task waits for admission. */
@@ -38,6 +43,7 @@ export const ADMISSION_RECHECK_MS = 15_000;
  * @property {number|null} until epoch ms when a known window ends (cooldown), else null
  * @property {number|null} retryAfterMs ms until `until`, else null (wait for a task to end or the load to drop)
  * @property {object|null} load compact host snapshot at the decision
+ * @property {boolean} [terminal] true when waiting cannot help (provider_disabled)
  */
 
 /**
@@ -84,8 +90,9 @@ export function admissionRefusal(reason, message, {
  * @param {object} [options]
  * @param {number} [options.runningTaskCount] agent tasks this process already runs
  * @param {number} [options.maxConcurrent] configured limit, 0 = off
- * @param {string|null} [options.provider] provider whose 429 cooldown applies
+ * @param {string|null} [options.provider] provider of the run: it must be enabled, and its 429 cooldown applies
  * @param {() => ReturnType<typeof getSystemLoad>} [options.readLoad] injectable for tests
+ * @param {ReturnType<typeof readProviderSettings>} [options.providerSettings]
  * @param {number} [options.now]
  * @returns {{admitted: true, load: object|null} | ({admitted: false} & AdmissionRefusal)}
  */
@@ -97,8 +104,20 @@ export function evaluateHostAdmission({
     runningTaskCount,
     scanAgents: false,
   }),
+  providerSettings,
   now = Date.now(),
 } = {}) {
+  if (provider && !isProviderEnabled(provider, providerSettings ?? readProviderSettings())) {
+    return {
+      admitted: false,
+      ...admissionRefusal('provider_disabled',
+        `❌ Provider "${provider}" is disabled on this installation. Task not started; it will not start on this provider.`,
+        {
+          now,
+        }),
+      terminal: true,
+    };
+  }
   if (provider) {
     let cooldown = getRateLimitCooldown(provider);
     if (cooldown.active) {
@@ -194,7 +213,8 @@ export function admissionRefusalResult(refusal) {
 
 /**
  * Wait without model calls until `evaluate()` admits: re-check every `recheckMs` (or at the end of a
- * known cooldown), report each new refusal reason once through `onWait`, stop when `isCancelled()`.
+ * known cooldown), report each new refusal reason once through `onWait`, stop when `isCancelled()` or
+ * at once on a terminal refusal (returned as `refusal`).
  *
  * @param {() => ReturnType<typeof evaluateHostAdmission>} evaluate
  * @param {object} [options]
@@ -202,7 +222,7 @@ export function admissionRefusalResult(refusal) {
  * @param {() => boolean} [options.isCancelled]
  * @param {number} [options.recheckMs]
  * @param {(ms: number) => Promise<void>} [options.sleep]
- * @returns {Promise<{admitted: boolean, waitedMs: number, cancelled?: boolean}>}
+ * @returns {Promise<{admitted: boolean, waitedMs: number, cancelled?: boolean, refusal?: AdmissionRefusal}>}
  */
 export async function waitForHostAdmission(evaluate, {
   onWait = () => {},
@@ -225,6 +245,13 @@ export async function waitForHostAdmission(evaluate, {
       return {
         admitted: true,
         waitedMs: Date.now() - startedAt,
+      };
+    }
+    if (decision.terminal) {
+      return {
+        admitted: false,
+        waitedMs: Date.now() - startedAt,
+        refusal: decision,
       };
     }
     if (decision.reason !== lastReason) {

@@ -12,6 +12,11 @@ delegate_task({ resource_group: "implementation", prompt: "Add JSDoc to all func
 ## Capacity
 Every agent start passes one host admission (`src/runner/host-admission.js`): the provider's 429 cooldown, `limits.maxConcurrent`, host memory and CPU (1-minute load per CPU from 1.5 refuses), and an agent limit derived from the load (half the CPUs on an idle host, down to 1 as the load per CPU rises from 1.0 to 1.5). A refused start is a wait, not a failure: `delegate_task` still returns the task id and the task starts by itself when the host admits it (its events say why it waits). Callers that keep their own queue pass `wait_for_capacity: false` (or a board `admission_id`) and get `structuredContent.admission` with `reason` and, for a cooldown, `until`. `consult_peer`, pipeline steps and scheduled runs wait the same way. `AGENT_POOL_ADMISSION=off` disables the host checks.
 
+## Providers and models
+Only enabled providers run: `agentPortal.providers = { enabled: [...], default }` in the Portal config (`agent-portal.json`), or `AGENT_POOL_PROVIDERS` (comma list, first is the default). Built in: Claude Code only. A disabled provider is refused on every path (delegate, groups and their fallback profiles, `consult_peer`, schedules, pipeline steps, host admission) and is never a fallback. The default provider is always an enabled one.
+
+Every run gets an exact model from the routing policy (`src/runner/model-routing.js`): the `stage` (orchestrate, execute, audit, publish, context, consult, schedule, pipeline; default delegate) or the agent role names a tier (routine, planning, architecture), `complexity` (low, normal, high) moves it one step, and `models[provider][tier]` names the model (Claude: Haiku routine, Sonnet planning and architecture). `model` overrides it; `escalation: { steps | tier, reason }` raises it with a recorded reason. The tier guard refuses a model above `maxTier` without an authorization record, and a premium model (Opus) unless the installation sets `allowPremium` and the task carries `{ approvedBy, reason }`. Deterministic operations (close, classify, commit, merge, ...) run no model. Override the policy with `agentPortal.modelRouting` or `AGENT_POOL_MODEL_ROUTING` (JSON). The decision (`provider`, `model`, `tier`, `source`, `reason`) is on the task and in `structuredContent.routing`; a refusal is a hard error (`structuredContent.routing.refused`), not a capacity wait.
+
 ## Pipelines
 Create multi-step pipelines with `create_pipeline`. Run them with `run_pipeline`. Steps are executed sequentially.
 
@@ -35,7 +40,7 @@ list_skills({ cwd: "/project" })
 delegate_task({ resource_group: "review", prompt: "Review PR", skill: "code-reviewer", cwd: "/project" })
 
 ## Peer-Review
-For Codex orchestration, consult a peer agent using `delegate_task_readonly` with `resource_group: "review"`. Ask for a structured verdict, risks, and suggested changes. `consult_peer` is a legacy Gemini-only helper; do not use it for Codex resource-group workflows.
+`consult_peer` runs a peer on an enabled provider (the default one unless `provider` names another enabled one) at the routing policy's `consult` tier and returns a structured verdict. For a group-based review, use `delegate_task_readonly` with `resource_group: "review"`.
 
 **Example:**
 delegate_task_readonly({

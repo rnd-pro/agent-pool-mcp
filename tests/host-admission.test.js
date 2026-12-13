@@ -4,6 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+// These tests exercise providers that are disabled by default (src/runner/provider-policy.js).
+process.env.AGENT_POOL_PROVIDERS = 'claude,codex,antigravity,opencode,kimi';
+
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'host-admission-test-'));
 const MIB = 1024 * 1024;
 

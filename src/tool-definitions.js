@@ -42,6 +42,20 @@ const DELEGATE_ADMISSION_PROPERTY = {
   },
 };
 
+const PROVIDER_DEFAULT_NOTE = 'Only providers enabled on this installation run (agentPortal.providers; Claude Code by default); a disabled one is refused, never used as a fallback. Default: the installation default provider.';
+
+const ROUTING_PROPERTIES = {
+  stage: {
+    type: 'string',
+    description: 'Work stage for the model routing policy (for example orchestrate, execute, audit, publish, context). Default: delegate. The model comes from stage, agent role and complexity unless `model` overrides it; models above the approved tier are refused.',
+  },
+  complexity: {
+    type: 'string',
+    enum: ['low', 'normal', 'high'],
+    description: 'Moves the routed model one tier down or up (never into premium). Default: normal.',
+  },
+};
+
 const PROVIDER_REASONING_EFFORT_PROPERTY = {
   reasoningEffort: {
     type: 'string',
@@ -132,7 +146,7 @@ export function getToolDefinitions(ctx = {}) {
       type: 'object',
       properties: {
         prompt: { type: 'string', description: 'The task description for the CLI agent. Be specific and detailed.' },
-        provider: { type: 'string', enum: ['codex', 'antigravity', 'opencode', 'claude'], description: 'CLI provider to use. codex = Codex CLI, antigravity = Antigravity CLI, opencode = OpenCode CLI, claude = Claude Code CLI. Default: codex.' },
+        provider: { type: 'string', enum: ['codex', 'antigravity', 'opencode', 'claude'], description: `CLI provider to use. codex = Codex CLI, antigravity = Antigravity CLI, opencode = OpenCode CLI, claude = Claude Code CLI. ${PROVIDER_DEFAULT_NOTE}` },
         cwd: { type: 'string', description: 'Working directory for the agent. Defaults to current working directory.' },
         model: { type: 'string', description: modelDesc },
         ...PROVIDER_REASONING_EFFORT_PROPERTY,
@@ -155,6 +169,7 @@ export function getToolDefinitions(ctx = {}) {
         system_prompt: { type: 'string', description: 'Pre-resolved system prompt to prepend to the task. Overrides agent_slug resolution. Used by portal for portal-level agent injection.' },
         ...DELEGATE_CONTEXT_PROPERTIES,
         ...DELEGATE_ADMISSION_PROPERTY,
+        ...ROUTING_PROPERTIES,
         parent_chat_id: { type: 'string', description: 'The parent chat or task ID that initiated this delegation. Used for hierarchy. Optional.' },
         chat_id: { type: 'string', description: 'Chat ID to bind this task to in the UI. Optional.' },
       },
@@ -179,7 +194,7 @@ export function getToolDefinitions(ctx = {}) {
       properties: {
         prompt: { type: 'string', description: 'The analysis task for the CLI agent.' },
         cwd: { type: 'string', description: 'Working directory. Defaults to current working directory.' },
-        provider: { type: 'string', enum: ['codex', 'antigravity', 'opencode', 'claude'], description: 'CLI provider to use. codex = Codex CLI, antigravity = Antigravity CLI, opencode = OpenCode CLI, claude = Claude Code CLI. Default: codex.' },
+        provider: { type: 'string', enum: ['codex', 'antigravity', 'opencode', 'claude'], description: `CLI provider to use. codex = Codex CLI, antigravity = Antigravity CLI, opencode = OpenCode CLI, claude = Claude Code CLI. ${PROVIDER_DEFAULT_NOTE}` },
         model: { type: 'string', description: modelDesc },
         ...PROVIDER_REASONING_EFFORT_PROPERTY,
         ...PROVIDER_SERVICE_TIER_PROPERTY,
@@ -193,6 +208,7 @@ export function getToolDefinitions(ctx = {}) {
         system_prompt: { type: 'string', description: 'Pre-resolved system prompt to prepend to the task. Overrides agent_slug resolution.' },
         ...DELEGATE_CONTEXT_PROPERTIES,
         ...DELEGATE_ADMISSION_PROPERTY,
+        ...ROUTING_PROPERTIES,
         parent_chat_id: { type: 'string', description: 'The parent chat or task ID that initiated this delegation. Used for hierarchy. Optional.' },
         chat_id: { type: 'string', description: 'The chat ID created for this task via create_chat. Optional.' },
       },
@@ -202,8 +218,7 @@ export function getToolDefinitions(ctx = {}) {
   {
     name: 'consult_peer',
     description: [
-      'Antigravity-backed peer consultation for architectural/technical consensus.',
-      'For Codex orchestration, prefer delegate_task_readonly with resource_group: "review".',
+      'Peer consultation for architectural/technical consensus, run on an enabled provider at the architecture tier of the model routing policy.',
       'Use during PLANNING phase to validate proposals before implementation.',
       'Supports iterative rounds: send proposal, get feedback, revise, resend until AGREE.',
       'The peer responds with a structured verdict: AGREE, SUGGEST_CHANGES, or DISAGREE.',
@@ -218,7 +233,8 @@ export function getToolDefinitions(ctx = {}) {
         proposal: { type: 'string', description: 'Your technical proposal or architectural decision to review.' },
         previous_rounds: { type: 'string', description: 'Summary of previous discussion rounds (if iterating toward consensus).' },
         cwd: { type: 'string', description: 'Working directory for file access. Defaults to current working directory.' },
-        model: { type: 'string', description: 'Model to use. Default: Auto.' },
+        provider: { type: 'string', enum: ['codex', 'antigravity', 'claude'], description: `Peer provider. ${PROVIDER_DEFAULT_NOTE}` },
+        model: { type: 'string', description: 'Model override. Default: the routing policy model for the consult stage.' },
       },
       required: ['context', 'proposal'],
     },
@@ -393,8 +409,9 @@ export function getToolDefinitions(ctx = {}) {
       properties: {
         prompt: { type: 'string', description: 'Task prompt for the CLI agent.' },
         cron: { type: 'string', description: 'Cron expression (5-field). E.g. "0 9 * * *" for daily at 9am.' },
-        provider: { type: 'string', enum: ['codex', 'antigravity', 'claude'], description: 'CLI provider for scheduled runs. Default: codex.' },
-        model: { type: 'string', description: 'Model to use. Leave empty for provider default.' },
+        provider: { type: 'string', enum: ['codex', 'antigravity', 'claude'], description: `CLI provider for scheduled runs. ${PROVIDER_DEFAULT_NOTE}` },
+        model: { type: 'string', description: 'Model override. Leave empty for the routing policy model of the schedule stage.' },
+        complexity: ROUTING_PROPERTIES.complexity,
         ...PROVIDER_REASONING_EFFORT_PROPERTY,
         ...PROVIDER_SERVICE_TIER_PROPERTY,
         cwd: { type: 'string', description: 'Working directory for the scheduled task. Defaults to current directory.' },
@@ -460,8 +477,9 @@ export function getToolDefinitions(ctx = {}) {
             properties: {
               name: { type: 'string', description: 'Step name.' },
               prompt: { type: 'string', description: 'Step prompt.' },
-              provider: { type: 'string', enum: ['codex', 'antigravity', 'claude'], description: 'CLI provider for this step. Default: codex.' },
-              model: { type: 'string', description: 'Model to use. Leave empty for provider default.' },
+              provider: { type: 'string', enum: ['codex', 'antigravity', 'claude'], description: `CLI provider for this step. ${PROVIDER_DEFAULT_NOTE}` },
+              model: { type: 'string', description: 'Model override. Leave empty for the routing policy model of the pipeline stage.' },
+              complexity: ROUTING_PROPERTIES.complexity,
               ...PROVIDER_REASONING_EFFORT_PROPERTY,
               ...PROVIDER_SERVICE_TIER_PROPERTY,
               trigger: { type: 'string', description: 'Trigger condition.' },
@@ -570,7 +588,7 @@ export function getToolDefinitions(ctx = {}) {
       type: 'object',
       properties: {
         name: { type: 'string', description: 'Group name (e.g. "backend-team", "qa-group").' },
-        provider: { type: 'string', enum: ['codex', 'antigravity', 'opencode', 'claude'], description: 'Default CLI provider for agents in this group. Default: codex.' },
+        provider: { type: 'string', enum: ['codex', 'antigravity', 'opencode', 'claude'], description: `Default CLI provider for agents in this group. ${PROVIDER_DEFAULT_NOTE}` },
         model: { type: 'string', description: 'Default model for agents in this group. Use "default" for provider default.' },
         profiles: {
           type: 'array',
@@ -639,7 +657,7 @@ export function getToolDefinitions(ctx = {}) {
       properties: {
         group: { type: 'string', description: 'Group name to delegate to.' },
         prompt: { type: 'string', description: 'Task description for the agents.' },
-        provider: { type: 'string', enum: ['codex', 'antigravity', 'opencode', 'claude'], description: 'CLI provider override for this group delegation. Default: group provider or codex.' },
+        provider: { type: 'string', enum: ['codex', 'antigravity', 'opencode', 'claude'], description: `CLI provider override for this group delegation. Default: the group provider. ${PROVIDER_DEFAULT_NOTE}` },
         model: { type: 'string', description: 'Model override for this group delegation. Default: group profile/model.' },
         ...PROVIDER_REASONING_EFFORT_PROPERTY,
         ...PROVIDER_SERVICE_TIER_PROPERTY,
@@ -652,6 +670,7 @@ export function getToolDefinitions(ctx = {}) {
         allowed_tools: { type: 'array', items: { type: 'string' }, description: 'Provider tool allowlist override for compatible runners.' },
         ...DELEGATE_CONTEXT_PROPERTIES,
         ...DELEGATE_ADMISSION_PROPERTY,
+        ...ROUTING_PROPERTIES,
         on_wait_hint: { type: 'string', description: 'Optional wait hint shown while the task runs.' },
         count: { type: 'number', description: 'Number of agents to spawn. Default: 1.' },
         cwd: { type: 'string', description: 'Working directory. Defaults to current working directory.' },

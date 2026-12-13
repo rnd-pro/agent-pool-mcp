@@ -1,12 +1,14 @@
 /**
  * Peer consultation — consult_peer tool for architectural consensus.
- * Non-blocking: returns task_id, result is polled via get_task_result.
+ * Non-blocking: returns task_id, result is polled via get_task_result. The peer runs on an enabled
+ * provider with the model the routing policy gives the `consult` stage (src/runner/execution-route.js).
  *
  * @module agent-pool/tools/consult
  */
 
 import { randomUUID } from 'node:crypto';
-import { runAntigravityStreaming } from '../runner/antigravity-runner.js';
+import { selectStreamingRunner } from '../runner/provider-runners.js';
+import { resolveExecutionRoute, routeRefusalResult } from '../runner/execution-route.js';
 import { createTask, completeTask, failTask, countStartedTasks } from './results.js';
 import { loadConfig } from '../runner/config.js';
 import { evaluateHostAdmission } from '../runner/host-admission.js';
@@ -22,7 +24,7 @@ function preview(value, limit) {
 
 const PEER_REVIEW_SYSTEM_PROMPT = [
   'You are a senior software architect participating in a peer review session.',
-  'Another AI agent (Antigravity/Claude) is proposing a technical approach.',
+  'Another AI agent is proposing a technical approach.',
   'Your role is to critically evaluate the proposal and work toward consensus.',
   '',
   'RESPONSE FORMAT (strict):',
@@ -50,7 +52,7 @@ const PEER_REVIEW_SYSTEM_PROMPT = [
 ].join('\n');
 
 /**
- * Consult an Antigravity peer agent for architectural review (non-blocking).
+ * Consult a peer agent for architectural review (non-blocking).
  * Spawns a streaming task and returns task_id immediately.
  *
  * @param {object} args
@@ -58,7 +60,8 @@ const PEER_REVIEW_SYSTEM_PROMPT = [
  * @param {string} args.proposal - Technical proposal
  * @param {string} [args.previous_rounds] - Previous discussion
  * @param {string} [args.cwd] - Working directory
- * @param {string} [args.model] - Model ID
+ * @param {string} [args.provider] - Peer provider; default: the installation default provider
+ * @param {string} [args.model] - Model override; default: the routing policy model of the consult stage
  * @param {string} defaultCwd - Default working directory
  * @returns {{content: Array<{type: string, text: string}>}}
  */
@@ -69,6 +72,14 @@ export function consultPeer(args, defaultCwd) {
       isError: true,
     };
   }
+
+  const route = resolveExecutionRoute({
+    source: 'consult_peer',
+    provider: args.provider,
+    stage: 'consult',
+    model: args.model,
+  });
+  if (!route.ok) return routeRefusalResult(route.refusal);
 
   const taskId = randomUUID();
 
@@ -100,18 +111,23 @@ export function consultPeer(args, defaultCwd) {
   const evaluate = () => evaluateHostAdmission({
     runningTaskCount: countStartedTasks(),
     maxConcurrent: loadConfig().limits.maxConcurrent,
-    provider: 'antigravity',
+    provider: route.provider,
   });
   const admission = evaluate();
-  createTask(taskId, `[peer-review] ${preview(args.proposal, 100)}`, 'Peer is reviewing your proposal. Continue with other work while waiting.', 'plan');
+  const cwd = args.cwd ?? defaultCwd;
+  createTask(taskId, `[peer-review] ${preview(args.proposal, 100)}`, 'Peer is reviewing your proposal. Continue with other work while waiting.', 'plan', cwd, 'peer-reviewer', null, null, null, null, null, {
+    provider: route.provider,
+    model: route.model,
+    routing: route.routing,
+  });
 
   startWhenAdmitted(taskId, admission, evaluate)
     .then(async (started) => {
       if (!started) return;
-      const result = await runAntigravityStreaming({
+      const result = await selectStreamingRunner(route.provider, taskId)({
         prompt,
-        cwd: args.cwd ?? defaultCwd,
-        model: args.model,
+        cwd,
+        model: route.model,
         approvalMode: 'plan',
         timeout: 0, // no timeout — runs until completion
         taskId,
@@ -124,7 +140,11 @@ export function consultPeer(args, defaultCwd) {
   return {
     content: [{
       type: 'text',
-      text: `🤝 Peer consultation ${admission.admitted ? 'started' : 'accepted'}.\n\n- **Task ID**: \`${taskId}\`\n- **Proposal**: ${preview(args.proposal, 120)}...${waitInfo}\n\nUse \`get_task_result\` with this task_id to check the verdict.`,
+      text: `🤝 Peer consultation ${admission.admitted ? 'started' : 'accepted'}.\n\n- **Task ID**: \`${taskId}\`\n- **Peer**: ${route.provider}/${route.model}\n- **Proposal**: ${preview(args.proposal, 120)}...${waitInfo}\n\nUse \`get_task_result\` with this task_id to check the verdict.`,
     }],
+    structuredContent: {
+      taskId,
+      routing: route.routing,
+    },
   };
 }

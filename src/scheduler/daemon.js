@@ -27,6 +27,8 @@ import { getProjectStatePath, getTeamMemoryPath } from '../runtime/paths.js';
 import { getSlotLedger } from '../runner/slot-ledger.js';
 import { admitStep, redeemStepSlot, releaseStepSlot } from './step-capacity.js';
 import { evaluateHostAdmission } from '../runner/host-admission.js';
+import { resolveExecutionRoute } from '../runner/execution-route.js';
+import { defaultProvider, isProviderEnabled } from '../runner/provider-policy.js';
 
 const ACTIVE_POLL_INTERVAL_MS = 3_000;
 const POLL_INTERVAL_MS = 30_000;
@@ -36,7 +38,6 @@ const RESULTS_DIR = 'scheduled-results';
 
 /** @type {string} */
 const cwd = process.argv[2] || process.cwd();
-const DEFAULT_PROVIDER = 'codex';
 
 function schedulePath() {
   return getProjectStatePath(cwd, SCHEDULE_FILE);
@@ -272,9 +273,19 @@ function executeSchedule(schedule) {
   const resultFile = join(dir, `${schedule.id}_${timestamp}.json`);
   mkdirSync(dir, { recursive: true });
 
-  const provider = schedule.provider || DEFAULT_PROVIDER;
+  // Routed at every run: the enabled providers and the model routing policy may have changed since the
+  // schedule was stored, and an unset model must never reach the CLI default.
+  const route = resolveExecutionRoute({
+    source: `schedule ${schedule.id}`,
+    provider: schedule.provider,
+    stage: 'schedule',
+    complexity: schedule.complexity ?? null,
+    model: schedule.model,
+  });
+  const provider = route.ok ? route.provider : (schedule.provider || null);
   let binary;
   try {
+    if (!route.ok) throw new Error(route.refusal.message);
     binary = providerBinary(provider);
   } catch (error) {
     // A stored schedule with an unknown provider never spawns a command of that name.
@@ -301,7 +312,7 @@ function executeSchedule(schedule) {
   }
   const args = buildCliArgs(provider, prompt, {
     approvalMode: schedule.approvalMode || 'yolo',
-    model: schedule.model,
+    model: route.model,
     reasoningEffort: schedule.reasoningEffort ?? schedule.reasoning_effort,
     serviceTier: schedule.serviceTier ?? schedule.service_tier,
   });
@@ -326,7 +337,8 @@ function executeSchedule(schedule) {
       prompt: schedule.prompt,
       cron: schedule.cron,
       provider,
-      model: schedule.model || null,
+      model: route.model,
+      routing: route.routing,
       executedAt: new Date(timestamp).toISOString(),
       completedAt: new Date().toISOString(),
       exitCode: code,
@@ -512,11 +524,20 @@ function spawnStep(stepDef, run, runId, bounceReason) {
   const groupProfile = stepDef.group ? getGroupNextProfile(run.cwd || cwd, stepDef.group, groupConfig) : { provider: null, model: null };
   const skill = stepDef.skill || groupConfig.skill;
   const policy = groupConfig.policy; // currently policy only from group
-  const provider = stepDef.provider || groupProfile.provider || groupConfig.provider || DEFAULT_PROVIDER;
-  // An unknown provider fails the step instead of spawning a command of that name.
+  // An execution_node step is a deterministic shell command: no provider, no model. Any other step is
+  // routed now; a disabled or unknown provider or a refused model fails the step instead of spawning.
+  const route = stepDef.type === 'execution_node' ? null : resolveExecutionRoute({
+    source: `pipeline step ${stepDef.name}`,
+    provider: stepDef.provider || groupProfile.provider || groupConfig.provider,
+    stage: 'pipeline',
+    complexity: stepDef.complexity ?? null,
+    model: stepDef.model || groupProfile.model || groupConfig.model,
+  });
+  const provider = route?.ok ? route.provider : null;
   let binary = null;
   if (stepDef.type !== 'execution_node') {
     try {
+      if (!route.ok) throw new Error(route.refusal.message);
       binary = providerBinary(provider);
     } catch (error) {
       const step = runCache.get(runId)?.steps[stepDef.name] ?? run.steps[stepDef.name];
@@ -528,6 +549,10 @@ function spawnStep(stepDef, run, runId, bounceReason) {
       console.error(`[pipeline] Refused step "${stepDef.name}" (run: ${runId}): ${error.message}`);
       return [];
     }
+  }
+  if (route) {
+    const stepState = runCache.get(runId)?.steps[stepDef.name] ?? run.steps[stepDef.name];
+    if (stepState) stepState.routing = route.routing;
   }
   const runnerId = groupConfig.runner;
   const runner = runnerId ? getRunner(runnerId) : { type: 'local' };
@@ -563,7 +588,7 @@ function spawnStep(stepDef, run, runId, bounceReason) {
     // Inject pipeline context
     prompt = `[Pipeline: ${run.pipelineName}, Step: ${stepDef.name}, Run: ${runId}]\n\nTask:\n${prompt}\n\nWhen finished, call signal_step_complete with step_name "${stepDef.name}" and run_id "${runId}".`;
 
-    let model = stepDef.model || groupProfile.model || groupConfig.model;
+    let model = route?.model ?? null;
     let reasoningEffort = stepDef.reasoningEffort
       ?? stepDef.reasoning_effort
       ?? groupProfile.profile?.reasoningEffort
@@ -581,12 +606,12 @@ function spawnStep(stepDef, run, runId, bounceReason) {
       // Skills can be active via prompt injection, as we do for scheduled tasks
       prompt = `Activate skill "${skill}" first.\n\n${prompt}`;
     }
-    const args = buildCliArgs(provider, prompt, {
+    const args = route ? buildCliArgs(provider, prompt, {
       approvalMode: stepDef.approvalMode || 'yolo',
       model,
       reasoningEffort,
       serviceTier,
-    });
+    }) : [];
     if (provider === 'antigravity' && (policy || groupConfig.include_dirs?.length > 0)) {
       const notes = [];
       if (policy) notes.push(`Policy file requested by scheduler: ${policy}`);
@@ -695,14 +720,16 @@ function runningStepCount() {
 }
 
 /**
- * The shared host admission for a daemon spawn; a refusal defers the spawn to a later tick.
+ * The shared host admission for a daemon spawn; a refusal defers the spawn to a later tick. A disabled
+ * provider is not a wait: it is left to the spawn, whose route refusal fails the run or step.
  *
  * @param {string} [provider]
  */
 function hostAdmission(provider) {
+  let effective = provider || defaultProvider();
   return evaluateHostAdmission({
     runningTaskCount: runningStepCount(),
-    provider: provider || DEFAULT_PROVIDER,
+    provider: effective && isProviderEnabled(effective) ? effective : null,
   });
 }
 

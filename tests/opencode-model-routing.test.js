@@ -7,6 +7,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// These tests exercise providers that are disabled by default (src/runner/provider-policy.js).
+process.env.AGENT_POOL_PROVIDERS = 'claude,codex,antigravity,opencode,kimi';
+
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function delay(ms) {

@@ -8,6 +8,7 @@
 
 import fs from 'node:fs';
 import { ensureDirFor, getGlobalConfigPath, getPortalStatePath } from '../runtime/paths.js';
+import { defaultProvider, isProviderEnabled } from '../runner/provider-policy.js';
 
 const GROUPS_FILE = 'resource-groups.json';
 const GROUPS_STATE_FILE = 'resource-group-states.json';
@@ -127,7 +128,7 @@ export function createGroup(cwd, config) {
   const existed = !!groups[config.name];
 
   groups[config.name] = {
-    provider: config.provider || 'codex',
+    provider: config.provider || null,
     model: config.model || null,
     profiles: Array.isArray(config.profiles) ? config.profiles : [],
     runner: config.runner || null,
@@ -192,7 +193,9 @@ export function deleteGroup(cwd, name) {
 
 /**
  * Resolve the active provider/model profile for a group.
- * Maintains state across calls if rotation_mode is 'round_robin'.
+ * Maintains state across calls if rotation_mode is 'round_robin'. Only profiles on enabled providers
+ * take part (provider-policy.js); when none is enabled the first profile is returned so the caller
+ * refuses it with the policy's reason instead of falling back to it.
  *
  * @param {string} cwd - Project directory
  * @param {string} name - Group name
@@ -203,7 +206,9 @@ export function getGroupNextProfile(cwd, name, groupOverride = null) {
   const group = groupOverride || getGroup(cwd, name);
   if (!group) return { provider: null, model: null, profile: null };
 
-  const profiles = Array.isArray(group.profiles) ? group.profiles : [];
+  const allProfiles = Array.isArray(group.profiles) ? group.profiles : [];
+  const enabledProfiles = allProfiles.filter(profile => isProviderEnabled(profile.provider || group.provider || defaultProvider()));
+  const profiles = enabledProfiles.length > 0 ? enabledProfiles : allProfiles.slice(0, 1);
 
   if (profiles.length > 0) {
     let profile;
@@ -221,14 +226,14 @@ export function getGroupNextProfile(cwd, name, groupOverride = null) {
     }
 
     return {
-      provider: profile.provider || group.provider || 'codex',
+      provider: profile.provider || group.provider || defaultProvider(),
       model: profile.model || group.model || null,
       profile,
     };
   }
 
   return {
-    provider: group.provider || 'codex',
+    provider: group.provider || defaultProvider(),
     model: group.model || null,
     profile: null,
   };

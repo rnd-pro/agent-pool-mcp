@@ -15,16 +15,15 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { createHash, randomUUID } from 'node:crypto';
 
-import { runAntigravityStreaming, listAntigravitySessions } from './runner/antigravity-runner.js';
-import { runOpencodeStreaming } from './runner/opencode-runner.js';
+import { listAntigravitySessions } from './runner/antigravity-runner.js';
 import { modelPoolModelIds } from './runner/model-pool-provider.js';
-import { runCodexStreaming } from './runner/codex-runner.js';
-import { runClaudeStreaming } from './runner/claude-runner.js';
-import { runKimiStreaming } from './runner/kimi-runner.js';
+import { selectStreamingRunner } from './runner/provider-runners.js';
 import { loadConfig } from './runner/config.js';
 import { runHistoryCleanup } from './runner/history-cleanup.js';
 import { getSystemLoad, getRateLimitCooldown, recordRateLimitFromResult } from './runner/process-manager.js';
 import { VALID_PROVIDERS, isValidProvider, unknownProviderMessage } from './runner/provider-registry.js';
+import { defaultProvider, isProviderEnabled, resolveProvider } from './runner/provider-policy.js';
+import { resolveExecutionRoute, routeRefusalResult } from './runner/execution-route.js';
 import { getSlotLedger } from './runner/slot-ledger.js';
 import { getTaskSecretStore } from './runner/task-secret-store.js';
 import { createTask, completeTask, failTask, formatTaskResult, getActiveTasks, listTaskState, cancelTask, finishTask, setNotifyCallback, pushTaskEvent, countStartedTasks } from './tools/results.js';
@@ -57,7 +56,6 @@ import { execFileSync, execFile } from 'node:child_process';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const defaultCwd = process.cwd();
-const DEFAULT_PROVIDER = 'codex';
 
 // Canonical provider allow-list (src/runner/provider-registry.js). Anything else
 // is rejected before a slot, board node or child process is created.
@@ -300,9 +298,9 @@ function resolveDelegateProviderForGuard(toolName, args = {}) {
     let cwd = args.cwd ?? defaultCwd;
     let group = getGroup(cwd, args.group);
     let firstProfile = Array.isArray(group?.profiles) ? group.profiles[0] : null;
-    return firstProfile?.provider || group?.provider || DEFAULT_PROVIDER;
+    return firstProfile?.provider || group?.provider || defaultProvider();
   }
-  return DEFAULT_PROVIDER;
+  return defaultProvider();
 }
 
 function requiresDepthBlock(toolName, args = {}) {
@@ -317,11 +315,20 @@ function guardToolCall(name, args = {}) {
   if (requiresDepthBlock(name, args)) return DEPTH_EXCEEDED_ERROR;
 
   const isDelegateTool = ['delegate_task', 'delegate_task_readonly', 'delegate_to_group'].includes(name);
+  if (name === 'consult_peer') {
+    // consult_peer runs on the policy's provider; a disabled one is refused by consultPeer itself.
+    let peerProvider = args.provider || defaultProvider();
+    return peerProvider && isProviderEnabled(peerProvider) ? providerRequirementError(peerProvider) : null;
+  }
   if (!isDelegateTool) {
+    let antigravity = resolveProvider('antigravity', { source: name });
+    if (!antigravity.ok) return routeRefusalResult({ kind: 'provider', ...antigravity });
     return checkAntigravity() ? null : ANTIGRAVITY_REQUIRED_ERROR;
   }
 
   const provider = args.provider || null;
+  // A disabled provider is refused with its policy reason by the handler, not as a missing CLI.
+  if (provider && !isProviderEnabled(provider)) return null;
   if (provider === 'antigravity' && !checkAntigravity()) return ANTIGRAVITY_REQUIRED_ERROR;
   if (provider === 'opencode' && !checkOpencode()) {
     return { content: [{ type: 'text', text: '❌ OpenCode CLI is not installed or not in PATH.' }], isError: true };
@@ -334,26 +341,6 @@ function guardToolCall(name, args = {}) {
     return { content: [{ type: 'text', text: '❌ Kimi Code CLI is not installed or not in PATH.' }], isError: true };
   }
   return null;
-}
-
-function selectStreamingRunner(provider, taskId) {
-  if (provider === 'mock') {
-    return async () => {
-      await new Promise(r => setTimeout(r, 100));
-      process.stderr.write(`__TASK_NOTIFY__${JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'notifications/task/event',
-        params: { taskId, type: 'event', data: { type: 'message', role: 'assistant', content: 'Integration Test Success' } }
-      })}\n`);
-      return { exitCode: 0, response: 'Mock final response' };
-    };
-  }
-  if (provider === 'opencode') return runOpencodeStreaming;
-  if (provider === 'codex') return runCodexStreaming;
-  if (provider === 'claude') return runClaudeStreaming;
-  if (provider === 'kimi') return runKimiStreaming;
-  if (provider === 'antigravity') return runAntigravityStreaming;
-  throw new Error(`Unknown provider "${provider}": no runner`);
 }
 
 function providerRequirementError(provider) {
@@ -496,7 +483,7 @@ function mergeStringLists(...values) {
 }
 
 function resolveRunProfile(profile, resourceGroup, agentDef) {
-  let provider = profile?.provider || resourceGroup?.provider || agentDef?.provider || DEFAULT_PROVIDER;
+  let provider = profile?.provider || resourceGroup?.provider || agentDef?.provider || defaultProvider();
   let reasoningEffort = normalizeReasoningEffort(
     profileOption(profile, 'reasoningEffort', 'reasoning_effort')
     ?? resourceGroup?.reasoningEffort
@@ -526,6 +513,52 @@ function resolveRunProfile(profile, resourceGroup, agentDef) {
       agentDef?.allowed_tools
     ),
     label: profile?.label || null,
+  };
+}
+
+/**
+ * Resolve every runtime profile and route it through the enabled-provider and model routing
+ * policies. A profile on a disabled provider or with a refused model is dropped from the chain (the
+ * run never falls back to it); when none is left the first refusal is returned.
+ *
+ * @param {object[]} runtimeProfiles
+ * @param {object|null} resourceGroup
+ * @param {object|null} agentDef
+ * @param {object} request stage, role, complexity, escalation and authorization of the run
+ * @returns {{ok: true, profiles: object[], skipped: object[]} | {ok: false, refusal: object}}
+ */
+function routeRuntimeProfiles(runtimeProfiles, resourceGroup, agentDef, request) {
+  let profiles = [];
+  let skipped = [];
+  for (let [index, runtimeProfile] of runtimeProfiles.entries()) {
+    let profile = resolveRunProfile(runtimeProfile, resourceGroup, agentDef);
+    let route = resolveExecutionRoute({
+      ...request,
+      provider: profile.provider,
+      model: profile.model,
+      source: index === 0 ? request.source : `${request.source} fallback profile ${index + 1}`,
+    });
+    if (route.ok) {
+      profiles.push({
+        ...profile,
+        provider: route.provider,
+        model: route.model,
+        routing: route.routing,
+      });
+    } else {
+      skipped.push(route.refusal);
+    }
+  }
+  if (!profiles.length) {
+    return {
+      ok: false,
+      refusal: skipped[0],
+    };
+  }
+  return {
+    ok: true,
+    profiles,
+    skipped,
   };
 }
 
@@ -832,20 +865,11 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     };
   }
 
-  // Host admission (src/runner/host-admission.js): the named provider's 429 cooldown, the
-  // maxConcurrent limit, host memory and CPU, and the load-derived agent limit. Group profiles
-  // are also checked per attempt (a cooling provider falls back to the next profile). A caller
-  // with its own durable queue (the board passes admission_id) or wait_for_capacity:false gets the
-  // structured "not started" refusal and keeps the work queued; any other caller gets its task id
-  // now and the task waits here, without model calls, until the host admits it.
-  const admissionInput = () => ({
-    runningTaskCount: countStartedTasks(),
-    maxConcurrent: config.limits.maxConcurrent,
-    provider: args.provider || null,
-  });
-  const admission = evaluateHostAdmission(admissionInput());
-  const callerQueues = isNonEmptyString(args.admission_id) || args.wait_for_capacity === false;
-  if (!admission.admitted && callerQueues) return admissionRefusalResult(admission);
+  // An explicitly named provider must be enabled: refused before anything is resolved or rotated.
+  if (isNonEmptyString(args.provider)) {
+    let named = resolveProvider(args.provider, { source: 'delegate_task' });
+    if (!named.ok) return routeRefusalResult({ kind: 'provider', ...named });
+  }
 
   let prompt = args.prompt;
 
@@ -920,6 +944,46 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
       };
     }
   }
+
+  // Provider and model of every attempt (src/runner/execution-route.js): enabled providers only, an
+  // exact model from the routing policy (stage, role, complexity) or the explicit override, checked by
+  // the tier guard. Nothing below runs on a refused route.
+  const runtimeProfiles = buildRuntimeFallbackProfiles(args, resourceGroup, resourceProfile);
+  const routed = routeRuntimeProfiles(runtimeProfiles, resourceGroup, agentDef, {
+    source: 'delegate_task',
+    stage: args.stage ?? null,
+    role: agentDef?.slug ?? (isNonEmptyString(args.agent_slug) ? args.agent_slug : null),
+    complexity: args.complexity ?? null,
+    escalation: args.escalation ?? null,
+    authorization: args.model_authorization ?? null,
+  });
+  if (!routed.ok) return routeRefusalResult(routed.refusal);
+  const routedProfiles = routed.profiles;
+  const primaryRoute = routedProfiles[0];
+  if (primaryRoute.routing.deterministic) {
+    return routeRefusalResult({
+      kind: 'routing',
+      reason: 'deterministic_operation',
+      message: `❌ ${primaryRoute.routing.reason} Run it without an agent. Nothing was started.`,
+      provider: null,
+      stage: primaryRoute.routing.stage,
+    });
+  }
+
+  // Host admission (src/runner/host-admission.js): the run's provider (enabled, and its 429
+  // cooldown), the maxConcurrent limit, host memory and CPU, and the load-derived agent limit. Group
+  // profiles are also checked per attempt (a cooling provider falls back to the next profile). A
+  // caller with its own durable queue (the board passes admission_id) or wait_for_capacity:false gets
+  // the structured "not started" refusal and keeps the work queued; any other caller gets its task id
+  // now and the task waits here, without model calls, until the host admits it.
+  const admissionInput = () => ({
+    runningTaskCount: countStartedTasks(),
+    maxConcurrent: config.limits.maxConcurrent,
+    provider: primaryRoute.provider,
+  });
+  const admission = evaluateHostAdmission(admissionInput());
+  const callerQueues = isNonEmptyString(args.admission_id) || args.wait_for_capacity === false;
+  if (!admission.admitted && callerQueues) return admissionRefusalResult(admission);
 
   // Capacity: the slot ledger is the single authority. Reserve a slot under the
   // cross-process lock BEFORE spawning (admission); a board-minted admission_id
@@ -1046,16 +1110,13 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     prompt,
   });
 
-  // Route to the correct runner based on provider
-  const provider = args.provider || resourceProfile.provider || resourceGroup?.provider || agentDef?.provider || DEFAULT_PROVIDER;
+  const provider = primaryRoute.provider;
 
-  const runtimeProfiles = buildRuntimeFallbackProfiles(args, resourceGroup, resourceProfile);
   if (_cachedModels.length > 0) {
     const knownIds = knownOpenCodeModels()
       .map(model => typeof model === 'string' ? model : model?.id)
       .filter(Boolean);
-    const unknownProfile = runtimeProfiles
-      .map(profile => resolveRunProfile(profile, resourceGroup, agentDef))
+    const unknownProfile = routedProfiles
       .find(profile => isUnknownOpenCodeModel(profile.provider, profile.model, knownIds));
 
     if (unknownProfile) {
@@ -1104,7 +1165,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     prompt,
     cwd,
     taskSecret,
-    model: args.model ?? resourceProfile.model ?? resourceGroup?.model ?? agentDef?.model ?? agentDef?.models?.[0],
+    model: primaryRoute.model,
     reasoningEffort: normalizeReasoningEffort(
       args.reasoningEffort
       ?? args.reasoning_effort
@@ -1132,14 +1193,14 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     chat_id: args.chat_id,
   };
 
-  const hasRuntimeFallback = runtimeProfiles.length > 1;
+  const hasRuntimeFallback = routedProfiles.length > 1;
   let providerError = providerRequirementError(provider);
   if (providerError && !hasRuntimeFallback) return providerError;
 
   const executionConfig = {
     resourceGroup: resourceGroupName,
     group: resourceGroup,
-    runtimeProfiles,
+    runtimeProfiles: routedProfiles,
     provider,
     model: taskOpts.model ?? null,
     approvalMode: resolvedMode,
@@ -1156,6 +1217,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     {
       provider,
       model: taskOpts.model ?? null,
+      routing: primaryRoute.routing,
       reasoningEffort: taskOpts.reasoningEffort ?? null,
       serviceTier: taskOpts.serviceTier ?? null,
       runner: args.runner ?? null,
@@ -1173,8 +1235,8 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
 
   async function runWithProfileFallback() {
     let lastResult = null;
-    for (let index = 0; index < runtimeProfiles.length; index++) {
-      let profile = resolveRunProfile(runtimeProfiles[index], resourceGroup, agentDef);
+    for (let index = 0; index < routedProfiles.length; index++) {
+      let profile = routedProfiles[index];
       let requirementError = providerRequirementError(profile.provider);
       let cooling = getRateLimitCooldown(profile.provider);
       let result;
@@ -1198,7 +1260,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
         try {
           result = await runFn(attemptOpts);
         } catch (err) {
-          if (index >= runtimeProfiles.length - 1) throw err;
+          if (index >= routedProfiles.length - 1) throw err;
           result = makeProviderFailureResult(err.message || 'provider runner failed');
         }
       }
@@ -1206,11 +1268,11 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
       // A failed attempt that reports a rate limit opens a cooldown for its provider only.
       if (!cooling.active) recordRateLimitFromResult(result, profile.provider);
       lastResult = result;
-      if (!isFailedRunResult(result) || index >= runtimeProfiles.length - 1) {
+      if (!isFailedRunResult(result) || index >= routedProfiles.length - 1) {
         return result;
       }
 
-      let nextProfile = resolveRunProfile(runtimeProfiles[index + 1], resourceGroup, agentDef);
+      let nextProfile = routedProfiles[index + 1];
       pushTaskEvent(taskId, {
         type: 'provider_fallback',
         resourceGroup: resourceGroupName,
@@ -1218,7 +1280,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
         to: nextProfile,
         reason: resultFailureReason(result),
         attempt: index + 2,
-        total: runtimeProfiles.length,
+        total: routedProfiles.length,
       });
       console.error(`[agent-pool] Provider fallback for task ${taskId}: ${profile.provider}/${profile.model || 'default'} -> ${nextProfile.provider}/${nextProfile.model || 'default'}`);
     }
@@ -1246,12 +1308,20 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
   const load = getSystemLoad();
   const loadInfo = load.warning ? `\n\n${load.warning}` : '';
   const waitInfo = admission.admitted ? '' : `\n\nWaiting for capacity, starts automatically: ${admission.message}`;
+  const routeInfo = `\n- **Model**: ${provider}/${taskOpts.model ?? 'none'} (${primaryRoute.routing.source}: ${primaryRoute.routing.reason})`;
 
   return {
     content: [{
       type: 'text',
-      text: `${emoji} ${label}\n\n- **Task ID**: \`${taskId}\`\n- **Mode**: ${mode}${runnerInfo}${skillInfo}${policyInfo}\n- **Prompt**: ${preview(args.prompt, 100)}...${loadInfo}${waitInfo}\n\nUse \`get_task_result\` with this task_id to check status.`,
+      text: `${emoji} ${label}\n\n- **Task ID**: \`${taskId}\`\n- **Mode**: ${mode}${routeInfo}${runnerInfo}${skillInfo}${policyInfo}\n- **Prompt**: ${preview(args.prompt, 100)}...${loadInfo}${waitInfo}\n\nUse \`get_task_result\` with this task_id to check status.`,
     }],
+    structuredContent: {
+      taskId,
+      routing: {
+        ...primaryRoute.routing,
+        skippedProfiles: routed.skipped,
+      },
+    },
   };
 }
 
@@ -1392,13 +1462,23 @@ function handleScheduleTask(args = {}) {
   if (args.provider && !isValidProvider(args.provider)) {
     return { content: [{ type: 'text', text: unknownProviderMessage(args.provider, 'schedule_task') }], isError: true };
   }
+  // Checked now and again by the daemon at each run (the policy may change in between).
+  let route = resolveExecutionRoute({
+    source: 'schedule_task',
+    provider: args.provider,
+    stage: 'schedule',
+    complexity: args.complexity ?? null,
+    model: args.model,
+  });
+  if (!route.ok) return routeRefusalResult(route.refusal);
   try {
-    let provider = args.provider || DEFAULT_PROVIDER;
+    let provider = route.provider;
     const result = addSchedule(cwd, {
       prompt: args.prompt,
       cron: args.cron,
       provider,
-      model: args.model,
+      model: route.model,
+      complexity: args.complexity ?? null,
       reasoningEffort: normalizeReasoningEffort(args.reasoningEffort ?? args.reasoning_effort, provider),
       serviceTier: normalizeServiceTier(args.serviceTier ?? args.service_tier, provider),
       skill: args.skill,
@@ -1497,8 +1577,21 @@ function handleCreatePipeline(args) {
   if (badStep >= 0) {
     return { content: [{ type: 'text', text: unknownProviderMessage(args.steps[badStep].provider, `create_pipeline steps[${badStep}]`) }], isError: true };
   }
+  // A step's explicit provider and model are checked now; the daemon routes every step again when it
+  // starts it (a group step's provider and model come from the group at that time).
+  for (let [index, step] of args.steps.entries()) {
+    if (step.type === 'execution_node' || (!step.provider && !step.model)) continue;
+    let route = resolveExecutionRoute({
+      source: `create_pipeline steps[${index}]`,
+      provider: step.provider,
+      stage: 'pipeline',
+      complexity: step.complexity ?? null,
+      model: step.model,
+    });
+    if (!route.ok) return routeRefusalResult(route.refusal);
+  }
   let steps = args.steps.map(step => {
-    let provider = step.provider || DEFAULT_PROVIDER;
+    let provider = step.provider || defaultProvider();
     return {
       ...step,
       reasoningEffort: normalizeReasoningEffort(step.reasoningEffort ?? step.reasoning_effort, provider),
@@ -1817,8 +1910,8 @@ function formatGroupFallbackDetails(group) {
  * @returns {string}
  */
 function formatProfileFallback(profile, group) {
-  let provider = profile.provider || group.provider || DEFAULT_PROVIDER;
-  let model = profile.model || group.model || 'default';
+  let provider = profile.provider || group.provider || defaultProvider();
+  let model = profile.model || group.model || 'routed';
   return `${provider}/${model}`;
 }
 
@@ -1970,7 +2063,7 @@ async function handleDelegateToGroup(args) {
     const delegateArgs = {
       prompt: count > 1 ? `[Agent ${i + 1}/${count} in group "${args.group}"]\n\n${args.prompt}` : args.prompt,
       cwd,
-      provider: args.provider || profile.provider || group.provider || DEFAULT_PROVIDER,
+      provider: args.provider || profile.provider || group.provider || undefined,
       model: args.model || profile.model || group.model || undefined,
       reasoningEffort: args.reasoningEffort ?? args.reasoning_effort ?? profile.profile?.reasoningEffort ?? profile.profile?.reasoning_effort,
       serviceTier: args.serviceTier ?? args.service_tier ?? profile.profile?.serviceTier ?? profile.profile?.service_tier,

@@ -91,8 +91,10 @@ export function createPipeline(cwd, { name, steps, onError }) {
     steps: steps.map((s, i) => ({
       name: s.name,
       prompt: s.prompt || null,
-      provider: s.provider || 'codex',
+      // Unset provider and model are routed by the policies when the daemon starts the step.
+      provider: s.provider || null,
       model: s.model || null,
+      complexity: s.complexity || null,
       reasoningEffort: normalizeOptionalSetting(s.reasoningEffort ?? s.reasoning_effort, 'reasoningEffort'),
       serviceTier: normalizeOptionalSetting(s.serviceTier ?? s.service_tier, 'serviceTier'),
       contentSource: s.contentSource || s.content_source || null,
