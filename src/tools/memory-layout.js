@@ -49,16 +49,35 @@ function globSignalMatches(pattern, files, cwd) {
   return Boolean(prefix && normalizedFiles.some(file => file.startsWith(prefix)));
 }
 
-function contextIsActive(context, files, cwd) {
-  if (context.scope === 'global') return true;
-  let activation = context.activation || {};
+/**
+ * Whether a Team Memory source's activation conditions hold: a global source always, otherwise any of its
+ * signals: the task text (`anyText`), touched files and repository paths (`anyFiles`, `anyPaths`) or a
+ * dependency of the repository (`anyDependencies`). Shared by the local resolver and the Portal's
+ * preparation of runs from the cloud metadata catalog.
+ * @param {{ scope?: string|null, activation?: Record<string, string[]>|null }} source
+ * @param {{ files?: string[], cwd?: string, text?: string }} signals
+ * @returns {boolean}
+ */
+export function activationMatches(source, { files = [], cwd = process.cwd(), text = '' } = {}) {
+  if (source.scope === 'global') return true;
+  let activation = source.activation || {};
+  let anyText = activation.anyText || [];
   let anyFiles = activation.anyFiles || [];
   let anyPaths = activation.anyPaths || [];
   let anyDependencies = activation.anyDependencies || [];
+  let haystack = String(text || '').toLowerCase();
 
-  return anyFiles.some(signal => globSignalMatches(signal, files, cwd))
+  return anyText.some(signal => signal && haystack.includes(String(signal).toLowerCase()))
+    || anyFiles.some(signal => globSignalMatches(signal, files, cwd))
     || anyPaths.some(signal => globSignalMatches(signal, files, cwd))
     || anyDependencies.some(dep => hasDependency(cwd, dep));
+}
+
+function contextIsActive(context, files, cwd) {
+  return activationMatches(context, {
+    files,
+    cwd,
+  });
 }
 
 function scanMarkdownFiles(dir, options = {}) {

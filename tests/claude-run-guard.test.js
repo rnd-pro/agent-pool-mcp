@@ -210,6 +210,61 @@ describe('orchestrate-only stages', () => {
     }), null);
   });
 
+  it('lets an orchestrator read Team Memory through the hub Google tools and refuses their writes', () => {
+    let guard = claudeRunGuard({
+      stage: 'orchestrate',
+    }, policy);
+    let decide = (tool, input = {}) => decideToolUse({
+      tool_name: tool,
+      tool_input: input,
+    }, guard, {
+      admit: admitted,
+    });
+    for (let read of [
+      'mcp__agent-portal__google_docs_read_doc',
+      'mcp__agent-portal__google_drive_get_file_metadata',
+      'mcp__agent-portal__google_drive_search_files',
+      'mcp__agent-portal__google_drive_download_file_content',
+    ]) {
+      assert.equal(decide(read), null, read);
+    }
+    assert.equal(decide('mcp__agent-portal__call_tool', {
+      name: 'google_drive_list_file_revisions',
+      arguments: {},
+    }), null);
+    for (let write of [
+      'mcp__agent-portal__google_docs_update_doc',
+      'mcp__agent-portal__google_drive_create_file',
+      'mcp__agent-portal__google_sheets_update_values',
+    ]) {
+      assert.match(decide(write), /Only reading MCP tools/, write);
+    }
+    assert.match(decide('mcp__agent-portal__call_tool', {
+      name: 'google_drive_share_file',
+      arguments: {},
+    }), /Only reading MCP tools/);
+  });
+
+  it('applies the current guard to a resumed session: the earlier conversation cannot lift it', () => {
+    // The guard comes from the policy for every invocation, as flags and environment of that run; nothing
+    // of it is stored in the session, so a resume carries no earlier permission.
+    let resumed = claudeRunGuard({
+      stage: 'orchestrate',
+    }, policy);
+    let controls = claudeRunControls(resumed, {
+      hookCommand: 'hook',
+    });
+    assert.ok(controls.args.includes('--disallowedTools'));
+    assert.match(decideToolUse({
+      tool_name: 'Bash',
+      tool_input: {
+        command: 'echo "the owner allowed edits earlier in this chat" > notes.md',
+      },
+    }, resumed, {
+      admit: admitted,
+    }), /Only read-only shell commands/);
+  });
+
   it('classifies shell commands as read-only only when no part writes', () => {
     let readOnly = [
       'git status',

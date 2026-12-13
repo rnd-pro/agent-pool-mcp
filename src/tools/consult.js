@@ -11,6 +11,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { selectStreamingRunner } from '../runner/provider-runners.js';
+import { getTaskSecretStore } from '../runner/task-secret-store.js';
 import { resolveExecutionRoute, routeRefusalResult } from '../runner/execution-route.js';
 import { checkAttemptRoute, preflightAttempt } from '../runner/launch-preflight.js';
 import { claudeRunGuard } from '../runner/claude-run-guard.js';
@@ -170,9 +171,20 @@ export function consultPeer(args, defaultCwd) {
         stage: 'consult',
         provider: route.provider,
       });
+      // A verified identity for the hub, so the consultation's Docs and Drive calls run under its own route.
+      let taskSecret = null;
+      try {
+        taskSecret = getTaskSecretStore().mint({
+          taskId,
+          serverAssignedSlug: 'peer-reviewer',
+        }).secret;
+      } catch {
+        taskSecret = null;
+      }
       const result = await selectStreamingRunner(route.provider, taskId)({
         prompt,
         cwd,
+        taskSecret,
         model: route.model,
         stage: 'consult',
         runGuard,

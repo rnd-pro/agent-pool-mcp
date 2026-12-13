@@ -83,7 +83,9 @@ const READ_ONLY_GIT = new Set([
 ]);
 
 // MCP tools an orchestrate-only stage may call: reads by name, and the board actions that read or delegate.
-const READ_ONLY_MCP_TOOL = /^(get|list|read|search|find|discover|describe|recall)(_|$)/;
+const READ_ONLY_MCP_TOOL = /^(get|list|read|search|find|discover|describe|recall|download)(_|$)/;
+// The Portal hub names the Google Workspace tools `google_<product>_<tool>`: judged by the Workspace tool.
+const WORKSPACE_TOOL_PREFIX = /^google_(docs|drive|sheets)_/;
 const BOARD_TOOL = 'workflow_board';
 const BOARD_READ_OR_DELEGATE_ACTIONS = new Set([
   'help',
@@ -291,7 +293,7 @@ export function isReadOnlyMcpCall(tool, input = {}) {
     args = args.arguments && typeof args.arguments === 'object' ? args.arguments : {};
   }
   if (name === BOARD_TOOL) return BOARD_READ_OR_DELEGATE_ACTIONS.has(String(args.action ?? ''));
-  return READ_ONLY_MCP_TOOL.test(name);
+  return READ_ONLY_MCP_TOOL.test(name.replace(WORKSPACE_TOOL_PREFIX, ''));
 }
 
 /**
