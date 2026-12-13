@@ -118,6 +118,29 @@ describe('task results', () => {
     assert.equal(task.sessionId, 'session-2');
   });
 
+  it('names a reported USD figure as an API-equivalent estimate, not a cost', () => {
+    fs.mkdirSync(TEST_CWD, { recursive: true });
+    createTask('estimate-result-task', 'prompt', null, 'plan', TEST_CWD, 'reviewer', 'parent-chat', 'chat-1');
+    completeTask('estimate-result-task', {
+      exitCode: 0,
+      response: 'Done',
+      stats: {
+        total_tokens: 10,
+        cost: 0.01234,
+        consultations: {
+          count: 1,
+          tokens: 5,
+          costUsd: 0.002,
+        },
+      },
+    });
+    let text = formatTaskResult('estimate-result-task').content[0].text;
+    removeTask('estimate-result-task');
+    assert.match(text, /^- API-equivalent estimate: \$0\.0123$/m);
+    assert.match(text, /- Consultations: 1 \(5 tokens, API-equivalent estimate \$0\.0020\)/);
+    assert.doesNotMatch(text, /Cost:/);
+  });
+
   it('returns the record of a failed run, so a caller can see its route check', () => {
     fs.mkdirSync(TEST_CWD, { recursive: true });
     createTask('stopped-route-task', 'prompt', null, 'plan', TEST_CWD);

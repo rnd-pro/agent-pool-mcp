@@ -118,7 +118,9 @@ describe('consultation limits per initiator', () => {
       },
       cost: 0.06,
     });
-    assert.equal(consultationRefusal(getTask('dl-initiator'), 'dl-initiator', limits).reason, 'spend_limit');
+    let spendRefusal = consultationRefusal(getTask('dl-initiator'), 'dl-initiator', limits);
+    assert.equal(spendRefusal.reason, 'spend_limit');
+    assert.match(spendRefusal.message, /reached an API-equivalent estimate of \$/);
     assert.equal(consultationRefusal(getTask('dl-initiator'), 'dl-initiator', {
       ...limits,
       maxSpendUsd: null,

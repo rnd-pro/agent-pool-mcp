@@ -145,7 +145,7 @@ export function consultationRefusal(parent, parentId, limits) {
   if (limits.maxSpendUsd !== null && Number.isFinite(spent) && spent >= limits.maxSpendUsd) {
     return {
       reason: 'spend_limit',
-      message: `The initiator's consultations cost $${spent.toFixed(4)}, at the limit of $${limits.maxSpendUsd} (delegation.maxSpendUsd).`,
+      message: `The initiator's consultations reached an API-equivalent estimate of $${spent.toFixed(4)}, at the limit of $${limits.maxSpendUsd} (delegation.maxSpendUsd).`,
     };
   }
   return null;
