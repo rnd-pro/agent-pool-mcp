@@ -162,6 +162,33 @@ describe('claude stream events', () => {
     ]);
   });
 
+  it('reports a rate limit only when its status or window changes', () => {
+    let normalizer = createClaudeStreamNormalizer();
+    let limit = (status, rateLimitType) => ({
+      type: 'rate_limit_event',
+      rate_limit_info: {
+        status,
+        resetsAt: 1900000000,
+        rateLimitType,
+        overageStatus: 'rejected',
+        isUsingOverage: false,
+      },
+      session_id: SESSION,
+    });
+    let reported = [
+      limit('allowed', 'seven_day'),
+      limit('allowed', 'seven_day'),
+      limit('allowed_warning', 'seven_day'),
+      limit('allowed_warning', 'five_hour'),
+      limit('allowed_warning', 'five_hour'),
+    ].flatMap(event => normalizer.normalize(event));
+    assert.deepEqual(reported.map(event => [event.type, event.status, event.rateLimitType, event.resetsAt]), [
+      ['rate_limit', 'allowed', 'seven_day', 1900000000],
+      ['rate_limit', 'allowed_warning', 'seven_day', 1900000000],
+      ['rate_limit', 'allowed_warning', 'five_hour', 1900000000],
+    ]);
+  });
+
   it('extracts tool calls and results of the real user-event shape', () => {
     let events = fixtureStream();
     assert.deepEqual(extractToolCalls(events).map(call => call.id), ['toolu_fx_A', 'toolu_fx_B', 'toolu_fx_C']);

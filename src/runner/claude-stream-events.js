@@ -136,6 +136,8 @@ export function createClaudeStreamNormalizer({ requestedModel = null, subagentMo
   let threadModels = new Map();
   /** @type {Map<string, string>} */
   let toolNames = new Map();
+  /** @type {string|null} the last reported rate limit status and window */
+  let rateLimitState = null;
 
   function modelEvent(model, parentToolUseId) {
     if (typeof model !== 'string' || !model) return null;
@@ -247,6 +249,24 @@ export function createClaudeStreamNormalizer({ requestedModel = null, subagentMo
         }];
       }
       return [];
+    }
+
+    if (event.type === 'rate_limit_event') {
+      // Reported on every turn; forwarded only when the status or its window changes.
+      let info = event.rate_limit_info ?? {};
+      let status = shortText(info.status, 40);
+      let window = shortText(info.rateLimitType, 40);
+      let state = `${status}|${window}`;
+      if (!status || state === rateLimitState) return [];
+      rateLimitState = state;
+      return [{
+        type: 'rate_limit',
+        status,
+        rateLimitType: window,
+        resetsAt: count(info.resetsAt),
+        overageStatus: shortText(info.overageStatus, 40),
+        usingOverage: info.isUsingOverage === true,
+      }];
     }
 
     if (event.type === 'error') {
