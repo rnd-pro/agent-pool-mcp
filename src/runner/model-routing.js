@@ -70,6 +70,9 @@ export const OBSERVED_MODEL_ACTIONS = Object.freeze(['alert', 'fail']);
  * @property {Record<string, ModelTier>} modelTiers extra exact model -> tier classifications
  * @property {import('./delegation-limits.js').NativeSubagentPolicy} nativeSubagents Claude Code's own sub-agents in a run
  * @property {string[]} orchestrateOnlyStages stages that plan and delegate and may not execute
+ * @property {string[]} readOnlyStages stages whose runs may not edit: edit and MCP write tools are refused,
+ *   the shell stays (tests and checks run); the Portal checks the worktree is unchanged after the run.
+ *   Empty by default; independent audits always run read-only.
  * @property {LayerOverrides} overrides explicit exact model pins per stage and role
  * @property {{default: ApprovalMode, stages: Record<string, ApprovalMode>}} toolCeilings
  * @property {{default: RunLimit, stages: Record<string, RunLimit>}} limits run time limits
@@ -150,6 +153,7 @@ export function builtInModelRouting() {
       'orchestrate',
       'scope',
     ],
+    readOnlyStages: [],
     overrides: {
       stages: {},
       roles: {},
@@ -380,6 +384,7 @@ export function mergeModelRouting(base, override = {}) {
     },
     nativeSubagents: mergeNativeSubagents(base.nativeSubagents, next.nativeSubagents, tier => isTier(tier) && tierRank(tier) <= tierRank(maxTier)),
     orchestrateOnlyStages: Array.isArray(next.orchestrateOnlyStages) ? next.orchestrateOnlyStages.map(String) : base.orchestrateOnlyStages,
+    readOnlyStages: Array.isArray(next.readOnlyStages) ? next.readOnlyStages.map(String) : base.readOnlyStages,
     overrides: {
       stages: {
         ...base.overrides.stages,

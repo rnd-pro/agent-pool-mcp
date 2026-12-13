@@ -1150,12 +1150,14 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   // stage, its tools (src/runner/claude-run-guard.js). The decision is recorded with the route.
   const runGuard = claudeRunGuard({
     stage: primaryRoute.routing.stage,
+    readOnly: args.read_only === true,
   });
   const routingRecord = {
     ...primaryRoute.routing,
     ...(primaryRoute.provider === 'claude' ? {
       subagentModel: runGuard.subagents?.model ?? null,
       orchestrateOnly: runGuard.orchestrateOnly,
+      readOnly: runGuard.readOnly,
     } : {}),
   };
   const taskOpts = {

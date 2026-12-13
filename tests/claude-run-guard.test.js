@@ -471,3 +471,50 @@ describe('run guard hook process', () => {
     assert.equal(countGuardRefusals(events), 1);
   });
 });
+
+describe('read-only stage guard (configurable, off by default)', () => {
+  let event = (tool_name, tool_input = {}) => ({
+    tool_name,
+    tool_input,
+  });
+
+  it('is off for every stage by default and on for a stage listed in readOnlyStages or an explicit read-only run', () => {
+    assert.deepEqual(policy.readOnlyStages, []);
+    assert.equal(claudeRunGuard({ stage: 'audit' }, policy).readOnly, false);
+    let configured = mergeModelRouting(policy, { readOnlyStages: ['audit'] });
+    assert.equal(claudeRunGuard({ stage: 'audit' }, configured).readOnly, true);
+    assert.equal(claudeRunGuard({ stage: 'execute' }, configured).readOnly, false);
+    assert.equal(claudeRunGuard({ stage: 'audit', readOnly: true }, policy).readOnly, true);
+    assert.equal(claudeRunGuard({ stage: 'orchestrate', readOnly: true }, policy).readOnly, false, 'orchestrate keeps its stricter guard');
+  });
+
+  it('removes the edit tools and hooks edits and MCP tools, but not the shell', () => {
+    let controls = claudeRunControls(claudeRunGuard({ stage: 'audit', readOnly: true }, policy), {
+      hookCommand: 'hook',
+    });
+    let disallowed = controls.args.indexOf('--disallowedTools');
+    assert.deepEqual(controls.args.slice(disallowed + 1), ['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
+    let settings = JSON.parse(controls.args[controls.args.indexOf('--settings') + 1]);
+    let matcher = settings.hooks.PreToolUse[0].matcher.split('|');
+    assert.ok(matcher.includes('Edit') && matcher.includes('mcp__.*'));
+    assert.ok(!matcher.includes('Bash'));
+  });
+
+  it('refuses edits and MCP writes, allows reads and any shell command', () => {
+    let guard = claudeRunGuard({ stage: 'audit', readOnly: true }, policy);
+    for (let tool of ['Edit', 'Write', 'NotebookEdit', 'MultiEdit']) {
+      assert.match(decideToolUse(event(tool, { file_path: 'a.js' }), guard, { admit: admitted }), /read-only/);
+    }
+    assert.match(decideToolUse(event('mcp__agent-portal__call_tool', {
+      name: 'google_docs_update_document',
+      arguments: {},
+    }), guard, { admit: admitted }), /Only reading MCP tools/);
+    assert.equal(decideToolUse(event('mcp__agent-portal__call_tool', {
+      name: 'google_docs_get_document',
+      arguments: {},
+    }), guard, { admit: admitted }), null);
+    assert.equal(decideToolUse(event('Read', { file_path: 'a.js' }), guard, { admit: admitted }), null);
+    assert.equal(decideToolUse(event('Bash', { command: 'npm test' }), guard, { admit: admitted }), null);
+    assert.equal(decideToolUse(event('Bash', { command: 'echo x > notes.txt' }), guard, { admit: admitted }), null, 'shell writes are caught by the worktree check');
+  });
+});

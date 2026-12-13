@@ -22,6 +22,11 @@
  * board's decompose action stays open: it is the delegation path. A hook that cannot read its event or
  * the run's guard refuses the call.
  *
+ * Read-only runs (`readOnlyStages` of the routing policy, and every independent audit) may not edit: the
+ * edit tools are removed and refused, and so are MCP tools that are not reads; the shell stays, so tests
+ * and checks run. A shell command can still write, so the Portal compares the worktree before and after
+ * the run and does not accept a run that changed it.
+ *
  * Every control is a per-run flag or environment variable: the user's Claude Code settings stay untouched.
  * Run as a script, this module is the hook: it reads the PreToolUse event on stdin and the run's guard
  * from `AGENT_POOL_RUN_GUARD`.
@@ -119,6 +124,7 @@ const HARMLESS_REDIRECT = /\d?>&\d|\d?>\s*\/dev\/null/g;
  * @typedef {object} RunGuard
  * @property {string|null} stage
  * @property {boolean} orchestrateOnly
+ * @property {boolean} [readOnly] edit and MCP write tools refused, the shell allowed
  * @property {SubagentPolicy|null} subagents null when the provider has no model for the sub-agent tier
  * @property {string|null} [slotDir] the run's sub-agent slot directory (claudeRunControls)
  */
@@ -129,15 +135,18 @@ const HARMLESS_REDIRECT = /\d?>&\d|\d?>\s*\/dev\/null/g;
  * @param {object} run
  * @param {string|null} [run.stage]
  * @param {string} [run.provider]
+ * @param {boolean} [run.readOnly] a read-only run whatever its stage (an independent audit)
  * @param {ReturnType<typeof readModelRouting>} [policy]
  * @returns {RunGuard}
  */
-export function claudeRunGuard({ stage = null, provider = 'claude' } = {}, policy = readModelRouting()) {
+export function claudeRunGuard({ stage = null, provider = 'claude', readOnly = false } = {}, policy = readModelRouting()) {
   let native = policy.nativeSubagents;
   let model = policy.models[provider]?.[native.tier] ?? null;
+  let orchestrateOnly = Boolean(stage) && policy.orchestrateOnlyStages.includes(stage);
   return {
     stage,
-    orchestrateOnly: Boolean(stage) && policy.orchestrateOnlyStages.includes(stage),
+    orchestrateOnly,
+    readOnly: !orchestrateOnly && (readOnly === true || (Boolean(stage) && (policy.readOnlyStages ?? []).includes(stage))),
     subagents: model ? {
       model,
       tier: native.tier,
@@ -191,6 +200,7 @@ export function claudeRunControls(guard, { hookCommand = runGuardHookCommand(), 
   let matchers = [
     ...AGENT_TOOLS,
     ...(guard.orchestrateOnly ? [...WRITE_TOOLS, 'Bash', MCP_TOOL_MATCHER] : []),
+    ...(guard.readOnly ? [...WRITE_TOOLS, MCP_TOOL_MATCHER] : []),
   ];
   let args = [];
   if (matchers.length) {
@@ -211,7 +221,7 @@ export function claudeRunControls(guard, { hookCommand = runGuardHookCommand(), 
     };
     args.push('--settings', JSON.stringify(settings));
   }
-  if (guard.orchestrateOnly) args.push('--disallowedTools', ...WRITE_TOOLS);
+  if (guard.orchestrateOnly || guard.readOnly) args.push('--disallowedTools', ...WRITE_TOOLS);
   return {
     env,
     args,
@@ -324,6 +334,7 @@ export function decideToolUse(event, guard, { admit = () => evaluateHostAdmissio
     let refusal = decideSubagent(event?.tool_input, guard, admit);
     if (refusal) return refusal;
   }
+  if (guard.readOnly) return decideReadOnly(tool, event?.tool_input, guard);
   if (!guard.orchestrateOnly) return null;
   let orchestrateOnly = `${RUN_GUARD_MARK} The ${guard.stage} stage plans and delegates; it does not execute.`;
   let redirect = 'Put the plan in your answer (the execute stage runs it) or create child cards with the workflow_board decompose action.';
@@ -333,6 +344,24 @@ export function decideToolUse(event, guard, { admit = () => evaluateHostAdmissio
   }
   if (tool.startsWith('mcp__') && !isReadOnlyMcpCall(tool, event?.tool_input)) {
     return `${orchestrateOnly} Only reading MCP tools run here. ${redirect}`;
+  }
+  return null;
+}
+
+/**
+ * A read-only run: no edit tool and no MCP write; any shell command runs (the Portal's worktree check
+ * catches a shell write).
+ *
+ * @param {string} tool
+ * @param {object|undefined} input
+ * @param {RunGuard} guard
+ * @returns {string|null}
+ */
+function decideReadOnly(tool, input, guard) {
+  let readOnly = `${RUN_GUARD_MARK} This ${guard.stage ?? 'review'} run is read-only.`;
+  if (WRITE_TOOLS.includes(tool)) return `${readOnly} ${tool} is refused; report the change you would make in your answer.`;
+  if (tool.startsWith('mcp__') && !isReadOnlyMcpCall(tool, input)) {
+    return `${readOnly} Only reading MCP tools run here; report what should be written in your answer.`;
   }
   return null;
 }

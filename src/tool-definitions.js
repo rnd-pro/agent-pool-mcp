@@ -73,6 +73,10 @@ const ROUTING_PROPERTIES = {
     type: 'object',
     description: 'Owner authorization record {approvedBy, reason} for a model above the approved tier (premium also needs allowPremium in the policy).',
   },
+  read_only: {
+    type: 'boolean',
+    description: 'Run read-only whatever the stage (an independent audit): edit and MCP write tools are refused, the shell stays. The policy\'s readOnlyStages make stages read-only by default.',
+  },
   stage_skills: {
     type: 'array',
     items: { type: 'string' },
