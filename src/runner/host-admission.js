@@ -12,6 +12,7 @@
  *   (`recommendedMaxParallelTasks`); retry when a task ends or the load drops.
  * - `group_capacity`: a resource group's `max_agents` slots are taken (decided by the slot ledger).
  * - `quota`: the provider's quota window was reported used up (provider-availability.js); retry at `until`.
+ * - `queued`: capacity is free, but waiters ranked ahead hold it (admission-queue.js); retry when one starts.
  *
  * Three reasons are not a wait but `terminal`; the work must not wait for them and never falls back:
  * `provider_disabled` (the provider is not enabled in the enabled-provider policy, provider-policy.js),
@@ -34,10 +35,27 @@ export const ADMISSION_REASONS = [
   'host_processes',
   'group_capacity',
   'quota',
+  'queued',
   'provider_disabled',
   'auth_mode',
   'paid_credits',
 ];
+
+/**
+ * The wait class of each non-terminal reason: `resource` (host, concurrency, group or queue order) or
+ * `quota` (provider window). The Portal adds `dependency`, `context`, `orchestrator` and `approval`
+ * waits on its side; a terminal reason is a failure, never a wait.
+ */
+export const ADMISSION_WAIT_CLASSES = Object.freeze({
+  cooldown: 'quota',
+  quota: 'quota',
+  concurrency: 'resource',
+  host_memory: 'resource',
+  host_cpu: 'resource',
+  host_processes: 'resource',
+  group_capacity: 'resource',
+  queued: 'resource',
+});
 
 /** Interval of the deterministic re-check while a task waits for admission. */
 export const ADMISSION_RECHECK_MS = 15_000;
@@ -46,6 +64,7 @@ export const ADMISSION_RECHECK_MS = 15_000;
  * @typedef {object} AdmissionRefusal
  * @property {true} notStarted
  * @property {string} reason one of ADMISSION_REASONS
+ * @property {string|null} waitClass ADMISSION_WAIT_CLASSES of the reason; null for a terminal reason
  * @property {string} message human-readable, ends with "Task not started."
  * @property {number|null} until epoch ms when a known window ends (cooldown), else null
  * @property {number|null} retryAfterMs ms until `until`, else null (wait for a task to end or the load to drop)
@@ -84,6 +103,7 @@ export function admissionRefusal(reason, message, {
   return {
     notStarted: true,
     reason,
+    waitClass: ADMISSION_WAIT_CLASSES[reason] ?? null,
     message,
     until,
     retryAfterMs: until ? Math.max(0, until - now) : null,
@@ -238,7 +258,7 @@ export function admissionRefusalResult(refusal) {
  * known cooldown), report each new refusal reason once through `onWait`, stop when `isCancelled()` or
  * at once on a terminal refusal (returned as `refusal`).
  *
- * @param {() => ReturnType<typeof evaluateHostAdmission>} evaluate
+ * @param {() => ReturnType<typeof evaluateHostAdmission> | Promise<ReturnType<typeof evaluateHostAdmission>>} evaluate
  * @param {object} [options]
  * @param {(refusal: AdmissionRefusal) => void} [options.onWait]
  * @param {() => boolean} [options.isCancelled]
@@ -262,7 +282,10 @@ export async function waitForHostAdmission(evaluate, {
         cancelled: true,
       };
     }
+    // A synchronous evaluation stays synchronous: a caller's wake-up registered right after the call
+    // must not be missed.
     let decision = evaluate();
+    if (typeof decision?.then === 'function') decision = await decision;
     if (decision.admitted) {
       return {
         admitted: true,

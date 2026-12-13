@@ -46,7 +46,15 @@ const DELEGATE_CONTEXT_PROPERTIES = {
 const DELEGATE_ADMISSION_PROPERTY = {
   wait_for_capacity: {
     type: 'boolean',
-    description: 'When the host cannot start another agent now (provider cooldown, concurrency limit, CPU, memory or agent limit): true (default) returns the task id at once and the task starts automatically when capacity frees, without polling; false returns a structured "not started" refusal (structuredContent.admission) for callers that keep their own queue.',
+    description: 'When the host cannot start another agent now (provider cooldown, concurrency limit, CPU, memory or agent limit): true (default) returns the task id at once and the task waits in the durable admission queue, without polling, and starts when its turn comes (also after an Agent Pool restart); false returns a structured "not started" refusal (structuredContent.admission) for callers that keep their own queue.',
+  },
+  admission_project: {
+    type: 'string',
+    description: 'Project of the run for fair admission: free slots go to higher priority first, then to the project with fewer running agents.',
+  },
+  admission_priority: {
+    type: 'string',
+    description: 'Admission priority: low, normal, high or critical (default normal).',
   },
 };
 

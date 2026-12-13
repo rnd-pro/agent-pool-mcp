@@ -732,8 +732,10 @@ function runningStepCount() {
  */
 function hostAdmission(provider) {
   let effective = provider || defaultProvider();
+  // Its own steps plus the agents other launchers hold in the shared ledger (its gated steps are counted once).
+  let otherAgents = getSlotLedger().liveCountSync(admissionId => !String(admissionId).startsWith('daemon:'));
   return evaluateHostAdmission({
-    runningTaskCount: runningStepCount(),
+    runningTaskCount: runningStepCount() + otherAgents,
     provider: effective && isProviderEnabled(effective) ? effective : null,
   });
 }

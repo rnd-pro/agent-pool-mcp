@@ -29,7 +29,8 @@ import { claudeRunGuard } from './runner/claude-run-guard.js';
 import { getSlotLedger } from './runner/slot-ledger.js';
 import { getTaskSecretStore } from './runner/task-secret-store.js';
 import { createTask, completeTask, failTask, formatTaskResult, getActiveTasks, listTaskState, cancelTask, finishTask, setNotifyCallback, pushTaskEvent, countStartedTasks } from './tools/results.js';
-import { evaluateHostAdmission, admissionRefusalResult } from './runner/host-admission.js';
+import { admissionRefusalResult } from './runner/host-admission.js';
+import { admitAgent, adoptOrphanWaiters, admissionQueueSnapshot, releaseAgent, removeWaiterSpec, withdrawWaiter, writeWaiterSpec } from './runner/admission-queue.js';
 import { startWhenAdmitted } from './tools/task-admission.js';
 import { listSkills, getSkillContent, createSkill, deleteSkill, provisionSkill } from './tools/skills.js';
 import { consultPeer } from './tools/consult.js';
@@ -632,6 +633,8 @@ export function createServer() {
     _cachedModels = [];
   });
 
+  resumeWaitingTasks();
+
   // Non-blocking history rotation
   runHistoryCleanup().catch((err) => {
     console.error(`[agent-pool] History cleanup failed: ${err.message}`);
@@ -776,8 +779,9 @@ async function handleReleaseSlot(args = {}) {
   };
 }
 
-function handleListTasks() {
-  return { content: [{ type: 'text', text: JSON.stringify(listTaskState(), null, 2) }] };
+async function handleListTasks() {
+  let admissionQueue = await admissionQueueSnapshot().catch(error => ({ error: error.message }));
+  return { content: [{ type: 'text', text: JSON.stringify({ ...listTaskState(), admissionQueue }, null, 2) }] };
 }
 
 function handleGetBoardState(args) {
@@ -839,7 +843,7 @@ function handleUntrackFiles(args) {
  * @param {string} defaults.label - Status label
  * @returns {{content: Array<{type: string, text: string}>}}
  */
-async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
+async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskId: adoptedTaskId = null } = {}) {
   const config = loadConfig();
 
   // Pre-dispatch guard: reject an unknown provider before any side effect.
@@ -853,7 +857,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     };
   }
 
-  const taskId = randomUUID();
+  const taskId = adoptedTaskId ?? randomUUID();
   const scope = resolveWorkspaceDirs(config, args.cwd ?? defaultCwd, args.include_dirs);
   if (scope.error) {
     return {
@@ -991,63 +995,30 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     });
   }
 
-  // Host admission (src/runner/host-admission.js): the run's provider (enabled, and its 429
-  // cooldown), the maxConcurrent limit, host memory and CPU, and the load-derived agent limit. Group
-  // profiles are also checked per attempt (a cooling provider falls back to the next profile). A
+  // Admission (src/runner/admission-queue.js): one durable, fair queue and limiter for every launch
+  // path. In one step under the slot ledger's cross-process lock it checks the provider (enabled, login,
+  // quota, 429 cooldown), the resource group's slots, the concurrency limit, host memory and CPU and the
+  // load-derived agent limit over every live slot, and the waiters ranked ahead (priority, then the
+  // project with fewer running agents, then age); admitted means a slot is reserved for this task. A
   // caller with its own durable queue (the board passes admission_id) or wait_for_capacity:false gets
-  // the structured "not started" refusal and keeps the work queued; any other caller gets its task id
-  // now and the task waits here, without model calls, until the host admits it.
-  const admissionInput = () => ({
-    runningTaskCount: countStartedTasks(),
-    maxConcurrent: config.limits.maxConcurrent,
-    provider: primaryRoute.provider,
-  });
-  const admission = evaluateHostAdmission(admissionInput());
+  // the structured "not started" refusal and keeps the work queued, its place kept as a waiter. Any
+  // other caller gets its task id now; the task waits as a durable waiter, without model calls, and an
+  // Agent Pool restart adopts it from the spec kept beside the ledger.
   const callerQueues = isNonEmptyString(args.admission_id) || args.wait_for_capacity === false;
+  const admissionRequest = {
+    admissionId: isNonEmptyString(args.admission_id) ? args.admission_id : taskId,
+    project: args.admission_project ?? portalRoute?.projectId ?? null,
+    priority: args.admission_priority ?? null,
+    provider: primaryRoute.provider,
+    maxConcurrent: config.limits.maxConcurrent,
+    groupKey: resourceGroup?.max_agents ? resourceGroupName : null,
+    groupLimit: resourceGroup?.max_agents ?? null,
+    taskId,
+    durable: !callerQueues,
+  };
+  const admission = await admitAgent(admissionRequest);
   if (!admission.admitted && callerQueues) return admissionRefusalResult(admission);
-
-  // Capacity: the slot ledger is the single authority. Reserve a slot under the
-  // cross-process lock BEFORE spawning (admission); a board-minted admission_id
-  // makes this idempotent and lets the board dedup/echo across a crash.
-  let ledgerAdmissionId = null;
-  if (resourceGroup?.max_agents) {
-    let admissionId = args.admission_id || taskId;
-    let acq;
-    try {
-      acq = await getSlotLedger().acquire({
-        admissionId,
-        groupKey: resourceGroupName,
-        limit: resourceGroup.max_agents,
-      });
-    } catch (err) {
-      // Lock contention is transient — surface as at-capacity so the caller
-      // retries rather than failing hard.
-      acq = { granted: false, reason: err?.code === 'LEDGER_LOCK_TIMEOUT' ? 'ledger_busy' : 'ledger_error' };
-    }
-    if (!acq.granted) {
-      let groupActiveCount = getGroupActiveCount(resourceGroupName);
-      let summary = buildAvailableGroupsSummary(cwd, {
-        excludeName: resourceGroupName,
-        requestedCount: 1,
-      });
-      let text = [
-        `⚠️ Resource group \`${resourceGroupName}\` is at capacity`,
-        `(${groupActiveCount}/${resourceGroup.max_agents} active tasks).`,
-        `Wait for an existing task in this group to complete,`,
-        `or use an available alternative.${summary}`,
-      ].join(' ');
-      return {
-        content: [{ type: 'text', text }],
-        isError: true,
-      };
-    }
-    ledgerAdmissionId = admissionId;
-    // A reserved group slot expires unless the task starts soon, so a group task does not wait here.
-    if (!admission.admitted) {
-      await getSlotLedger().release({ admissionId }).catch(() => {});
-      return admissionRefusalResult(admission);
-    }
-  }
+  const ledgerAdmissionId = admissionRequest.admissionId;
 
   // Direct skill activation when no agent_slug is provided.
   if (!agentContext && args.skill) {
@@ -1138,13 +1109,9 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
       .find(profile => isUnknownOpenCodeModel(profile.provider, profile.model, knownIds));
 
     if (unknownProfile) {
-      if (ledgerAdmissionId) {
-        try {
-          await getSlotLedger().release({ admissionId: ledgerAdmissionId });
-        } catch {
-          // A stale reserved slot is swept by the ledger TTL. The task still fails closed.
-        }
-      }
+      // Not started: give the slot back or leave the queue.
+      await releaseAgent(ledgerAdmissionId);
+      await withdrawWaiter(ledgerAdmissionId);
       const sample = knownIds.slice(0, 15).join('\n  - ');
       const suffix = knownIds.length > 15 ? `\n  ... and ${knownIds.length - 15} more` : '';
       console.error(`[agent-pool] Unknown OpenCode model "${unknownProfile.model}", refusing default fallback`);
@@ -1348,8 +1315,16 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     return lastResult;
   }
 
-  startWhenAdmitted(taskId, admission, () => evaluateHostAdmission(admissionInput()))
+  if (!admission.admitted && !admission.terminal) {
+    writeWaiterSpec(ledgerAdmissionId, {
+      tool: approvalMode === 'plan' ? 'delegate_task_readonly' : 'delegate_task',
+      args,
+      taskId,
+    });
+  }
+  startWhenAdmitted(taskId, admission, () => admitAgent(admissionRequest), { admissionId: ledgerAdmissionId })
     .then(async (started) => {
+      removeWaiterSpec(ledgerAdmissionId);
       if (!started) return;
       const result = await runWithProfileFallback();
       if (isFailedRunResult(result)) {
@@ -1368,7 +1343,11 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
   // System load awareness
   const load = getSystemLoad();
   const loadInfo = load.warning ? `\n\n${load.warning}` : '';
-  const waitInfo = admission.admitted ? '' : `\n\nWaiting for capacity, starts automatically: ${admission.message}`;
+  // A full resource group waits like any capacity refusal; the caller also sees the groups with room.
+  const groupAlternatives = admission.reason === 'group_capacity'
+    ? buildAvailableGroupsSummary(cwd, { excludeName: resourceGroupName, requestedCount: 1 })
+    : '';
+  const waitInfo = admission.admitted ? '' : `\n\nWaiting for capacity, starts automatically: ${admission.message}${groupAlternatives}`;
   const routeInfo = `\n- **Model**: ${provider}/${taskOpts.model ?? 'none'} (${primaryRoute.routing.source}: ${primaryRoute.routing.reason})`;
 
   return {
@@ -1386,19 +1365,34 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
   };
 }
 
-function handleDelegateTask(args) {
+function handleDelegateTask(args, resume) {
   return handleDelegate(args, {
     approvalMode: loadConfig().safety.defaultApprovalMode,
     emoji: '🚀',
     label: 'Task delegated.',
-  });
+  }, resume);
 }
 
-function handleDelegateReadonly(args) {
+function handleDelegateReadonly(args, resume) {
   return handleDelegate(args, {
     approvalMode: 'plan',
     emoji: '🔍',
     label: 'Analysis task delegated (read-only access).',
+  }, resume);
+}
+
+/**
+ * After a restart, the waiting tasks of direct callers whose Agent Pool process is gone wait again under
+ * their task ids (admission-queue.js keeps their launch specs). Nothing ran for them yet.
+ */
+function resumeWaitingTasks() {
+  return adoptOrphanWaiters((spec) => {
+    let handler = spec.tool === 'delegate_task_readonly' ? handleDelegateReadonly : handleDelegateTask;
+    return handler(spec.args, { taskId: spec.taskId });
+  }).then((adopted) => {
+    if (adopted.length) console.error(`[agent-pool] Resumed ${adopted.length} waiting task(s) after a restart.`);
+  }).catch((err) => {
+    console.error(`[agent-pool] Waiting tasks were not resumed: ${err.message}`);
   });
 }
 

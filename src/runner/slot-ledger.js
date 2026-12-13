@@ -238,6 +238,35 @@ export class SlotLedger {
     });
   }
 
+  /**
+   * Run `fn(ledger, holder)` under the lock after the dead-slot sweep and persist the ledger. The
+   * admission queue (admission-queue.js) decides and reserves in one such step, so two processes never
+   * both take the last slot. `fn` must not await.
+   *
+   * @template T
+   * @param {(ledger: {slots: object, waiters: object}, holder: {pid: number, host: string, generation: string, now: number, isAlive: (pid: number, host?: string) => boolean}) => T} fn
+   * @returns {Promise<T>}
+   */
+  async transaction(fn) {
+    return this._withLock((ledger) => {
+      this._sweepInto(ledger);
+      let result = fn(ledger, {
+        pid: this._selfPid,
+        host: this._host,
+        generation: this._generation,
+        now: this._now(),
+        isAlive: (pid, host) => this._isAlive(pid, host || this._host),
+      });
+      this._writeLedger(ledger);
+      return result;
+    });
+  }
+
+  /** The ledger directory (waiting task specs live beside the ledger). */
+  get dir() {
+    return this._dir;
+  }
+
   // ── Synchronous variants (for the detached daemon's sync tick loop) ──
   // The daemon runs no interactive traffic, so a brief blocking lock wait is
   // acceptable; file ops are already sync. Bodies mirror the async methods.
@@ -347,11 +376,12 @@ export class SlotLedger {
       let raw = fs.readFileSync(this._ledgerPath, 'utf8');
       let data = JSON.parse(raw);
       if (!data || typeof data !== 'object' || typeof data.slots !== 'object') {
-        return { slots: {} };
+        return { slots: {}, waiters: {} };
       }
+      data.waiters ??= {};
       return data;
     } catch {
-      return { slots: {} };
+      return { slots: {}, waiters: {} };
     }
   }
 
@@ -493,6 +523,21 @@ export class SlotLedger {
       if (live) n++;
     }
     return n;
+  }
+
+  /**
+   * Lock-free count of every live slot, any group: the agent processes all launchers hold now. For
+   * launchers that decide outside the lock (the pipeline daemon).
+   *
+   * @param {(admissionId: string) => boolean} [include] which slots to count
+   * @returns {number}
+   */
+  liveCountSync(include = () => true) {
+    let ledger = this._readLedger();
+    let now = this._now();
+    return Object.values(ledger.slots).filter(slot => include(slot.admissionId) && (slot.status === 'running'
+      ? this._isAlive(slot.pid, slot.host)
+      : (now - slot.reservedAt) <= this._reservationTtlMs)).length;
   }
 
   _sleep(ms) {

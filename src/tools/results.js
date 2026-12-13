@@ -14,6 +14,7 @@ import {
 } from '../runner/process-manager.js';
 import { getBoardStore } from './board-store.js';
 import { getSlotLedger } from '../runner/slot-ledger.js';
+import { releaseAgent } from '../runner/admission-queue.js';
 
 /** @type {Map<string, {cwd: string, status: string, prompt: string, approvalMode: string, result: object|null, error: string|null, startedAt: number, completedAt: number|null, pollCount: number, waitHint: string|null, pid: number|null, liveEvents: object[], lastEventAt: number|null}>} */
 const taskStore = new Map();
@@ -28,12 +29,10 @@ function _ledgerRedeem(entry, taskId, pid) {
   } catch { /* ledger unavailable — sweep will reclaim by liveness */ }
 }
 
-// Release a slot on task terminal (idempotent).
+// Release a slot on task terminal (idempotent) and wake the tasks waiting for one.
 function _ledgerRelease(entry) {
   if (!entry || !entry.admissionId) return;
-  try {
-    getSlotLedger().release({ admissionId: entry.admissionId }).catch(() => {});
-  } catch { /* ledger unavailable — sweep will reclaim by liveness */ }
+  releaseAgent(entry.admissionId).catch(() => {});
 }
 
 /** Max number of live events to keep per task (ring buffer) */

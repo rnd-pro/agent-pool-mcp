@@ -194,7 +194,7 @@ describe('groups.js', () => {
     assert.doesNotMatch(text, /Use `list_groups`/);
   });
 
-  it('delegate_task saturated resource_group reports only groups with capacity', async () => {
+  it('delegate_task on a saturated resource_group waits and reports only groups with capacity', async () => {
     createGroup(TEST_CWD, {
       name: 'saturated-primary',
       provider: 'mock',
@@ -215,6 +215,7 @@ describe('groups.js', () => {
       ],
     });
 
+    let waitingTaskId = null;
     // Saturate via the slot ledger — the single capacity authority.
     await getSlotLedger().acquire({ admissionId: 'sat-primary', groupKey: 'saturated-primary', limit: 1 });
     await getSlotLedger().acquire({ admissionId: 'sat-secondary', groupKey: 'saturated-secondary', limit: 1 });
@@ -227,8 +228,10 @@ describe('groups.js', () => {
         prompt: 'probe saturated resource group',
       });
       let text = response.content[0].text;
+      waitingTaskId = response.structuredContent.taskId;
 
-      assert.equal(response.isError, true);
+      assert.equal(response.isError, undefined);
+      assert.match(text, /Waiting for capacity, starts automatically/);
       assert.match(
         text,
         /Resource group `saturated-primary` is at capacity \(1\/1 active tasks\)/,
@@ -239,6 +242,7 @@ describe('groups.js', () => {
       assert.match(text, /capacity: 0\/2/);
       assert.doesNotMatch(text, /`saturated-secondary`/);
     } finally {
+      if (waitingTaskId) await callTool('cancel_task', { task_id: waitingTaskId });
       await getSlotLedger().release({ admissionId: 'sat-primary' });
       await getSlotLedger().release({ admissionId: 'sat-secondary' });
     }

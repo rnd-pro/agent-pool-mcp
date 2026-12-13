@@ -21,11 +21,11 @@ import { getTaskSecretStore } from '../runner/task-secret-store.js';
 import { resolveExecutionRoute, routeRefusalResult } from '../runner/execution-route.js';
 import { checkAttemptRoute, preflightAttempt } from '../runner/launch-preflight.js';
 import { claudeRunGuard } from '../runner/claude-run-guard.js';
-import { createTask, completeTask, failTask, countStartedTasks, getTask, listAllTasks, recordConsultation } from './results.js';
+import { createTask, completeTask, failTask, getTask, listAllTasks, recordConsultation } from './results.js';
 import { loadConfig } from '../runner/config.js';
 import { readModelRouting } from '../runner/model-routing.js';
 import { effectiveDelegationLimits } from '../runner/delegation-limits.js';
-import { evaluateHostAdmission } from '../runner/host-admission.js';
+import { admitAgent } from '../runner/admission-queue.js';
 import { startWhenAdmitted } from './task-admission.js';
 
 function isNonEmptyString(value) {
@@ -282,7 +282,7 @@ function initiatorOf(args) {
  * @param {string} defaultCwd - Default working directory
  * @returns {object|Promise<object>} the MCP result; a promise with `wait`
  */
-export function consultPeer(args, defaultCwd) {
+export async function consultPeer(args, defaultCwd) {
   if (!isNonEmptyString(args?.context) || !isNonEmptyString(args?.proposal)) {
     return {
       content: [{ type: 'text', text: '❌ Missing required `context` or `proposal` argument for consult_peer.' }],
@@ -308,14 +308,17 @@ export function consultPeer(args, defaultCwd) {
 
   const prompt = peerPrompt(args);
 
-  // The same host admission as delegate_task: a peer run waits for capacity instead of starting on a
-  // constrained host (or failing).
-  const evaluate = () => evaluateHostAdmission({
-    runningTaskCount: countStartedTasks(),
-    maxConcurrent: loadConfig().limits.maxConcurrent,
+  // The same admission queue as delegate_task: a peer run takes a slot of the shared ledger or waits
+  // for one in order instead of starting on a constrained host (or failing). It waits with its
+  // initiator, so it is not adopted after a restart.
+  const evaluate = () => admitAgent({
+    admissionId: taskId,
+    project: args.project ?? null,
     provider: route.provider,
+    maxConcurrent: loadConfig().limits.maxConcurrent,
+    taskId,
   });
-  const admission = evaluate();
+  const admission = await evaluate();
   const cwd = args.cwd ?? defaultCwd;
   const limits = route.routing.limits ?? { softSeconds: loadConfig().limits.timeout, hardSeconds: loadConfig().limits.hardTimeoutMax };
   const timeout = consultTimeout(args.timeout, {
@@ -326,6 +329,7 @@ export function consultPeer(args, defaultCwd) {
     provider: route.provider,
     model: route.model,
     routing: route.routing,
+    admissionId: taskId,
   });
 
   const settled = startWhenAdmitted(taskId, admission, evaluate)

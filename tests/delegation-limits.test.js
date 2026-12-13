@@ -136,10 +136,10 @@ describe('consultation limits per initiator', () => {
     assert.equal(consultationRefusal(null, null, limits), null);
   });
 
-  it('refuses at the tool before any run starts, with the caller limit lowering the policy', () => {
+  it('refuses at the tool before any run starts, with the caller limit lowering the policy', async () => {
     task('dl-tool-initiator');
     task('dl-tool-c1', 'peer-reviewer', 'dl-tool-initiator');
-    let result = consultPeer({
+    let result = await consultPeer({
       context: 'ctx',
       proposal: 'proposal',
       provider: 'mock',
