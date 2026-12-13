@@ -1,7 +1,9 @@
 /**
  * Peer consultation — consult_peer tool for architectural consensus.
  * Non-blocking: returns task_id, result is polled via get_task_result. The peer runs on an enabled
- * provider with the model the routing policy gives the `consult` stage (src/runner/execution-route.js).
+ * provider with the model the routing policy gives the `consult` stage (src/runner/execution-route.js),
+ * within a bounded run time. A consultation is a child of its initiator's task (`parent_task_id`): its
+ * usage and cost are added to the initiator's record as a separate share (results.js recordConsultation).
  *
  * @module agent-pool/tools/consult
  */
@@ -9,7 +11,7 @@
 import { randomUUID } from 'node:crypto';
 import { selectStreamingRunner } from '../runner/provider-runners.js';
 import { resolveExecutionRoute, routeRefusalResult } from '../runner/execution-route.js';
-import { createTask, completeTask, failTask, countStartedTasks } from './results.js';
+import { createTask, completeTask, failTask, countStartedTasks, getTask, recordConsultation } from './results.js';
 import { loadConfig } from '../runner/config.js';
 import { evaluateHostAdmission } from '../runner/host-admission.js';
 import { startWhenAdmitted } from './task-admission.js';
@@ -52,6 +54,19 @@ const PEER_REVIEW_SYSTEM_PROMPT = [
 ].join('\n');
 
 /**
+ * The peer's run time in seconds: the requested time within the hard limit, else the default run time.
+ *
+ * @param {unknown} requested
+ * @param {{timeout: number, hardTimeoutMax: number}} limits
+ * @returns {number}
+ */
+export function consultTimeout(requested, limits) {
+  let seconds = Number(requested);
+  if (!Number.isFinite(seconds) || seconds <= 0) return limits.timeout;
+  return Math.min(Math.floor(seconds), limits.hardTimeoutMax);
+}
+
+/**
  * Consult a peer agent for architectural review (non-blocking).
  * Spawns a streaming task and returns task_id immediately.
  *
@@ -62,6 +77,9 @@ const PEER_REVIEW_SYSTEM_PROMPT = [
  * @param {string} [args.cwd] - Working directory
  * @param {string} [args.provider] - Peer provider; default: the installation default provider
  * @param {string} [args.model] - Model override; default: the routing policy model of the consult stage
+ * @param {number} [args.timeout] - Run time in seconds, at most the hard limit; default: the run time limit
+ * @param {string} [args.parent_task_id] - The initiator's task: the consultation is its child and its cost
+ *   is added to that task's record
  * @param {string} defaultCwd - Default working directory
  * @returns {{content: Array<{type: string, text: string}>}}
  */
@@ -82,6 +100,7 @@ export function consultPeer(args, defaultCwd) {
   if (!route.ok) return routeRefusalResult(route.refusal);
 
   const taskId = randomUUID();
+  const parentId = isNonEmptyString(args.parent_task_id) && getTask(args.parent_task_id) ? args.parent_task_id : null;
 
   const parts = [
     PEER_REVIEW_SYSTEM_PROMPT,
@@ -115,7 +134,8 @@ export function consultPeer(args, defaultCwd) {
   });
   const admission = evaluate();
   const cwd = args.cwd ?? defaultCwd;
-  createTask(taskId, `[peer-review] ${preview(args.proposal, 100)}`, 'Peer is reviewing your proposal. Continue with other work while waiting.', 'plan', cwd, 'peer-reviewer', null, null, null, null, null, {
+  const timeout = consultTimeout(args.timeout, loadConfig().limits);
+  createTask(taskId, `[peer-review] ${preview(args.proposal, 100)}`, 'Peer is reviewing your proposal. Continue with other work while waiting.', 'plan', cwd, 'peer-reviewer', parentId, null, null, null, null, {
     provider: route.provider,
     model: route.model,
     routing: route.routing,
@@ -130,10 +150,11 @@ export function consultPeer(args, defaultCwd) {
         model: route.model,
         stage: 'consult',
         approvalMode: 'plan',
-        timeout: 0, // no timeout — runs until completion
+        timeout,
         taskId,
       });
       completeTask(taskId, result);
+      if (parentId) recordConsultation(parentId, taskId, result?.stats);
     })
     .catch((err) => failTask(taskId, err.message));
 
@@ -141,10 +162,12 @@ export function consultPeer(args, defaultCwd) {
   return {
     content: [{
       type: 'text',
-      text: `🤝 Peer consultation ${admission.admitted ? 'started' : 'accepted'}.\n\n- **Task ID**: \`${taskId}\`\n- **Peer**: ${route.provider}/${route.model}\n- **Proposal**: ${preview(args.proposal, 120)}...${waitInfo}\n\nUse \`get_task_result\` with this task_id to check the verdict.`,
+      text: `🤝 Peer consultation ${admission.admitted ? 'started' : 'accepted'}.\n\n- **Task ID**: \`${taskId}\`\n- **Peer**: ${route.provider}/${route.model}\n- **Time limit**: ${timeout}s${parentId ? `\n- **Initiator task**: \`${parentId}\`` : ''}\n- **Proposal**: ${preview(args.proposal, 120)}...${waitInfo}\n\nUse \`get_task_result\` with this task_id to check the verdict.`,
     }],
     structuredContent: {
       taskId,
+      parentTaskId: parentId,
+      timeoutSeconds: timeout,
       routing: route.routing,
     },
   };

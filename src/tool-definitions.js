@@ -229,7 +229,8 @@ export function getToolDefinitions(ctx = {}) {
       'The peer responds with a structured verdict: AGREE, SUGGEST_CHANGES, or DISAGREE.',
       '',
       'Returns a task_id immediately (non-blocking). Use get_task_result to check the verdict.',
-      'The peer runs without a timeout — it will work until done. Progress is visible via get_task_result.',
+      'The peer runs within a time limit (the run time limit by default). Progress is visible via get_task_result.',
+      'Pass parent_task_id to make it a child of the initiating task: its usage and cost are added to that task.',
     ].join('\n'),
     inputSchema: {
       type: 'object',
@@ -240,6 +241,8 @@ export function getToolDefinitions(ctx = {}) {
         cwd: { type: 'string', description: 'Working directory for file access. Defaults to current working directory.' },
         provider: { type: 'string', enum: ['codex', 'antigravity', 'claude'], description: `Peer provider. ${PROVIDER_DEFAULT_NOTE}` },
         model: { type: 'string', description: 'Model override. Default: the routing policy model for the consult stage.' },
+        timeout: { type: 'number', description: 'Run time in seconds, at most the hard limit. Default: the run time limit.' },
+        parent_task_id: { type: 'string', description: 'Task id of the initiator; the consultation becomes its child and its cost is added to it.' },
       },
       required: ['context', 'proposal'],
     },

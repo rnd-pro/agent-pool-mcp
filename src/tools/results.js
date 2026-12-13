@@ -300,6 +300,31 @@ export function setTaskPid(taskId, pid) {
 }
 
 /**
+ * Add a finished consultation's usage to its initiator's task, as a share apart from the initiator's own
+ * tokens (no double counting). The cost stays unknown (null) once one consultation reported none.
+ *
+ * @param {string} parentId
+ * @param {string} consultTaskId
+ * @param {object|null|undefined} stats the consultation run's stats
+ */
+export function recordConsultation(parentId, consultTaskId, stats) {
+  const entry = taskStore.get(parentId);
+  if (!entry) return;
+  const previous = entry.consultations ?? { count: 0, tokens: 0, costUsd: 0, taskIds: [] };
+  const tokens = Number(stats?.tokens?.total ?? stats?.total_tokens);
+  const cost = stats?.cost ?? null;
+  entry.consultations = {
+    count: previous.count + 1,
+    tokens: previous.tokens + (Number.isFinite(tokens) && tokens > 0 ? tokens : 0),
+    costUsd: previous.costUsd === null || cost === null || !Number.isFinite(Number(cost))
+      ? null
+      : previous.costUsd + Number(cost),
+    taskIds: [...previous.taskIds, consultTaskId],
+  };
+  if (entry.result?.stats) entry.result.stats.consultations = entry.consultations;
+}
+
+/**
  * Mark a task as completed with result.
  *
  * @param {string} taskId
@@ -314,6 +339,7 @@ export function completeTask(taskId, result) {
     entry.pid = null;
     _ledgerRelease(entry);
     if (result?.sessionId) entry.sessionId = result.sessionId;
+    if (entry.consultations && result?.stats) result.stats.consultations = entry.consultations;
 
     const cost = result?.stats?.cost;
     const tokens = result?.stats?.tokens?.total || result?.stats?.total_tokens;
@@ -922,6 +948,11 @@ function formatCompletedTaskResult(entry) {
       statParts.push(`- Tokens: ${tks} total`);
     }
     if (s.subagents?.count > 0) statParts.push(`- Sub-agents: ${s.subagents.count} (${s.subagents.tokens} tokens)`);
+    if (s.helper?.tokens > 0) statParts.push(`- Helper calls: ${s.helper.tokens} tokens`);
+    if (s.consultations?.count > 0) {
+      const consultCost = s.consultations.costUsd === null ? 'cost unknown' : `$${Number(s.consultations.costUsd).toFixed(4)}`;
+      statParts.push(`- Consultations: ${s.consultations.count} (${s.consultations.tokens} tokens, ${consultCost})`);
+    }
     if (s.cost !== undefined && s.cost !== null) statParts.push(`- Cost: $${Number(s.cost).toFixed(4)}`);
     let durationMs = s.duration_ms ?? s.durationMs;
     if (durationMs) statParts.push(`- Duration: ${(durationMs / 1000).toFixed(1)}s`);
