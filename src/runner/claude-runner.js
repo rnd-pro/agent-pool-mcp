@@ -1,4 +1,7 @@
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { trackChild, untrackChild } from './process-manager.js';
 import { setTaskPid, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
 import { loadConfig } from './config.js';
@@ -126,7 +129,9 @@ export function runClaudeStreaming({
     }
     // The routing policy inside the run: native sub-agent model, limit and admission, and the
     // orchestrate-only tool guard (claude-run-guard.js).
-    let controls = claudeRunControls(runGuard);
+    // The run's sub-agent slots: the hook claims one per native sub-agent, up to the policy's total.
+    let slotDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-pool-subagents-'));
+    let controls = claudeRunControls(runGuard, { slotDir });
     args.push(...controls.args);
     let effectiveAllowedTools = normalizeAllowedTools(allowedTools);
     if (effectiveAllowedTools.length > 0) args.push('--allowedTools', ...effectiveAllowedTools);
@@ -224,7 +229,7 @@ export function runClaudeStreaming({
       resolve({
         sessionId: extractSessionId(events) ?? presetSessionId,
         response: responseText || '[WAIT] Agent is still working (soft inactivity timeout reached). Partial results returned.',
-        stats: runStats(events, Boolean(sessionId), runGuard, previousSession),
+        stats: runStats(events, Boolean(sessionId), runGuard, previousSession, startedSubagents(slotDir)),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
         errors: [],
@@ -240,6 +245,7 @@ export function runClaudeStreaming({
       resolved = true;
       if (watchdog) watchdog.stop();
       if (hubTmpDir) cleanupTmpConfig(hubTmpDir);
+      fs.rmSync(slotDir, { recursive: true, force: true });
 
       let errMsg = `Failed to start claude process: ${err.message}`;
       if (taskId) pushTaskStderr(taskId, errMsg);
@@ -317,6 +323,8 @@ export function runClaudeStreaming({
       if (hubTmpDir) {
         try { cleanupTmpConfig(hubTmpDir); } catch { /* non-critical */ }
       }
+      let started = startedSubagents(slotDir);
+      fs.rmSync(slotDir, { recursive: true, force: true });
 
       if (buffer.trim()) {
         try {
@@ -329,7 +337,7 @@ export function runClaudeStreaming({
       let result = {
         sessionId: extractSessionId(events) ?? presetSessionId,
         response: extractClaudeResponseText(events),
-        stats: runStats(events, Boolean(sessionId), runGuard, previousSession),
+        stats: runStats(events, Boolean(sessionId), runGuard, previousSession, started),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
         errors: extractErrors(events).concat(filteredStderrErrors(stderrData)),
@@ -361,9 +369,10 @@ export function runClaudeStreaming({
  * @param {boolean} resumed
  * @param {import('./claude-run-guard.js').RunGuard} runGuard
  * @param {import('./claude-usage.js').SessionTotals|null} previousSession
+ * @param {number} started native sub-agents the guard admitted
  * @returns {object|null}
  */
-function runStats(events, resumed, runGuard, previousSession) {
+function runStats(events, resumed, runGuard, previousSession, started) {
   let stats = extractClaudeStats(events, { resumed, previousSession });
   if (!stats) return null;
   return {
@@ -373,6 +382,8 @@ function runStats(events, resumed, runGuard, previousSession) {
       ...stats.subagents,
       model: runGuard.subagents?.model ?? null,
       maxConcurrent: runGuard.subagents?.maxConcurrent ?? null,
+      maxPerRun: runGuard.subagents?.maxPerRun ?? null,
+      started,
     },
     guard: {
       stage: runGuard.stage,
@@ -380,6 +391,18 @@ function runStats(events, resumed, runGuard, previousSession) {
       refused: countGuardRefusals(events),
     },
   };
+}
+
+/**
+ * @param {string} slotDir
+ * @returns {number} sub-agent slots the run's hook claimed
+ */
+function startedSubagents(slotDir) {
+  try {
+    return fs.readdirSync(slotDir).length;
+  } catch {
+    return 0;
+  }
 }
 
 function extractSessionId(events) {

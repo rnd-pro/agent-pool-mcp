@@ -38,6 +38,12 @@ describe('native sub-agent policy', () => {
       tier: 'routine',
       maxConcurrent: 2,
       admission: true,
+      maxPerRun: 8,
+      types: [
+        'Explore',
+        'Plan',
+        'general-purpose',
+      ],
     });
     let { env } = claudeRunControls(guard, {
       hookCommand: 'guard',
@@ -46,7 +52,10 @@ describe('native sub-agent policy', () => {
     assert.equal(env.CLAUDE_CODE_SUBAGENT_MODEL_FORCE, '1');
     assert.equal(env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS, '2');
     assert.equal(env.ANTHROPIC_SMALL_FAST_MODEL, 'claude-haiku-5-5');
-    assert.deepEqual(JSON.parse(env[RUN_GUARD_ENV]), guard);
+    assert.deepEqual(JSON.parse(env[RUN_GUARD_ENV]), {
+      ...guard,
+      slotDir: null,
+    });
   });
 
   it('keeps the sub-agent tier within maxTier: a premium tier in the config is ignored', () => {
@@ -97,6 +106,72 @@ describe('native sub-agent policy', () => {
     assert.equal(settings.hooks.PreToolUse[0].matcher, 'Agent|Task');
     assert.equal(settings.hooks.PreToolUse[0].hooks[0].command, 'guard');
     assert.equal(args.includes('--disallowedTools'), false);
+  });
+});
+
+describe('native sub-agent or managed child', () => {
+  let guardWithSlots = (overrides = {}) => {
+    let guard = claudeRunGuard({
+      stage: 'execute',
+    }, mergeModelRouting(policy, {
+      nativeSubagents: overrides,
+    }));
+    let slotDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-pool-guard-slots-'));
+    let { env } = claudeRunControls(guard, {
+      hookCommand: 'guard',
+      slotDir,
+    });
+    return {
+      guard: JSON.parse(env[RUN_GUARD_ENV]),
+      slotDir,
+    };
+  };
+  let agent = (input) => ({
+    tool_name: 'Agent',
+    tool_input: input,
+  });
+
+  it('keeps the helper types native and sends a role of its own or a higher tier to a managed child', () => {
+    let { guard, slotDir } = guardWithSlots();
+    assert.equal(decideToolUse(agent({ subagent_type: 'Explore' }), guard, { admit: admitted }), null);
+    assert.equal(decideToolUse(agent({}), guard, { admit: admitted }), null);
+    let role = decideToolUse(agent({ subagent_type: 'code-reviewer' }), guard, { admit: admitted });
+    assert.match(role, /code-reviewer sub-agent needs a role of its own/);
+    assert.match(role, /managed Claude Code child/);
+    let tier = decideToolUse(agent({ subagent_type: 'general-purpose', model: 'sonnet' }), guard, { admit: admitted });
+    assert.match(tier, /higher model tier than native sub-agents run on \(routine\)/);
+    assert.equal(decideToolUse(agent({ subagent_type: 'Plan', model: 'haiku' }), guard, { admit: admitted }), null);
+    assert.equal(fs.readdirSync(slotDir).length, 3, 'only admitted sub-agents use a slot');
+    fs.rmSync(slotDir, { recursive: true, force: true });
+  });
+
+  it('caps the sub-agents one run starts in total and points the rest to a managed child', () => {
+    let { guard, slotDir } = guardWithSlots({
+      maxPerRun: 2,
+    });
+    assert.equal(decideToolUse(agent({ subagent_type: 'Explore' }), guard, { admit: admitted }), null);
+    assert.equal(decideToolUse(agent({ subagent_type: 'Explore' }), guard, { admit: admitted }), null);
+    let third = decideToolUse(agent({ subagent_type: 'Explore' }), guard, { admit: admitted });
+    assert.match(third, /started its 2 sub-agents/);
+    assert.ok(third.startsWith(RUN_GUARD_MARK));
+    assert.match(decideToolUse(agent({ subagent_type: 'Explore' }), guard, { admit: constrained }), /No new sub-agent now/);
+    assert.equal(fs.readdirSync(slotDir).length, 2);
+    fs.rmSync(slotDir, { recursive: true, force: true });
+  });
+
+  it('wires the Agent hook even without host admission, so the routing and the total still apply', () => {
+    let guard = claudeRunGuard({
+      stage: 'execute',
+    }, mergeModelRouting(policy, {
+      nativeSubagents: {
+        admission: false,
+      },
+    }));
+    let { args } = claudeRunControls(guard, {
+      hookCommand: 'guard',
+    });
+    let settings = JSON.parse(args[args.indexOf('--settings') + 1]);
+    assert.equal(settings.hooks.PreToolUse[0].matcher, 'Agent|Task');
   });
 });
 

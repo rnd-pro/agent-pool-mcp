@@ -20,6 +20,14 @@
  */
 
 import { readPortalConfig } from '../runtime/paths.js';
+import {
+  builtInDelegationLimits,
+  builtInNativeSubagents,
+  delegationLayer,
+  mergeDelegationLimits,
+  mergeNativeSubagents,
+  objectOrEmpty,
+} from './delegation-limits.js';
 
 export const MODEL_TIERS = Object.freeze(['routine', 'planning', 'architecture', 'premium']);
 
@@ -48,6 +56,7 @@ export const OBSERVED_MODEL_ACTIONS = Object.freeze(['alert', 'fail']);
  * @property {Record<string, ModelTier>} roles
  * @property {LayerOverrides} overrides
  * @property {{default: RunLimit|null, stages: Record<string, RunLimit>}} limits
+ * @property {object} delegation delegation limits, each only lowering the global one (delegation-limits.js)
  *
  * @typedef {object} ModelRoutingPolicy
  * @property {ModelTier} maxTier highest tier allowed without an authorization record
@@ -59,21 +68,17 @@ export const OBSERVED_MODEL_ACTIONS = Object.freeze(['alert', 'fail']);
  * @property {string[]} deterministic stages that never run a model
  * @property {string[]} strictProviders providers whose models must have a known tier
  * @property {Record<string, ModelTier>} modelTiers extra exact model -> tier classifications
- * @property {NativeSubagentPolicy} nativeSubagents Claude Code's own sub-agents inside a run (claude-run-guard.js)
+ * @property {import('./delegation-limits.js').NativeSubagentPolicy} nativeSubagents Claude Code's own sub-agents in a run
  * @property {string[]} orchestrateOnlyStages stages that plan and delegate and may not execute
  * @property {LayerOverrides} overrides explicit exact model pins per stage and role
  * @property {{default: ApprovalMode, stages: Record<string, ApprovalMode>}} toolCeilings
  * @property {{default: RunLimit, stages: Record<string, RunLimit>}} limits run time limits
  * @property {{maxSteps: number}} escalation tier steps a rework may add, never above maxTier
  * @property {{enabled: boolean}} consultations whether consult_peer may run (its tier is stages.consult)
+ * @property {import('./delegation-limits.js').DelegationLimits} delegation limits of delegated work
  * @property {{onMismatch: 'alert'|'fail'}} observedModel what a run on another model than its route does
  * @property {Record<string, {mode: 'subscription'|'any', allowOverage: boolean}>} auth required login per provider
  * @property {Record<string, ProjectLayer>} projects project layers by project id
- *
- * @typedef {object} NativeSubagentPolicy
- * @property {ModelTier} tier tier of every native sub-agent, never above maxTier
- * @property {number} maxConcurrent sub-agents running at once in one run
- * @property {boolean} admission refuse new sub-agents while the host is constrained
  */
 
 /**
@@ -140,11 +145,7 @@ export function builtInModelRouting() {
       'claude',
     ],
     modelTiers: {},
-    nativeSubagents: {
-      tier: 'routine',
-      maxConcurrent: 2,
-      admission: true,
-    },
+    nativeSubagents: builtInNativeSubagents(),
     orchestrateOnlyStages: [
       'orchestrate',
       'scope',
@@ -170,6 +171,7 @@ export function builtInModelRouting() {
     consultations: {
       enabled: true,
     },
+    delegation: builtInDelegationLimits(),
     observedModel: {
       onMismatch: 'alert',
     },
@@ -228,10 +230,6 @@ export function isModellessProvider(provider) {
 
 export function isTier(value) {
   return MODEL_TIERS.includes(value);
-}
-
-function objectOrEmpty(value) {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 }
 
 function tierMap(value) {
@@ -315,6 +313,7 @@ function projectLayer(value) {
       default: runLimit(limits.default),
       stages: runLimitMap(limits.stages),
     },
+    delegation: delegationLayer(next.delegation),
   };
 }
 
@@ -341,8 +340,6 @@ export function mergeModelRouting(base, override = {}) {
     ...base.complexity,
   };
   let maxTier = isTier(next.maxTier) && next.maxTier !== 'premium' ? next.maxTier : base.maxTier;
-  let native = objectOrEmpty(next.nativeSubagents);
-  let maxConcurrent = Number(native.maxConcurrent);
   for (let [level, steps] of Object.entries(objectOrEmpty(next.complexity))) {
     if (Number.isInteger(steps)) complexity[level] = steps;
   }
@@ -381,11 +378,7 @@ export function mergeModelRouting(base, override = {}) {
       ...base.modelTiers,
       ...tierMap(next.modelTiers),
     },
-    nativeSubagents: {
-      tier: isTier(native.tier) && tierRank(native.tier) <= tierRank(maxTier) ? native.tier : base.nativeSubagents.tier,
-      maxConcurrent: Number.isInteger(maxConcurrent) && maxConcurrent > 0 ? maxConcurrent : base.nativeSubagents.maxConcurrent,
-      admission: typeof native.admission === 'boolean' ? native.admission : base.nativeSubagents.admission,
-    },
+    nativeSubagents: mergeNativeSubagents(base.nativeSubagents, next.nativeSubagents, tier => isTier(tier) && tierRank(tier) <= tierRank(maxTier)),
     orchestrateOnlyStages: Array.isArray(next.orchestrateOnlyStages) ? next.orchestrateOnlyStages.map(String) : base.orchestrateOnlyStages,
     overrides: {
       stages: {
@@ -417,6 +410,7 @@ export function mergeModelRouting(base, override = {}) {
     consultations: {
       enabled: typeof consultations.enabled === 'boolean' ? consultations.enabled : base.consultations.enabled,
     },
+    delegation: mergeDelegationLimits(base.delegation, next.delegation),
     observedModel: {
       onMismatch: OBSERVED_MODEL_ACTIONS.includes(onMismatch) ? onMismatch : base.observedModel.onMismatch,
     },

@@ -9,6 +9,9 @@
  * - limit: `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` caps the sub-agents running at once in the run;
  * - admission: a PreToolUse hook on the Agent tool refuses a new sub-agent while the host is constrained
  *   (host-admission.js, the same host policy every launch path uses);
+ * - routing: the same hook refuses a sub-agent type outside the policy's native types, a higher tier
+ *   than the sub-agent tier, and any sub-agent past the run's total (`maxPerRun`), pointing to a managed
+ *   Claude Code child through the Portal (subagent-routing.js);
  * - accounting: their usage is counted in the run's stats (claude-usage.js).
  * Claude Code's helper model (`ANTHROPIC_SMALL_FAST_MODEL`) is the sub-agent model too, never the run's.
  *
@@ -29,6 +32,7 @@
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readModelRouting } from './model-routing.js';
 import { evaluateHostAdmission } from './host-admission.js';
+import { claimSubagentSlot, managedChildReason, MANAGED_CHILD_HINT, routeSubagentCall } from './subagent-routing.js';
 
 export const RUN_GUARD_ENV = 'AGENT_POOL_RUN_GUARD';
 export const RUN_GUARD_MARK = '[agent-pool run guard]';
@@ -109,11 +113,14 @@ const HARMLESS_REDIRECT = /\d?>&\d|\d?>\s*\/dev\/null/g;
  * @property {string} tier
  * @property {number} maxConcurrent sub-agents running at once in one run
  * @property {boolean} admission refuse new sub-agents while the host is constrained
+ * @property {number} maxPerRun sub-agents the run may start in total
+ * @property {string[]} types sub-agent types that run natively
  *
  * @typedef {object} RunGuard
  * @property {string|null} stage
  * @property {boolean} orchestrateOnly
  * @property {SubagentPolicy|null} subagents null when the provider has no model for the sub-agent tier
+ * @property {string|null} [slotDir] the run's sub-agent slot directory (claudeRunControls)
  */
 
 /**
@@ -136,6 +143,8 @@ export function claudeRunGuard({ stage = null, provider = 'claude' } = {}, polic
       tier: native.tier,
       maxConcurrent: native.maxConcurrent,
       admission: native.admission,
+      maxPerRun: native.maxPerRun,
+      types: native.types,
     } : null,
   };
 }
@@ -163,11 +172,15 @@ export function runGuardHookCommand() {
  * @param {RunGuard} guard
  * @param {object} [options]
  * @param {string} [options.hookCommand]
+ * @param {string|null} [options.slotDir] directory the hook claims the run's sub-agent slots in
  * @returns {{env: Record<string, string>, args: string[]}}
  */
-export function claudeRunControls(guard, { hookCommand = runGuardHookCommand() } = {}) {
+export function claudeRunControls(guard, { hookCommand = runGuardHookCommand(), slotDir = null } = {}) {
   let env = {
-    [RUN_GUARD_ENV]: JSON.stringify(guard),
+    [RUN_GUARD_ENV]: JSON.stringify({
+      ...guard,
+      slotDir,
+    }),
   };
   if (guard.subagents) {
     env.CLAUDE_CODE_SUBAGENT_MODEL = guard.subagents.model;
@@ -176,7 +189,7 @@ export function claudeRunControls(guard, { hookCommand = runGuardHookCommand() }
     env.ANTHROPIC_SMALL_FAST_MODEL = guard.subagents.model;
   }
   let matchers = [
-    ...(guard.subagents?.admission ? [...AGENT_TOOLS] : []),
+    ...AGENT_TOOLS,
     ...(guard.orchestrateOnly ? [...WRITE_TOOLS, 'Bash', MCP_TOOL_MATCHER] : []),
   ];
   let args = [];
@@ -307,11 +320,9 @@ export function isReadOnlyMcpCall(tool, input = {}) {
  */
 export function decideToolUse(event, guard, { admit = () => evaluateHostAdmission() } = {}) {
   let tool = String(event?.tool_name ?? '');
-  if (AGENT_TOOLS.has(tool) && guard.subagents?.admission) {
-    let decision = admit();
-    if (!decision.admitted) {
-      return `${RUN_GUARD_MARK} No new sub-agent now: ${decision.message} Continue the step in this session, or delegate it through the Portal.`;
-    }
+  if (AGENT_TOOLS.has(tool)) {
+    let refusal = decideSubagent(event?.tool_input, guard, admit);
+    if (refusal) return refusal;
   }
   if (!guard.orchestrateOnly) return null;
   let orchestrateOnly = `${RUN_GUARD_MARK} The ${guard.stage} stage plans and delegates; it does not execute.`;
@@ -322,6 +333,31 @@ export function decideToolUse(event, guard, { admit = () => evaluateHostAdmissio
   }
   if (tool.startsWith('mcp__') && !isReadOnlyMcpCall(tool, event?.tool_input)) {
     return `${orchestrateOnly} Only reading MCP tools run here. ${redirect}`;
+  }
+  return null;
+}
+
+/**
+ * An Agent call: a native sub-agent when its type, tier, the host load and the run's total allow it,
+ * else a refusal that points to a managed child. The slot is claimed last, so a refused call uses none.
+ *
+ * @param {object|undefined} input
+ * @param {RunGuard} guard
+ * @param {() => ReturnType<typeof evaluateHostAdmission>} admit
+ * @returns {string|null}
+ */
+function decideSubagent(input, guard, admit) {
+  let decision = routeSubagentCall(input, guard.subagents);
+  if (decision.route === 'managed') return `${RUN_GUARD_MARK} ${managedChildReason(decision, guard.subagents)}`;
+  if (guard.subagents?.admission) {
+    let admission = admit();
+    if (!admission.admitted) {
+      return `${RUN_GUARD_MARK} No new sub-agent now: ${admission.message} Continue the step in this session, or delegate it through the Portal.`;
+    }
+  }
+  let slot = claimSubagentSlot(guard.slotDir, guard.subagents?.maxPerRun);
+  if (!slot.claimed) {
+    return `${RUN_GUARD_MARK} This run has started its ${slot.used} sub-agents. ${MANAGED_CHILD_HINT}`;
   }
   return null;
 }
