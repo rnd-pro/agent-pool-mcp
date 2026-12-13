@@ -973,11 +973,12 @@ function formatCompletedTaskResult(entry) {
     }
     if (s.subagents?.count > 0) statParts.push(`- Sub-agents: ${s.subagents.count} (${s.subagents.tokens} tokens)`);
     if (s.helper?.tokens > 0) statParts.push(`- Helper calls: ${s.helper.tokens} tokens`);
+    // A USD figure is the CLI's API-equivalent estimate, not a charge: the wording says so.
     if (s.consultations?.count > 0) {
-      const consultCost = s.consultations.costUsd === null ? 'cost unknown' : `$${Number(s.consultations.costUsd).toFixed(4)}`;
+      const consultCost = s.consultations.costUsd === null ? 'no API-equivalent estimate' : `API-equivalent estimate $${Number(s.consultations.costUsd).toFixed(4)}`;
       statParts.push(`- Consultations: ${s.consultations.count} (${s.consultations.tokens} tokens, ${consultCost})`);
     }
-    if (s.cost !== undefined && s.cost !== null) statParts.push(`- Cost: $${Number(s.cost).toFixed(4)}`);
+    if (s.cost !== undefined && s.cost !== null) statParts.push(`- API-equivalent estimate: $${Number(s.cost).toFixed(4)}`);
     let durationMs = s.duration_ms ?? s.durationMs;
     if (durationMs) statParts.push(`- Duration: ${(durationMs / 1000).toFixed(1)}s`);
   }
