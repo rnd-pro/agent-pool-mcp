@@ -17,6 +17,8 @@ import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { extractClaudeResponseText, extractClaudeStats } from './claude-usage.js';
 import { readSessionTotals, writeSessionTotals } from './claude-session-usage.js';
 import { claudeRunControls, claudeRunGuard, countGuardRefusals } from './claude-run-guard.js';
+import { killGroup } from './process-manager.js';
+import { claudeRunObservation, loginViolation, recordProviderObservation } from './provider-availability.js';
 
 function permissionMode(approvalMode) {
   if (approvalMode === 'plan') return 'plan';
@@ -99,6 +101,7 @@ export function runClaudeStreaming({
   systemPrompt,
   newSessionId = taskId,
   stage = null,
+  hardTimeoutSeconds = null,
   runGuard = claudeRunGuard({
     stage,
   }),
@@ -161,6 +164,16 @@ export function runClaudeStreaming({
     let previousSession = sessionId ? readSessionTotals(sessionId) : null;
 
     let config = loadConfig();
+    // The route's hard cap (resource policy limits) lowers the runner's own cap, never raises it.
+    if (Number.isInteger(hardTimeoutSeconds) && hardTimeoutSeconds > 0) {
+      config = {
+        ...config,
+        limits: {
+          ...config.limits,
+          hardTimeoutMax: Math.min(config.limits.hardTimeoutMax, hardTimeoutSeconds),
+        },
+      };
+    }
     let effectiveTimeout = timeout ?? config.limits.timeout;
     let timeoutMs = effectiveTimeout * 1000;
     let currentDepth = parseInt(process.env.AGENT_POOL_DEPTH ?? '0');
@@ -199,6 +212,7 @@ export function runClaudeStreaming({
     if (taskId) setTaskPid(taskId, child.pid);
 
     let events = [];
+    let loginBreach = null;
     let stderrData = '';
     let buffer = '';
     let resolved = false;
@@ -264,6 +278,17 @@ export function runClaudeStreaming({
         try {
           let parsed = JSON.parse(trimmed);
           events.push(parsed);
+          // The run's own login and quota reports: kept for the next admission, and a run on an API key
+          // login or on paid credits stops here (the init report comes before the first model call).
+          if (!loginBreach && (parsed.type === 'rate_limit_event' || (parsed.type === 'system' && parsed.subtype === 'init'))) {
+            let observation = claudeRunObservation([parsed]);
+            recordProviderObservation('claude', observation);
+            loginBreach = loginViolation('claude', observation);
+            if (loginBreach) {
+              if (taskId) pushTaskStderr(taskId, `${loginBreach.message} The run was stopped.`);
+              killGroup(child.pid);
+            }
+          }
 
           if (taskId) {
             let normalized = normalizeClaudeEvent(parsed);
@@ -310,6 +335,7 @@ export function runClaudeStreaming({
         errors: extractErrors(events).concat(filteredStderrErrors(stderrData)),
         exitCode: code,
         totalEvents: events.length,
+        ...(loginBreach ? { routeViolation: loginBreach } : {}),
       };
 
       writeSessionTotals(result.sessionId, result.stats?.sessionTotals);
@@ -342,6 +368,7 @@ function runStats(events, resumed, runGuard, previousSession) {
   if (!stats) return null;
   return {
     ...stats,
+    observed: claudeRunObservation(events),
     subagents: {
       ...stats.subagents,
       model: runGuard.subagents?.model ?? null,

@@ -47,12 +47,15 @@ const PROVIDER_DEFAULT_NOTE = 'Only providers enabled on this installation run (
 const ROUTING_PROPERTIES = {
   stage: {
     type: 'string',
-    description: 'Work stage for the model routing policy (for example orchestrate, execute, audit, publish, context). Default: delegate. The model comes from stage, agent role and complexity unless `model` overrides it; models above the approved tier are refused.',
+    description: 'Work stage (for example orchestrate, execute, audit, publish, context). Default: delegate. Without `route` the model is the global stage model of the resource policy unless `model` overrides it; models above the approved tier are refused.',
   },
-  complexity: {
-    type: 'string',
-    enum: ['low', 'normal', 'high'],
-    description: 'Moves the routed model one tier down or up (never into premium). Default: normal.',
+  route: {
+    type: 'object',
+    description: 'Route resolved by the Agent Portal from its layered resource policy (provider, model, tier, stage, ceiling, limits, sources). Agent Pool checks it against the same policy (enabled provider, exact allowed model and tier, tool ceiling, limits, login and quota) and never re-resolves it; a route that does not pass is refused.',
+  },
+  model_authorization: {
+    type: 'object',
+    description: 'Owner authorization record {approvedBy, reason} for a model above the approved tier (premium also needs allowPremium in the policy).',
   },
   stage_skills: {
     type: 'array',
@@ -419,7 +422,6 @@ export function getToolDefinitions(ctx = {}) {
         cron: { type: 'string', description: 'Cron expression (5-field). E.g. "0 9 * * *" for daily at 9am.' },
         provider: { type: 'string', enum: ['codex', 'antigravity', 'claude'], description: `CLI provider for scheduled runs. ${PROVIDER_DEFAULT_NOTE}` },
         model: { type: 'string', description: 'Model override. Leave empty for the routing policy model of the schedule stage.' },
-        complexity: ROUTING_PROPERTIES.complexity,
         ...PROVIDER_REASONING_EFFORT_PROPERTY,
         ...PROVIDER_SERVICE_TIER_PROPERTY,
         cwd: { type: 'string', description: 'Working directory for the scheduled task. Defaults to current directory.' },
@@ -487,8 +489,7 @@ export function getToolDefinitions(ctx = {}) {
               prompt: { type: 'string', description: 'Step prompt.' },
               provider: { type: 'string', enum: ['codex', 'antigravity', 'claude'], description: `CLI provider for this step. ${PROVIDER_DEFAULT_NOTE}` },
               model: { type: 'string', description: 'Model override. Leave empty for the routing policy model of the pipeline stage.' },
-              complexity: ROUTING_PROPERTIES.complexity,
-              ...PROVIDER_REASONING_EFFORT_PROPERTY,
+                    ...PROVIDER_REASONING_EFFORT_PROPERTY,
               ...PROVIDER_SERVICE_TIER_PROPERTY,
               trigger: { type: 'string', description: 'Trigger condition.' },
               skill: { type: 'string', description: 'Skill to use.' },

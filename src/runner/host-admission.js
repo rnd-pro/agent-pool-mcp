@@ -11,9 +11,12 @@
  * - `host_processes`: the running agent count reached the load-derived parallel limit
  *   (`recommendedMaxParallelTasks`); retry when a task ends or the load drops.
  * - `group_capacity`: a resource group's `max_agents` slots are taken (decided by the slot ledger).
+ * - `quota`: the provider's quota window was reported used up (provider-availability.js); retry at `until`.
  *
- * One reason is not a wait: `provider_disabled` (the provider is not enabled in the enabled-provider
- * policy, provider-policy.js) is `terminal`; the work must not wait for it and never falls back to it.
+ * Three reasons are not a wait but `terminal`; the work must not wait for them and never falls back:
+ * `provider_disabled` (the provider is not enabled in the enabled-provider policy, provider-policy.js),
+ * `auth_mode` (the provider reported an API key login where the resource policy requires the
+ * subscription) and `paid_credits` (it reported drawing paid overage credits).
  *
  * AGENT_POOL_ADMISSION=off disables the host checks (not the cooldown or concurrency limits).
  *
@@ -21,6 +24,7 @@
  */
 import { getRateLimitCooldown, getSystemLoad } from './process-manager.js';
 import { isProviderEnabled, readProviderSettings } from './provider-policy.js';
+import { availabilityRefusal } from './provider-availability.js';
 
 export const ADMISSION_REASONS = [
   'cooldown',
@@ -29,7 +33,10 @@ export const ADMISSION_REASONS = [
   'host_cpu',
   'host_processes',
   'group_capacity',
+  'quota',
   'provider_disabled',
+  'auth_mode',
+  'paid_credits',
 ];
 
 /** Interval of the deterministic re-check while a task waits for admission. */
@@ -43,7 +50,7 @@ export const ADMISSION_RECHECK_MS = 15_000;
  * @property {number|null} until epoch ms when a known window ends (cooldown), else null
  * @property {number|null} retryAfterMs ms until `until`, else null (wait for a task to end or the load to drop)
  * @property {object|null} load compact host snapshot at the decision
- * @property {boolean} [terminal] true when waiting cannot help (provider_disabled)
+ * @property {boolean} [terminal] true when waiting cannot help (provider_disabled, auth_mode, paid_credits)
  */
 
 /**
@@ -119,6 +126,21 @@ export function evaluateHostAdmission({
     };
   }
   if (provider) {
+    // The login and quota Claude Code last reported (provider-availability.js): an API key login or
+    // paid credits refuse for good, a used-up quota window waits for its reset.
+    let unavailable = availabilityRefusal(provider, {
+      now,
+    });
+    if (unavailable) {
+      return {
+        admitted: false,
+        ...admissionRefusal(unavailable.reason, unavailable.message, {
+          until: unavailable.until,
+          now,
+        }),
+        ...(unavailable.terminal ? { terminal: true } : {}),
+      };
+    }
     let cooldown = getRateLimitCooldown(provider);
     if (cooldown.active) {
       let label = cooldown.provider === '*' ? 'cooldown' : `"${cooldown.provider}" cooldown`;

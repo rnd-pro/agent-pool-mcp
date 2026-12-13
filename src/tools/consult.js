@@ -1,8 +1,9 @@
 /**
  * Peer consultation — consult_peer tool for architectural consensus.
- * Non-blocking: returns task_id, result is polled via get_task_result. The peer runs on an enabled
- * provider with the model the routing policy gives the `consult` stage (src/runner/execution-route.js),
- * within a bounded run time. A consultation is a child of its initiator's task (`parent_task_id`): its
+ * Non-blocking: returns task_id, result is polled via get_task_result. The peer runs on the route the
+ * Portal resolved (`route`), or on the global `consult` stage route of the resource policy, checked
+ * against the policy when accepted and again right before it starts (src/runner/execution-route.js,
+ * launch-preflight.js), in plan mode, within the route's run limits. A consultation is a child of its initiator's task (`parent_task_id`): its
  * usage and cost are added to the initiator's record as a separate share (results.js recordConsultation).
  *
  * @module agent-pool/tools/consult
@@ -11,6 +12,8 @@
 import { randomUUID } from 'node:crypto';
 import { selectStreamingRunner } from '../runner/provider-runners.js';
 import { resolveExecutionRoute, routeRefusalResult } from '../runner/execution-route.js';
+import { checkAttemptRoute, preflightAttempt } from '../runner/launch-preflight.js';
+import { claudeRunGuard } from '../runner/claude-run-guard.js';
 import { createTask, completeTask, failTask, countStartedTasks, getTask, recordConsultation } from './results.js';
 import { loadConfig } from '../runner/config.js';
 import { evaluateHostAdmission } from '../runner/host-admission.js';
@@ -77,6 +80,8 @@ export function consultTimeout(requested, limits) {
  * @param {string} [args.cwd] - Working directory
  * @param {string} [args.provider] - Peer provider; default: the installation default provider
  * @param {string} [args.model] - Model override; default: the routing policy model of the consult stage
+ * @param {object} [args.route] - Route resolved by the Portal; checked, never re-resolved
+ * @param {object} [args.model_authorization] - {approvedBy, reason} for a model above the approved tier
  * @param {number} [args.timeout] - Run time in seconds, at most the hard limit; default: the run time limit
  * @param {string} [args.parent_task_id] - The initiator's task: the consultation is its child and its cost
  *   is added to that task's record
@@ -93,9 +98,12 @@ export function consultPeer(args, defaultCwd) {
 
   const route = resolveExecutionRoute({
     source: 'consult_peer',
+    route: args.route && typeof args.route === 'object' ? { ...args.route, stage: 'consult' } : null,
     provider: args.provider,
     stage: 'consult',
     model: args.model,
+    approvalMode: 'plan',
+    authorization: args.model_authorization ?? null,
   });
   if (!route.ok) return routeRefusalResult(route.refusal);
 
@@ -134,7 +142,11 @@ export function consultPeer(args, defaultCwd) {
   });
   const admission = evaluate();
   const cwd = args.cwd ?? defaultCwd;
-  const timeout = consultTimeout(args.timeout, loadConfig().limits);
+  const limits = route.routing.limits ?? { softSeconds: loadConfig().limits.timeout, hardSeconds: loadConfig().limits.hardTimeoutMax };
+  const timeout = consultTimeout(args.timeout, {
+    timeout: limits.softSeconds,
+    hardTimeoutMax: limits.hardSeconds,
+  });
   createTask(taskId, `[peer-review] ${preview(args.proposal, 100)}`, 'Peer is reviewing your proposal. Continue with other work while waiting.', 'plan', cwd, 'peer-reviewer', parentId, null, null, null, null, {
     provider: route.provider,
     model: route.model,
@@ -144,15 +156,36 @@ export function consultPeer(args, defaultCwd) {
   startWhenAdmitted(taskId, admission, evaluate)
     .then(async (started) => {
       if (!started) return;
+      const preflight = preflightAttempt({
+        route: route.routing,
+        approvalMode: 'plan',
+        authorization: args.model_authorization ?? null,
+        source: 'consult_peer',
+      });
+      if (!preflight.ok) {
+        failTask(taskId, preflight.message);
+        return;
+      }
+      const runGuard = claudeRunGuard({
+        stage: 'consult',
+        provider: route.provider,
+      });
       const result = await selectStreamingRunner(route.provider, taskId)({
         prompt,
         cwd,
         model: route.model,
         stage: 'consult',
+        runGuard,
         approvalMode: 'plan',
         timeout,
+        hardTimeoutSeconds: limits.hardSeconds,
         taskId,
       });
+      const routeCheck = checkAttemptRoute(result, route.routing, runGuard);
+      if (routeCheck.fail || result?.routeViolation) {
+        failTask(taskId, routeCheck.message ?? result.routeViolation.message, result);
+        return;
+      }
       completeTask(taskId, result);
       if (parentId) recordConsultation(parentId, taskId, result?.stats);
     })

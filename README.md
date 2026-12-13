@@ -102,7 +102,7 @@ Restrict tool usage for specific tasks using YAML policies:
 
 ### Providers and model routing
 
-One configuration names the enabled providers (built in: Claude Code only) and the default; a disabled provider is refused on every launch path and never used as a fallback. One routing policy picks the exact model of every run by stage, role and complexity, with explicit overrides, escalation with a recorded reason and a tier guard against unapproved premium models. Inside Claude Code runs it also pins native sub-agents to the routine model with a concurrency limit and host admission, and keeps orchestrate-only stages from executing. See [GUIDE.md](GUIDE.md#providers-and-models).
+One configuration names the enabled providers (built in: Claude Code only) and the default; a disabled provider is refused on every launch path and never used as a fallback. One layered resource policy (global, project, role, stage, task within ceilings) names the exact model, tool ceiling and run limits of every run; the Portal resolves it, and Agent Pool enforces the resolved route on every launch, retry and resume, refuses API-key logins and paid overage, and checks the models a run actually used. Inside Claude Code runs it also pins native sub-agents to the routine model with a concurrency limit and host admission, and keeps orchestrate-only stages from executing. See [GUIDE.md](GUIDE.md#providers-and-models).
 
 ### Security
 

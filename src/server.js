@@ -24,6 +24,7 @@ import { getSystemLoad, getRateLimitCooldown, recordRateLimitFromResult } from '
 import { VALID_PROVIDERS, isValidProvider, unknownProviderMessage } from './runner/provider-registry.js';
 import { defaultProvider, isProviderEnabled, resolveProvider } from './runner/provider-policy.js';
 import { resolveExecutionRoute, routeRefusalResult } from './runner/execution-route.js';
+import { checkAttemptRoute, preflightAttempt } from './runner/launch-preflight.js';
 import { claudeRunGuard } from './runner/claude-run-guard.js';
 import { getSlotLedger } from './runner/slot-ledger.js';
 import { getTaskSecretStore } from './runner/task-secret-store.js';
@@ -518,14 +519,16 @@ function resolveRunProfile(profile, resourceGroup, agentDef) {
 }
 
 /**
- * Resolve every runtime profile and route it through the enabled-provider and model routing
- * policies. A profile on a disabled provider or with a refused model is dropped from the chain (the
- * run never falls back to it); when none is left the first refusal is returned.
+ * The checked route of every runtime profile (src/runner/execution-route.js). A route resolved by the
+ * Portal (`request.route`) is the primary profile's route and is only checked; a profile of a resource
+ * group or a direct call gets the global stage route of the same policy source. A profile on a
+ * disabled provider or with a refused model is dropped from the chain (the run never falls back to it);
+ * when none is left the first refusal is returned.
  *
  * @param {object[]} runtimeProfiles
  * @param {object|null} resourceGroup
  * @param {object|null} agentDef
- * @param {object} request stage, role, complexity, escalation and authorization of the run
+ * @param {object} request route, stage, permission mode and authorization of the run
  * @returns {{ok: true, profiles: object[], skipped: object[]} | {ok: false, refusal: object}}
  */
 function routeRuntimeProfiles(runtimeProfiles, resourceGroup, agentDef, request) {
@@ -535,6 +538,7 @@ function routeRuntimeProfiles(runtimeProfiles, resourceGroup, agentDef, request)
     let profile = resolveRunProfile(runtimeProfile, resourceGroup, agentDef);
     let route = resolveExecutionRoute({
       ...request,
+      route: index === 0 ? request.route : null,
       provider: profile.provider,
       model: profile.model,
       source: index === 0 ? request.source : `${request.source} fallback profile ${index + 1}`,
@@ -908,7 +912,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     }
   }
 
-  const hasExplicitRuntimeRoute = Boolean(args.provider || args.model);
+  const hasExplicitRuntimeRoute = Boolean(args.route || args.provider || args.model);
   const resourceGroupName = args.resource_group
     || args.resourceGroup
     || (hasExplicitRuntimeRoute ? null : agentDef?.resourceGroup)
@@ -948,16 +952,30 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     }
   }
 
-  // Provider and model of every attempt (src/runner/execution-route.js): enabled providers only, an
-  // exact model from the routing policy (stage, role, complexity) or the explicit override, checked by
-  // the tier guard. Nothing below runs on a refused route.
-  const runtimeProfiles = buildRuntimeFallbackProfiles(args, resourceGroup, resourceProfile);
+  // Route of every attempt (src/runner/execution-route.js): the Portal's resolved route, or for a
+  // direct call or a group profile the global stage route of the resource policy or the explicit model,
+  // each checked against the policy (enabled provider, exact allowed model and tier, tool ceiling for
+  // the permission mode, limits). Nothing below runs on a refused route.
+  const forcedMode = normalizeApprovalMode(approvalMode);
+  const resolvedMode = normalizeApprovalMode(args.approval_mode)
+    ?? (approvalMode === 'plan' ? forcedMode : null)
+    ?? resourceGroupApprovalMode(resourceGroup)
+    ?? forcedMode
+    ?? 'yolo';
+  const portalRoute = args.route && typeof args.route === 'object' ? args.route : null;
+  const runtimeProfiles = portalRoute
+    ? [{
+      provider: portalRoute.provider,
+      model: portalRoute.model,
+      reasoningEffort: args.reasoningEffort ?? args.reasoning_effort ?? null,
+      serviceTier: args.serviceTier ?? args.service_tier ?? null,
+    }]
+    : buildRuntimeFallbackProfiles(args, resourceGroup, resourceProfile);
   const routed = routeRuntimeProfiles(runtimeProfiles, resourceGroup, agentDef, {
     source: 'delegate_task',
-    stage: args.stage ?? null,
-    role: agentDef?.slug ?? (isNonEmptyString(args.agent_slug) ? args.agent_slug : null),
-    complexity: args.complexity ?? null,
-    escalation: args.escalation ?? null,
+    route: portalRoute,
+    stage: portalRoute?.stage ?? args.stage ?? null,
+    approvalMode: resolvedMode,
     authorization: args.model_authorization ?? null,
   });
   if (!routed.ok) return routeRefusalResult(routed.refusal);
@@ -1064,15 +1082,12 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     auto_edit: 'AUTO-EDIT — you can read files and edit code, but shell commands require approval.',
     plan: 'READ-ONLY — you can only read files and analyze code. You CANNOT write files or run destructive commands.',
   };
-  const forcedMode = normalizeApprovalMode(approvalMode);
-  const resolvedMode = normalizeApprovalMode(args.approval_mode)
-    ?? (approvalMode === 'plan' ? forcedMode : null)
-    ?? resourceGroupApprovalMode(resourceGroup)
-    ?? forcedMode
-    ?? 'yolo';
   const modeNotice = roleDescriptions[resolvedMode] ?? `Mode: ${resolvedMode}`;
-  const minTimeout = resolvedMode === 'plan' ? 300 : 60;
-  const timeout = Math.max(args.timeout ?? resourceGroup?.timeout ?? config.limits.timeout, minTimeout);
+  // Run limits of the route: the caller's or the group's timeout, at least the mode's minimum, never
+  // above the route's hard cap, which the watchdog also gets.
+  const routeLimits = primaryRoute.routing.limits ?? { softSeconds: config.limits.timeout, hardSeconds: config.limits.hardTimeoutMax };
+  const minTimeout = Math.min(resolvedMode === 'plan' ? 300 : 60, routeLimits.hardSeconds);
+  const timeout = Math.min(Math.max(args.timeout ?? resourceGroup?.timeout ?? routeLimits.softSeconds, minTimeout), routeLimits.hardSeconds);
 
   // Build workspace scope awareness — tell the agent its sandbox boundaries upfront
   const workspaceDirs = scope.dirs;
@@ -1182,6 +1197,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     taskSecret,
     stage: primaryRoute.routing.stage,
     runGuard,
+    hardTimeoutSeconds: routeLimits.hardSeconds,
     model: primaryRoute.model,
     reasoningEffort: normalizeReasoningEffort(
       args.reasoningEffort
@@ -1256,10 +1272,26 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
       let profile = routedProfiles[index];
       let requirementError = providerRequirementError(profile.provider);
       let cooling = getRateLimitCooldown(profile.provider);
+      // The route and the provider's login and quota again right before this attempt starts: a policy
+      // edit or a new availability report since the task was accepted applies to it.
+      let preflight = preflightAttempt({
+        route: profile.routing,
+        approvalMode: resolvedMode,
+        authorization: args.model_authorization ?? null,
+        source: index === 0 ? 'delegate_task' : `delegate_task fallback profile ${index + 1}`,
+      });
       let result;
 
       if (requirementError) {
         result = makeProviderFailureResult(errorResponseText(requirementError));
+      } else if (!preflight.ok) {
+        pushTaskEvent(taskId, {
+          type: 'route_refused',
+          reason: preflight.reason,
+          message: preflight.message,
+          attempt: index + 1,
+        });
+        result = makeProviderFailureResult(preflight.message);
       } else if (cooling.active) {
         result = makeProviderFailureResult(`provider ${profile.provider} cooling down after a rate limit until ${new Date(cooling.until).toISOString()}`);
       } else {
@@ -1279,6 +1311,16 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
         } catch (err) {
           if (index >= routedProfiles.length - 1) throw err;
           result = makeProviderFailureResult(err.message || 'provider runner failed');
+        }
+        let routeCheck = checkAttemptRoute(result, profile.routing, runGuard);
+        if (routeCheck.mismatch) {
+          pushTaskEvent(taskId, {
+            type: 'route_violation',
+            message: routeCheck.message,
+            failed: routeCheck.fail,
+            attempt: index + 1,
+          });
+          console.error(`[agent-pool] ${routeCheck.message} (task ${taskId})`);
         }
       }
 
@@ -1484,8 +1526,8 @@ function handleScheduleTask(args = {}) {
     source: 'schedule_task',
     provider: args.provider,
     stage: 'schedule',
-    complexity: args.complexity ?? null,
     model: args.model,
+    approvalMode: args.approval_mode || 'yolo',
   });
   if (!route.ok) return routeRefusalResult(route.refusal);
   try {
@@ -1495,7 +1537,6 @@ function handleScheduleTask(args = {}) {
       cron: args.cron,
       provider,
       model: route.model,
-      complexity: args.complexity ?? null,
       reasoningEffort: normalizeReasoningEffort(args.reasoningEffort ?? args.reasoning_effort, provider),
       serviceTier: normalizeServiceTier(args.serviceTier ?? args.service_tier, provider),
       skill: args.skill,
@@ -1602,8 +1643,8 @@ function handleCreatePipeline(args) {
       source: `create_pipeline steps[${index}]`,
       provider: step.provider,
       stage: 'pipeline',
-      complexity: step.complexity ?? null,
       model: step.model,
+      approvalMode: step.approvalMode || step.approval_mode || 'yolo',
     });
     if (!route.ok) return routeRefusalResult(route.refusal);
   }

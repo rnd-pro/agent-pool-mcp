@@ -63,9 +63,19 @@ export function readProviderSettings(env = process.env) {
   if (env.AGENT_POOL_PROVIDERS !== undefined) {
     return settingsFrom(idList(env.AGENT_POOL_PROVIDERS), env.AGENT_POOL_DEFAULT_PROVIDER, 'env');
   }
-  let configured = readPortalConfig(env)?.agentPortal?.providers;
-  if (configured && Array.isArray(configured.enabled)) {
-    return settingsFrom(idList(configured.enabled), configured.default, 'portal-config');
+  return providerSettingsOf(readPortalConfig(env)?.agentPortal?.providers);
+}
+
+/**
+ * The provider settings of an `agentPortal.providers` value (the saved one or an editor draft).
+ *
+ * @param {unknown} configured
+ * @returns {ProviderSettings}
+ */
+export function providerSettingsOf(configured) {
+  let value = /** @type {{enabled?: unknown, default?: unknown}|null} */ (configured && typeof configured === 'object' ? configured : null);
+  if (value && Array.isArray(value.enabled)) {
+    return settingsFrom(idList(value.enabled), value.default, 'portal-config');
   }
   return settingsFrom([...BUILT_IN_PROVIDER_SETTINGS.enabled], BUILT_IN_PROVIDER_SETTINGS.default, 'built-in');
 }

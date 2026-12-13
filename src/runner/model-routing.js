@@ -1,21 +1,20 @@
 /**
- * Model routing policy: the one place that decides which exact model an agent run uses, from the
- * run's stage, role and complexity, with an explicit override, controlled escalation and a tier
- * guard. Every path that starts a model asks it (board stages through delegate, delegate itself,
- * groups and their fallback profiles, consult_peer, schedules, pipeline steps and the Portal's
- * direct adapters), so a run never reaches a CLI default model.
+ * Resource policy source: the one schema and reader of the installation's provider and model policy
+ * (`agentPortal.modelRouting` in agent-portal.json, edited in the Portal's resource editor). Agent Pool
+ * reads it fail-closed to enforce a route at launch (execution-route.js), to pick the route of a launch
+ * that starts in Agent Pool itself (consult_peer, schedules, pipeline steps, a direct delegate), and to
+ * govern native sub-agents (claude-run-guard.js). The layered resolution (global, project, role,
+ * stage, task, complexity, escalation, explicit overrides) belongs to the Portal's workflow gates
+ * (portal src/node/resource-policy/), which pass Agent Pool the resolved route.
  *
- * Tiers, cheapest first: routine, planning, architecture, premium. A stage (or a role) names its
- * tier, complexity moves it by one step (never into premium), `models[provider][tier]` names the
- * exact model. The guard refuses any model above `maxTier` without an authorization record
- * ({approvedBy, reason}), and a premium model (Opus class) also needs `allowPremium: true` in the
- * installation config. Deterministic operations (`deterministic` stages) get no model at all.
- *
- * The policy also governs inside a Claude Code run (claude-run-guard.js): `nativeSubagents` (tier, limit and
- * admission of Claude Code's own sub-agents) and `orchestrateOnlyStages` (stages that may not execute).
+ * Tiers, cheapest first: routine, planning, architecture, premium. `models[provider][tier]` names the
+ * exact model of a tier. `maxTier` is the ceiling without an authorization record ({approvedBy,
+ * reason}); a premium model (Opus class) also needs `allowPremium: true`. Deterministic operations
+ * (`deterministic` stages) run no model.
  *
  * Source, merged over the built-in policy: AGENT_POOL_MODEL_ROUTING (JSON, tests and headless
- * hosts), else the Portal config (agent-portal.json) `agentPortal.modelRouting`.
+ * hosts), else the Portal config (agent-portal.json) `agentPortal.modelRouting`. Read on every call, so
+ * an edit applies to the next launch.
  *
  * @module agent-pool/runner/model-routing
  */
@@ -24,21 +23,52 @@ import { readPortalConfig } from '../runtime/paths.js';
 
 export const MODEL_TIERS = Object.freeze(['routine', 'planning', 'architecture', 'premium']);
 
+/** Tool ceilings, narrowest first: the Claude Code permission mode a run may use at most. */
+export const APPROVAL_MODES = Object.freeze(['plan', 'auto_edit', 'yolo']);
+
+export const OBSERVED_MODEL_ACTIONS = Object.freeze(['alert', 'fail']);
+
 /**
  * @typedef {'routine'|'planning'|'architecture'|'premium'} ModelTier
+ * @typedef {'plan'|'auto_edit'|'yolo'} ApprovalMode
+ *
+ * @typedef {object} RunLimit
+ * @property {number} softSeconds inactivity timeout of a run
+ * @property {number} hardSeconds hard cap of a run
+ *
+ * @typedef {object} LayerOverrides exact model pins, over the tiers
+ * @property {Record<string, string>} stages
+ * @property {Record<string, string>} roles
+ *
+ * @typedef {object} ProjectLayer settings of one project, inside the global ceilings
+ * @property {string|null} provider
+ * @property {ModelTier|null} maxTier lowers the global ceiling, never raises it
+ * @property {ApprovalMode|null} approvalMode lowers the global tool ceiling
+ * @property {Record<string, ModelTier>} stages
+ * @property {Record<string, ModelTier>} roles
+ * @property {LayerOverrides} overrides
+ * @property {{default: RunLimit|null, stages: Record<string, RunLimit>}} limits
  *
  * @typedef {object} ModelRoutingPolicy
  * @property {ModelTier} maxTier highest tier allowed without an authorization record
  * @property {boolean} allowPremium whether a premium model may run at all (still needs authorization)
  * @property {Record<string, Partial<Record<ModelTier, string>>>} models exact model per provider and tier
- * @property {Record<string, ModelTier>} stages tier of each stage
- * @property {Record<string, ModelTier>} roles tier of a role (agent slug), over its stage's tier
+ * @property {Record<string, ModelTier>} stages default tier of each stage
+ * @property {Record<string, ModelTier>} roles tier of a role (agent slug), over its stage's default tier
  * @property {Record<string, number>} complexity tier steps added by a complexity level
  * @property {string[]} deterministic stages that never run a model
  * @property {string[]} strictProviders providers whose models must have a known tier
  * @property {Record<string, ModelTier>} modelTiers extra exact model -> tier classifications
  * @property {NativeSubagentPolicy} nativeSubagents Claude Code's own sub-agents inside a run (claude-run-guard.js)
  * @property {string[]} orchestrateOnlyStages stages that plan and delegate and may not execute
+ * @property {LayerOverrides} overrides explicit exact model pins per stage and role
+ * @property {{default: ApprovalMode, stages: Record<string, ApprovalMode>}} toolCeilings
+ * @property {{default: RunLimit, stages: Record<string, RunLimit>}} limits run time limits
+ * @property {{maxSteps: number}} escalation tier steps a rework may add, never above maxTier
+ * @property {{enabled: boolean}} consultations whether consult_peer may run (its tier is stages.consult)
+ * @property {{onMismatch: 'alert'|'fail'}} observedModel what a run on another model than its route does
+ * @property {Record<string, {mode: 'subscription'|'any', allowOverage: boolean}>} auth required login per provider
+ * @property {Record<string, ProjectLayer>} projects project layers by project id
  *
  * @typedef {object} NativeSubagentPolicy
  * @property {ModelTier} tier tier of every native sub-agent, never above maxTier
@@ -48,7 +78,8 @@ export const MODEL_TIERS = Object.freeze(['routine', 'planning', 'architecture',
 
 /**
  * The built-in policy. Tier models follow the owner-approved matrix (MODEL_MATRIX): routine Haiku,
- * planning and architecture Sonnet; Opus is premium and excluded unless authorized.
+ * planning and architecture Sonnet; Opus is premium and excluded unless authorized. Run limits are the
+ * runner's defaults (600 s inactivity, 20 min hard cap).
  *
  * @returns {ModelRoutingPolicy}
  */
@@ -118,6 +149,37 @@ export function builtInModelRouting() {
       'orchestrate',
       'scope',
     ],
+    overrides: {
+      stages: {},
+      roles: {},
+    },
+    toolCeilings: {
+      default: 'yolo',
+      stages: {},
+    },
+    limits: {
+      default: {
+        softSeconds: 600,
+        hardSeconds: 1200,
+      },
+      stages: {},
+    },
+    escalation: {
+      maxSteps: 1,
+    },
+    consultations: {
+      enabled: true,
+    },
+    observedModel: {
+      onMismatch: 'alert',
+    },
+    auth: {
+      claude: {
+        mode: 'subscription',
+        allowOverage: false,
+      },
+    },
+    projects: {},
   };
 }
 
@@ -147,12 +209,25 @@ const NO_MODEL = new Set(['', 'default', 'auto']);
 
 const MODELLESS_PROVIDERS = new Set(['mock']);
 
-function isTier(value) {
-  return MODEL_TIERS.includes(value);
+/**
+ * @param {unknown} model
+ * @returns {string} the explicit model, or '' when the value means "no explicit model"
+ */
+export function explicitModel(model) {
+  let value = String(model ?? '').trim();
+  return NO_MODEL.has(value.toLowerCase()) ? '' : value;
 }
 
-function tierRank(tier) {
-  return MODEL_TIERS.indexOf(tier);
+/**
+ * @param {string|null|undefined} provider
+ * @returns {boolean} true for a provider that runs no model (tests)
+ */
+export function isModellessProvider(provider) {
+  return MODELLESS_PROVIDERS.has(String(provider ?? ''));
+}
+
+export function isTier(value) {
+  return MODEL_TIERS.includes(value);
 }
 
 function objectOrEmpty(value) {
@@ -164,6 +239,89 @@ function tierMap(value) {
 }
 
 /**
+ * @param {unknown} value
+ * @returns {value is ApprovalMode}
+ */
+export function isApprovalMode(value) {
+  return APPROVAL_MODES.includes(/** @type {ApprovalMode} */ (value));
+}
+
+/**
+ * @param {string} mode
+ * @returns {number}
+ */
+export function approvalRank(mode) {
+  return APPROVAL_MODES.indexOf(/** @type {ApprovalMode} */ (mode));
+}
+
+/**
+ * @param {string} tier
+ * @returns {number}
+ */
+export function tierRank(tier) {
+  return MODEL_TIERS.indexOf(/** @type {ModelTier} */ (tier));
+}
+
+function modelPins(value) {
+  return Object.fromEntries(Object.entries(objectOrEmpty(value))
+    .filter(([key, model]) => key && typeof model === 'string' && model.trim())
+    .map(([key, model]) => [key, model.trim()]));
+}
+
+function layerOverrides(value) {
+  let next = objectOrEmpty(value);
+  return {
+    stages: modelPins(next.stages),
+    roles: modelPins(next.roles),
+  };
+}
+
+function approvalMap(value) {
+  return Object.fromEntries(Object.entries(objectOrEmpty(value)).filter(([, mode]) => isApprovalMode(mode)));
+}
+
+/**
+ * @param {unknown} value
+ * @returns {RunLimit|null}
+ */
+function runLimit(value) {
+  let next = objectOrEmpty(value);
+  let soft = Number(next.softSeconds);
+  let hard = Number(next.hardSeconds);
+  if (!Number.isInteger(soft) || !Number.isInteger(hard) || soft < 60 || hard < soft) return null;
+  return {
+    softSeconds: soft,
+    hardSeconds: hard,
+  };
+}
+
+function runLimitMap(value) {
+  return Object.fromEntries(Object.entries(objectOrEmpty(value))
+    .map(([stage, limit]) => [stage, runLimit(limit)])
+    .filter(([, limit]) => limit));
+}
+
+function projectLayer(value) {
+  let next = objectOrEmpty(value);
+  let limits = objectOrEmpty(next.limits);
+  return {
+    provider: typeof next.provider === 'string' && next.provider.trim() ? next.provider.trim().toLowerCase() : null,
+    maxTier: isTier(next.maxTier) && next.maxTier !== 'premium' ? next.maxTier : null,
+    approvalMode: isApprovalMode(next.approvalMode) ? next.approvalMode : null,
+    stages: tierMap(next.stages),
+    roles: tierMap(next.roles),
+    overrides: layerOverrides(next.overrides),
+    limits: {
+      default: runLimit(limits.default),
+      stages: runLimitMap(limits.stages),
+    },
+  };
+}
+
+/**
+ * Merge an installation policy over a base policy. Invalid entries are dropped, never trusted: an
+ * unknown tier, a premium maxTier, a limit below one minute or a hard cap below its soft limit.
+ *
  * @param {ModelRoutingPolicy} base
  * @param {object} override
  * @returns {ModelRoutingPolicy}
@@ -187,6 +345,22 @@ export function mergeModelRouting(base, override = {}) {
   let maxConcurrent = Number(native.maxConcurrent);
   for (let [level, steps] of Object.entries(objectOrEmpty(next.complexity))) {
     if (Number.isInteger(steps)) complexity[level] = steps;
+  }
+  let overrides = layerOverrides(next.overrides);
+  let toolCeilings = objectOrEmpty(next.toolCeilings);
+  let limits = objectOrEmpty(next.limits);
+  let escalationSteps = Number(objectOrEmpty(next.escalation).maxSteps);
+  let consultations = objectOrEmpty(next.consultations);
+  let onMismatch = objectOrEmpty(next.observedModel).onMismatch;
+  let auth = {
+    ...base.auth,
+  };
+  for (let [provider, entry] of Object.entries(objectOrEmpty(next.auth))) {
+    let value = objectOrEmpty(entry);
+    auth[provider] = {
+      mode: value.mode === 'any' ? 'any' : 'subscription',
+      allowOverage: value.allowOverage === true,
+    };
   }
   return {
     maxTier,
@@ -213,6 +387,44 @@ export function mergeModelRouting(base, override = {}) {
       admission: typeof native.admission === 'boolean' ? native.admission : base.nativeSubagents.admission,
     },
     orchestrateOnlyStages: Array.isArray(next.orchestrateOnlyStages) ? next.orchestrateOnlyStages.map(String) : base.orchestrateOnlyStages,
+    overrides: {
+      stages: {
+        ...base.overrides.stages,
+        ...overrides.stages,
+      },
+      roles: {
+        ...base.overrides.roles,
+        ...overrides.roles,
+      },
+    },
+    toolCeilings: {
+      default: isApprovalMode(toolCeilings.default) ? toolCeilings.default : base.toolCeilings.default,
+      stages: {
+        ...base.toolCeilings.stages,
+        ...approvalMap(toolCeilings.stages),
+      },
+    },
+    limits: {
+      default: runLimit(limits.default) ?? base.limits.default,
+      stages: {
+        ...base.limits.stages,
+        ...runLimitMap(limits.stages),
+      },
+    },
+    escalation: {
+      maxSteps: Number.isInteger(escalationSteps) && escalationSteps >= 0 ? escalationSteps : base.escalation.maxSteps,
+    },
+    consultations: {
+      enabled: typeof consultations.enabled === 'boolean' ? consultations.enabled : base.consultations.enabled,
+    },
+    observedModel: {
+      onMismatch: OBSERVED_MODEL_ACTIONS.includes(onMismatch) ? onMismatch : base.observedModel.onMismatch,
+    },
+    auth,
+    projects: {
+      ...base.projects,
+      ...Object.fromEntries(Object.entries(objectOrEmpty(next.projects)).map(([id, layer]) => [id, projectLayer(layer)])),
+    },
   };
 }
 
@@ -252,12 +464,14 @@ export function modelTierOf(provider, model, policy) {
 }
 
 /**
+ * The exact model id of an explicit model: a Claude Code alias (haiku, sonnet, opus) becomes its tier's model.
+ *
  * @param {string} provider
  * @param {string} model
  * @param {ModelRoutingPolicy} policy
  * @returns {string}
  */
-function exactModel(provider, model, policy) {
+export function exactModel(provider, model, policy) {
   let aliasTier = provider === 'claude' ? CLAUDE_ALIASES[model.toLowerCase()] : null;
   return aliasTier ? policy.models.claude?.[aliasTier] ?? model : model;
 }
@@ -269,174 +483,4 @@ function exactModel(provider, model, policy) {
  */
 export function isDeterministicOperation(stage, policy = readModelRouting()) {
   return policy.deterministic.includes(String(stage ?? ''));
-}
-
-/**
- * @typedef {object} RouteRequest
- * @property {string|null} [provider] the provider the run uses (already checked by the provider policy)
- * @property {string|null} [stage] board action or launch path: orchestrate, execute, audit, consult, schedule, ...
- * @property {string|null} [role] agent slug
- * @property {string|null} [complexity] low | normal | high
- * @property {string|null} [model] explicit model (override); default/auto mean none
- * @property {{tier?: string, steps?: number, reason?: string}|null} [escalation]
- * @property {{approvedBy?: string, reason?: string}|null} [authorization]
- *
- * @typedef {object} RouteDecision
- * @property {true} ok
- * @property {boolean} deterministic
- * @property {string|null} provider
- * @property {string|null} model exact model id, null only for deterministic operations and mock
- * @property {ModelTier|'unclassified'|null} tier
- * @property {string} stage
- * @property {string|null} role
- * @property {string} complexity
- * @property {'policy'|'override'|'escalation'|'deterministic'} source
- * @property {string} reason
- *
- * @typedef {object} RouteRefusal
- * @property {false} ok
- * @property {'tier_guard'|'unknown_model'|'no_model_for_tier'|'unknown_stage'|'escalation_without_reason'} reason
- * @property {string} message
- * @property {string|null} provider
- * @property {string|null} model
- * @property {string|null} tier
- * @property {string} stage
- */
-
-/**
- * @param {RouteRefusal['reason']} reason
- * @param {string} message
- * @param {object} details
- * @returns {RouteRefusal}
- */
-function refuse(reason, message, { provider = null, model = null, tier = null, stage }) {
-  return {
-    ok: false,
-    reason,
-    message: `❌ ${message} Nothing was started.`,
-    provider,
-    model,
-    tier,
-    stage,
-  };
-}
-
-/**
- * Route one run to an exact model.
- *
- * @param {RouteRequest} request
- * @param {ModelRoutingPolicy} [policy]
- * @returns {RouteDecision|RouteRefusal}
- */
-export function routeModel(request = {}, policy = readModelRouting()) {
-  let stage = String(request.stage || 'delegate');
-  let role = request.role ? String(request.role) : null;
-  let provider = request.provider ? String(request.provider) : null;
-  let complexity = String(request.complexity || 'normal');
-  let explicit = String(request.model ?? '').trim();
-  if (NO_MODEL.has(explicit.toLowerCase())) explicit = '';
-
-  if (policy.deterministic.includes(stage)) {
-    return {
-      ok: true,
-      deterministic: true,
-      provider: null,
-      model: null,
-      tier: null,
-      stage,
-      role,
-      complexity,
-      source: 'deterministic',
-      reason: `${stage} is a deterministic operation: no model runs.`,
-    };
-  }
-  if (!policy.stages[stage]) {
-    return refuse('unknown_stage', `Stage "${stage}" has no tier in the model routing policy.`, { provider, stage });
-  }
-  if (provider && MODELLESS_PROVIDERS.has(provider)) {
-    return {
-      ok: true,
-      deterministic: false,
-      provider,
-      model: explicit || null,
-      tier: null,
-      stage,
-      role,
-      complexity,
-      source: explicit ? 'override' : 'policy',
-      reason: `${provider} runs no model.`,
-    };
-  }
-
-  let roleTier = role ? policy.roles[role] : null;
-  let baseTier = roleTier ?? policy.stages[stage];
-  let reasons = [roleTier ? `role ${role}: ${roleTier}` : `stage ${stage}: ${baseTier}`];
-  let steps = Number.isInteger(policy.complexity[complexity]) ? policy.complexity[complexity] : 0;
-  if (!(complexity in policy.complexity)) reasons.push(`unknown complexity "${complexity}" counted as normal`);
-  // A tier the policy derives stays within routine..maxTier: premium is never a policy default.
-  let ceiling = tierRank(policy.maxTier);
-  let rank = Math.min(Math.max(tierRank(baseTier) + steps, 0), ceiling);
-  if (steps) reasons.push(`complexity ${complexity}: ${MODEL_TIERS[rank]}`);
-  if (tierRank(baseTier) + steps > ceiling) reasons.push(`capped at maxTier ${policy.maxTier}`);
-  let source = 'policy';
-
-  let escalation = request.escalation;
-  if (escalation && (escalation.tier || escalation.steps)) {
-    let why = String(escalation.reason ?? '').trim();
-    if (!why) {
-      return refuse('escalation_without_reason', 'A model escalation needs a recorded reason.', { provider, stage });
-    }
-    // A named tier may go above maxTier (the guard then asks for an authorization); steps stop at maxTier.
-    let target = isTier(escalation.tier)
-      ? tierRank(escalation.tier)
-      : Math.min(rank + Math.max(0, Math.floor(Number(escalation.steps) || 0)), ceiling);
-    if (target > rank) {
-      reasons.push(`escalated ${MODEL_TIERS[rank]} -> ${MODEL_TIERS[target]}: ${why}`);
-      rank = target;
-      source = 'escalation';
-    }
-  }
-
-  let tier = MODEL_TIERS[rank];
-  let model;
-  if (explicit) {
-    model = provider ? exactModel(provider, explicit, policy) : explicit;
-    let classified = modelTierOf(provider ?? '', model, policy);
-    if (!classified && policy.strictProviders.includes(provider ?? '')) {
-      return refuse('unknown_model', `Model "${model}" has no known tier for provider ${provider}; add it to modelRouting.modelTiers.`, { provider, model, stage });
-    }
-    tier = classified ?? 'unclassified';
-    source = 'override';
-    reasons.push(`explicit model ${model}${model !== explicit ? ` (alias ${explicit})` : ''}: ${tier}`);
-  } else {
-    model = provider ? policy.models[provider]?.[tier] ?? null : null;
-    if (!model) {
-      return refuse('no_model_for_tier', `The model routing policy names no ${provider ?? 'provider'} model for tier ${tier}; set modelRouting.models.${provider}.${tier}.`, { provider, tier, stage });
-    }
-  }
-
-  let authorization = request.authorization;
-  let authorized = Boolean(String(authorization?.approvedBy ?? '').trim() && String(authorization?.reason ?? '').trim());
-  if (tier === 'premium' && !(policy.allowPremium && authorized)) {
-    return refuse('tier_guard', `Model ${model} is premium tier: it needs allowPremium in the installation's model routing and an authorization record (approvedBy, reason) on the task.`, { provider, model, tier, stage });
-  }
-  if (isTier(tier) && tierRank(tier) > ceiling && !authorized) {
-    return refuse('tier_guard', `Model ${model} (${tier}) is above the approved tier ${policy.maxTier}; it needs an authorization record (approvedBy, reason).`, { provider, model, tier, stage });
-  }
-  if (authorized && isTier(tier) && tierRank(tier) > ceiling) {
-    reasons.push(`authorized by ${authorization.approvedBy}: ${authorization.reason}`);
-  }
-
-  return {
-    ok: true,
-    deterministic: false,
-    provider,
-    model,
-    tier,
-    stage,
-    role,
-    complexity,
-    source,
-    reason: reasons.join('; '),
-  };
 }

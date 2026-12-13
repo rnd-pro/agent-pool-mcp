@@ -28,6 +28,7 @@ import { getSlotLedger } from '../runner/slot-ledger.js';
 import { admitStep, redeemStepSlot, releaseStepSlot } from './step-capacity.js';
 import { evaluateHostAdmission } from '../runner/host-admission.js';
 import { resolveExecutionRoute } from '../runner/execution-route.js';
+import { availabilityRefusal } from '../runner/provider-availability.js';
 import { defaultProvider, isProviderEnabled } from '../runner/provider-policy.js';
 
 const ACTIVE_POLL_INTERVAL_MS = 3_000;
@@ -279,13 +280,15 @@ function executeSchedule(schedule) {
     source: `schedule ${schedule.id}`,
     provider: schedule.provider,
     stage: 'schedule',
-    complexity: schedule.complexity ?? null,
     model: schedule.model,
+    approvalMode: schedule.approvalMode || 'yolo',
   });
   const provider = route.ok ? route.provider : (schedule.provider || null);
   let binary;
   try {
     if (!route.ok) throw new Error(route.refusal.message);
+    let unavailable = availabilityRefusal(provider);
+    if (unavailable) throw new Error(unavailable.message);
     binary = providerBinary(provider);
   } catch (error) {
     // A stored schedule with an unknown provider never spawns a command of that name.
@@ -530,14 +533,16 @@ function spawnStep(stepDef, run, runId, bounceReason) {
     source: `pipeline step ${stepDef.name}`,
     provider: stepDef.provider || groupProfile.provider || groupConfig.provider,
     stage: 'pipeline',
-    complexity: stepDef.complexity ?? null,
     model: stepDef.model || groupProfile.model || groupConfig.model,
+    approvalMode: stepDef.approvalMode || stepDef.approval_mode || 'yolo',
   });
   const provider = route?.ok ? route.provider : null;
   let binary = null;
   if (stepDef.type !== 'execution_node') {
     try {
       if (!route.ok) throw new Error(route.refusal.message);
+      let unavailable = availabilityRefusal(provider);
+      if (unavailable) throw new Error(unavailable.message);
       binary = providerBinary(provider);
     } catch (error) {
       const step = runCache.get(runId)?.steps[stepDef.name] ?? run.steps[stepDef.name];

@@ -37,6 +37,12 @@ src/
 OpenRouter requests are made directly from the CLI, unit tests use a mock transport, and raw run output
 defaults to `~/.agent-portal/bench/shturman/`.
 
+### Resource policy and launch checks
+- **Policy source**: `runner/model-routing.js` defines and reads the resource policy (`agentPortal.modelRouting` over built-in defaults) on every call; no cached copy.
+- **One decision point**: the Portal resolves the layered policy and sends the resolved route. Agent Pool enforces it mechanically (`runner/execution-route.js`): enabled provider, exact model of the declared tier, ceilings and authorization, tool ceiling, hard limit, consultations. Pool-direct launches (`consult_peer`, schedules, pipeline steps, MCP callers without a route) take the global stage entry of the same policy and pass the same check.
+- **Every attempt**: `runner/launch-preflight.js` runs before each launch, fallback attempt, retry and resume, together with the provider availability record (`runner/provider-availability.js`: API-key login, paid overage, rejected usage window). Host admission refuses the same records.
+- **Observed model**: after each Claude Code run the reported models are compared with the route (`stats.routeCheck`); `observedModel.onMismatch` decides between recording an alert and failing the run.
+
 ### Process Management
 - **Detached Spawn**: Workers are spawned in their own process groups.
 - **TTL Cleanup**: Completed task results are purged from memory after 10 minutes.

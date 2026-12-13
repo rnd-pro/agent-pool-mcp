@@ -17,3 +17,9 @@ if (!process.env.AGENT_POOL_SESSION_USAGE_DIR) {
     `agent-pool-session-usage-test-${process.pid}-${Date.now()}`,
   );
 }
+if (!process.env.AGENT_POOL_AVAILABILITY_FILE) {
+  process.env.AGENT_POOL_AVAILABILITY_FILE = path.join(
+    os.tmpdir(),
+    `agent-pool-availability-test-${process.pid}-${Date.now()}.json`,
+  );
+}
