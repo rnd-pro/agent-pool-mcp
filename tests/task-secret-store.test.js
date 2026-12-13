@@ -33,7 +33,22 @@ describe('TaskSecretStore', () => {
       taskId: 'task-1',
       admissionId: 'adm-1',
       serverAssignedSlug: 'backend-engineer',
+      scope: null,
     });
+  });
+
+  it('carries the task scope it was minted with, so the Portal hub applies it to the run', () => {
+    let scope = {
+      schema: 'task-scope/v1',
+      fingerprint: 'abc',
+      deny: ['tracker-sheet-0000000001'],
+    };
+    let { secret } = store.mint({
+      taskId: 'task-1',
+      serverAssignedSlug: 'backend-engineer',
+      scope,
+    });
+    assert.deepEqual(store.resolve(secret).scope, scope);
   });
 
   it('an unknown or absent secret resolves to no binding (least privilege)', () => {

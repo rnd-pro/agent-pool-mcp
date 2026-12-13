@@ -178,6 +178,7 @@ export function createTask(taskId, prompt, waitHint, approvalMode, cwd = process
     provider: metadata.provider ?? null,
     model: metadata.model ?? null,
     routing: metadata.routing ?? null,
+    accessScope: metadata.accessScope ?? null,
     promptSha256: metadata.promptSha256 ?? null,
     promptBytes: metadata.promptBytes ?? null,
     modelSha256: metadata.modelSha256 ?? null,

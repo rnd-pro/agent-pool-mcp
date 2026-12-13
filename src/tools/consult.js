@@ -21,6 +21,7 @@ import { getTaskSecretStore } from '../runner/task-secret-store.js';
 import { resolveExecutionRoute, routeRefusalResult } from '../runner/execution-route.js';
 import { checkAttemptRoute, preflightAttempt } from '../runner/launch-preflight.js';
 import { claudeRunGuard } from '../runner/claude-run-guard.js';
+import { accessOfTaskScope, consultationScope } from '../runner/agent-access.js';
 import { createTask, completeTask, failTask, getTask, listAllTasks, recordConsultation } from './results.js';
 import { loadConfig } from '../runner/config.js';
 import { readModelRouting } from '../runner/model-routing.js';
@@ -242,12 +243,14 @@ function peerPrompt(args) {
   return parts.join('\n');
 }
 
-// A verified identity for the hub, so the consultation's Docs and Drive calls run under its own route.
-function consultationSecret(taskId) {
+// A verified identity for the hub, so the consultation's Docs and Drive calls run under its own route: the
+// initiator's task scope, read-only.
+function consultationSecret(taskId, scope) {
   try {
     return getTaskSecretStore().mint({
       taskId,
       serverAssignedSlug: PEER_SLUG,
+      scope,
     }).secret;
   } catch {
     return null;
@@ -348,11 +351,13 @@ export async function consultPeer(args, defaultCwd) {
         failTask(taskId, preflight.message);
         return;
       }
+      const scope = consultationScope(parentId ? getTask(parentId)?.accessScope ?? null : null, PEER_SLUG);
       const runGuard = claudeRunGuard({
         stage: 'consult',
         provider: route.provider,
+        access: accessOfTaskScope(scope),
       });
-      const taskSecret = consultationSecret(taskId);
+      const taskSecret = consultationSecret(taskId, scope);
       const result = await selectStreamingRunner(route.provider, taskId)({
         prompt,
         cwd,

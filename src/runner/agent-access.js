@@ -140,3 +140,100 @@ export function accessEnv(access, runDir) {
   }
   return env;
 }
+
+/**
+ * The resolved scope of one task (schema `task-scope/v1`): built once by the Portal at intake and used by
+ * every route of the task. The hub checks its Google calls against it (the per-task secret carries it), the
+ * run guard denies its files in shell and MCP calls, and a consultation inherits it read-only.
+ *
+ * @typedef {object} TaskScope
+ * @property {'task-scope/v1'} schema
+ * @property {boolean} enforced the Portal's agent scope was on when the task was resolved
+ * @property {string|null} role
+ * @property {string|null} stage
+ * @property {string|null} projectId
+ * @property {string|null} workItemId
+ * @property {string[]} taskFiles Google files and folders the task links to
+ * @property {{files: string[], folders: string[]}} allow
+ * @property {string[]} write Google products the route may write
+ * @property {string[]} deny Google files no route of the task may name
+ * @property {boolean} readOnly
+ * @property {boolean} revisionGuard
+ * @property {string} fingerprint
+ * @property {string|null} [parentFingerprint] the initiator's scope of a consultation
+ */
+
+export const TASK_SCOPE_SCHEMA = 'task-scope/v1';
+
+function stringList(value) {
+  return Array.isArray(value) ? value.filter(item => typeof item === 'string' && item) : [];
+}
+
+/**
+ * A task scope from untrusted input (tool arguments, the secret store), or null.
+ *
+ * @param {unknown} value
+ * @returns {TaskScope|null}
+ */
+export function taskScopeOf(value) {
+  let scope = /** @type {any} */ (value);
+  if (!scope || typeof scope !== 'object' || scope.schema !== TASK_SCOPE_SCHEMA || typeof scope.fingerprint !== 'string') return null;
+  return {
+    schema: TASK_SCOPE_SCHEMA,
+    enforced: scope.enforced === true,
+    role: typeof scope.role === 'string' ? scope.role : null,
+    stage: typeof scope.stage === 'string' ? scope.stage : null,
+    projectId: typeof scope.projectId === 'string' ? scope.projectId : null,
+    workItemId: typeof scope.workItemId === 'string' ? scope.workItemId : null,
+    taskFiles: stringList(scope.taskFiles),
+    allow: {
+      files: stringList(scope.allow?.files),
+      folders: stringList(scope.allow?.folders),
+    },
+    write: scope.readOnly === true ? [] : stringList(scope.write),
+    deny: stringList(scope.deny),
+    readOnly: scope.readOnly === true,
+    revisionGuard: scope.revisionGuard !== false,
+    fingerprint: scope.fingerprint,
+    parentFingerprint: typeof scope.parentFingerprint === 'string' ? scope.parentFingerprint : null,
+  };
+}
+
+/**
+ * The access policy of a run with a task scope: its denied files together with those of the current
+ * config (a later deny only tightens), enforced when either is.
+ *
+ * @param {TaskScope|null} scope
+ * @param {AgentAccess} [current] the config's policy now
+ * @returns {AgentAccess}
+ */
+export function accessOfTaskScope(scope, current = readAgentAccess()) {
+  if (!scope) return current;
+  return {
+    enforced: scope.enforced || current.enforced,
+    deniedIds: [...new Set([
+      ...scope.deny,
+      ...current.deniedIds,
+    ])].filter(id => id.length >= MIN_ID_LENGTH),
+  };
+}
+
+/**
+ * The scope of a consultation: the initiator's task scope, read-only, on the consult stage.
+ *
+ * @param {TaskScope|null} scope
+ * @param {string} role the peer's slug
+ * @returns {TaskScope|null}
+ */
+export function consultationScope(scope, role) {
+  if (!scope) return null;
+  return {
+    ...scope,
+    role,
+    stage: 'consult',
+    write: [],
+    readOnly: true,
+    parentFingerprint: scope.fingerprint,
+    fingerprint: `${scope.fingerprint}:consult`,
+  };
+}

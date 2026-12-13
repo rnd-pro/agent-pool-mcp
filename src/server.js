@@ -27,6 +27,7 @@ import { resolveExecutionRoute, routeRefusalResult } from './runner/execution-ro
 import { readModelRouting } from './runner/model-routing.js';
 import { checkAttemptRoute, preflightAttempt } from './runner/launch-preflight.js';
 import { claudeRunGuard } from './runner/claude-run-guard.js';
+import { accessOfTaskScope, taskScopeOf } from './runner/agent-access.js';
 import { getSlotLedger } from './runner/slot-ledger.js';
 import { getTaskSecretStore } from './runner/task-secret-store.js';
 import { createTask, completeTask, failTask, formatTaskResult, getActiveTasks, getTask, listTaskState, cancelTask, finishTask, setNotifyCallback, pushTaskEvent, countStartedTasks } from './tools/results.js';
@@ -1152,12 +1153,16 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   const serverAssignedSlug = isNonEmptyString(args.verified_slug)
     ? args.verified_slug
     : (agentDef?.slug ?? (isNonEmptyString(args.agent_slug) ? args.agent_slug : null));
+  // The task's scope as the Portal resolved it at intake: the hub, the run guard and a consultation of this
+  // task use this one object (agent-access.js).
+  const accessScope = taskScopeOf(args.access_scope);
   let taskSecret = null;
   try {
     taskSecret = getTaskSecretStore().mint({
       taskId,
       admissionId: ledgerAdmissionId,
       serverAssignedSlug,
+      scope: accessScope,
     }).secret;
   } catch {
     // Secret store unavailable — the connection stays unverified, which the
@@ -1170,6 +1175,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   const runGuard = claudeRunGuard({
     stage: primaryRoute.routing.stage,
     readOnly: args.read_only === true,
+    access: accessOfTaskScope(accessScope),
   });
   const routingRecord = {
     ...primaryRoute.routing,
@@ -1244,6 +1250,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       provider,
       model: taskOpts.model ?? null,
       routing: routingRecord,
+      accessScope,
       reasoningEffort: taskOpts.reasoningEffort ?? null,
       serviceTier: taskOpts.serviceTier ?? null,
       runner: args.runner ?? null,

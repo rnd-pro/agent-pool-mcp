@@ -77,6 +77,10 @@ const ROUTING_PROPERTIES = {
     type: 'boolean',
     description: 'Run read-only whatever the stage (an independent audit): edit and MCP write tools are refused, the shell stays. The policy\'s readOnlyStages make stages read-only by default.',
   },
+  access_scope: {
+    type: 'object',
+    description: 'The task\'s resolved access scope from the Agent Portal (schema task-scope/v1: role, stage, project, allowed and denied Google files, write grants). The run guard denies its files, the per-task secret carries it to the Portal hub, and a consultation of this task inherits it read-only.',
+  },
   stage_skills: {
     type: 'array',
     items: { type: 'string' },

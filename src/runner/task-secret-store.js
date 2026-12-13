@@ -65,10 +65,11 @@ export class TaskSecretStore {
    * @param {string} req.taskId
    * @param {string|null} [req.admissionId]
    * @param {string|null} [req.serverAssignedSlug] — the verified slug to resolve to
+   * @param {object|null} [req.scope] — the task's resolved scope (agent-access.js TaskScope), ids only
    * @returns {{ secret: string }}
    */
   mint(req) {
-    let { taskId, admissionId = null, serverAssignedSlug = null } = req || {};
+    let { taskId, admissionId = null, serverAssignedSlug = null, scope = null } = req || {};
     if (!taskId) throw new Error('mint: taskId is required');
     let secret = crypto.randomBytes(SECRET_BYTES).toString('hex');
     let map = this._read();
@@ -77,6 +78,7 @@ export class TaskSecretStore {
       taskId,
       admissionId: admissionId || null,
       serverAssignedSlug: serverAssignedSlug || null,
+      scope: scope || null,
       createdAt: this._now(),
     };
     this._write(map);
@@ -88,7 +90,7 @@ export class TaskSecretStore {
    * expired, or absent. The result NEVER contains the secret.
    *
    * @param {string} secret
-   * @returns {{ taskId: string, admissionId: string|null, serverAssignedSlug: string|null }|null}
+   * @returns {{ taskId: string, admissionId: string|null, serverAssignedSlug: string|null, scope: object|null }|null}
    */
   resolve(secret) {
     if (!secret || typeof secret !== 'string') return null;
@@ -100,6 +102,7 @@ export class TaskSecretStore {
       taskId: entry.taskId,
       admissionId: entry.admissionId ?? null,
       serverAssignedSlug: entry.serverAssignedSlug ?? null,
+      scope: entry.scope ?? null,
     };
   }
 
