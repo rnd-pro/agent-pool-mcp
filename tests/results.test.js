@@ -7,6 +7,7 @@ import path from 'node:path';
 import {
   completeTask,
   createTask,
+  failTask,
   finishTask,
   formatTaskResult,
   getActiveTasks,
@@ -115,6 +116,26 @@ describe('task results', () => {
     assert.equal(task.chatId, 'chat-1');
     assert.equal(task.resourceGroup, 'review');
     assert.equal(task.sessionId, 'session-2');
+  });
+
+  it('returns the record of a failed run, so a caller can see its route check', () => {
+    fs.mkdirSync(TEST_CWD, { recursive: true });
+    createTask('stopped-route-task', 'prompt', null, 'plan', TEST_CWD);
+    failTask('stopped-route-task', 'the model is not authorized', {
+      exitCode: 1,
+      routeCheck: {
+        checked: true,
+        requested: 'haiku',
+        actual: [
+          'opus',
+        ],
+        action: 'stop',
+      },
+    });
+    let failed = formatTaskResult('stopped-route-task');
+    assert.equal(failed.isError, true);
+    let record = failed.content.find(item => item.text.startsWith('__RESULT_JSON__:'));
+    assert.equal(JSON.parse(record.text.slice('__RESULT_JSON__:'.length)).routeCheck.action, 'stop');
   });
 
   it('freezes elapsed time when a task reaches a terminal state', async () => {

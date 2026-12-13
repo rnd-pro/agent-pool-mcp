@@ -735,7 +735,11 @@ export function formatTaskResult(taskId) {
     const errorText = entry.error ?? 'Unknown error';
     const retryHint = classifyError(errorText);
     return {
-      content: [{ type: 'text', text: `❌ Task failed: ${errorText}\n\n${retryHint}` }],
+      content: [
+        { type: 'text', text: `❌ Task failed: ${errorText}\n\n${retryHint}` },
+        // The failed run's record (route check, session) for callers that keep it.
+        ...(entry.result ? [{ type: 'text', text: `__RESULT_JSON__:${JSON.stringify(entry.result)}` }] : []),
+      ],
       isError: true,
     };
   }
