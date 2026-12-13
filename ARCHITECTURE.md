@@ -20,10 +20,24 @@ src/
 │   ├── results.js          ← Task store + result formatting (TTL cleanup, ring buffer)
 │   └── skills.js           ← 3-tier skill management (project/global/built-in)
 ├── runner/
-│   ├── config.js           ← Runner config loader (local/SSH)
-│   ├── antigravity-runner.js ← Process spawning (stdout/JSON, depth tracking)
-│   ├── process-manager.js  ← PID tracking, system load awareness, group kill
-│   └── ssh.js              ← Shell escaping, remote PID tracking
+│   ├── antigravity-runner.js   ← Spawns the Antigravity (agy) CLI, streams output
+│   ├── claude-runner.js        ← Spawns Claude Code CLI with MCP config
+│   ├── codex-runner.js         ← Spawns Codex CLI, normalizes its JSON events
+│   ├── config.js               ← Config loader (local/SSH runners, limits, defaults)
+│   ├── history-cleanup.js      ← Deletes old OpenCode sessions at startup
+│   ├── installation-profile.js ← Separate CLI home folders per installation
+│   ├── kimi-runner.js          ← Spawns Kimi CLI, normalizes thinking effort
+│   ├── model-pool-provider.js  ← Model-pool gateway exposed to OpenCode as provider
+│   ├── opencode-runner.js      ← Spawns OpenCode CLI, normalizes its events
+│   ├── process-error.js        ← Bounded, ANSI-stripped error text from stderr
+│   ├── process-manager.js      ← PID tracking, system load awareness, group kill
+│   ├── provider-config.js      ← Per-provider temp config and env overrides
+│   ├── provider-registry.js    ← Valid provider allow-list and CLI binaries
+│   ├── slot-ledger.js          ← Cross-process spawn capacity ledger with leases
+│   ├── ssh.js                  ← Shell escaping, remote PID tracking
+│   ├── task-secret-store.js    ← Hashed per-task secret to verified slug map
+│   ├── timeout-manager.js      ← Soft and hard timeout watchdog for spawned processes
+│   └── url-resolver.js         ← Finds the portal MCP URL (env, gateway, fallback)
 └── scheduler/
     ├── cron.js             ← Minimal cron expression parser (zero-dependency)
     ├── daemon.js           ← Detached daemon: schedule ticks + pipeline lifecycle
