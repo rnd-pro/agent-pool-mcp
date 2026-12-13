@@ -1,5 +1,13 @@
 import { isTransportOnlyMode, TRANSPORT_ONLY_TOOLS } from '../tool-definitions.js';
 
+// Tools whose text is one JSON document that callers parse (the Portal reads list_tasks for its board's
+// task and host load state): the active tasks footer would make it unparseable while any task runs.
+const JSON_RESULT_TOOLS = new Set([
+  'list_tasks',
+  'get_board_state',
+  'release_slot',
+]);
+
 function isToolExposed(name, env = process.env) {
   return !isTransportOnlyMode(env) || TRANSPORT_ONLY_TOOLS.has(name);
 }
@@ -81,6 +89,7 @@ export function createToolRouter({ handlers, guardToolCall, getActiveTasks }) {
       };
     }
 
+    if (JSON_RESULT_TOOLS.has(name)) return response;
     return appendActiveTasksFooter(response, getActiveTasks);
   };
 }

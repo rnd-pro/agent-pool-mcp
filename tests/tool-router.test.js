@@ -79,6 +79,31 @@ describe('tool router', () => {
     assert.equal(response.content[0].text, 'Unknown tool: missing_tool\n\nActive tasks: one');
   });
 
+  it('keeps JSON tool results parseable while tasks are active (no footer)', async () => {
+    let state = {
+      tasks: [
+        {
+          id: 'task-1',
+          status: 'running',
+        },
+      ],
+      systemLoad: {
+        capacity: {
+          runningTaskCount: 1,
+        },
+      },
+    };
+    let { router } = makeRouter({
+      handlers: {
+        handleListTasks: async () => ({ content: [{ type: 'text', text: JSON.stringify(state) }] }),
+      },
+    });
+
+    let response = await router({ params: { name: 'list_tasks', arguments: {} } });
+
+    assert.deepEqual(JSON.parse(response.content[0].text), state);
+  });
+
   it('does not append footer to empty text responses', async () => {
     let { router } = makeRouter();
 

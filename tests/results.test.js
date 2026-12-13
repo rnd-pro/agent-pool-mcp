@@ -16,6 +16,7 @@ import {
   pushTaskStderr,
   removeTask,
   setTaskPid,
+  setTaskWaiting,
   updateTaskResult,
 } from '../src/tools/results.js';
 import { listChildren, trackChild, untrackChild } from '../src/runner/process-manager.js';
@@ -251,6 +252,22 @@ describe('task results', () => {
     assert.equal(typeof result.systemLoad.capacity.estimatedAdditionalTaskSlots, 'number');
     assert.equal('liveEvents' in result.systemLoad, false);
     assert.equal('stderr' in result.systemLoad, false);
+  });
+
+  it('counts a task waiting for admission as waiting, not as a running agent', () => {
+    fs.mkdirSync(TEST_CWD, { recursive: true });
+    createTask('list-waiting-task', 'task waiting for capacity', null, 'plan', TEST_CWD);
+    let started = listTaskState().systemLoad.capacity;
+
+    setTaskWaiting('list-waiting-task', {
+      reason: 'host_cpu',
+      message: 'CPU busy',
+    });
+    let waiting = listTaskState().systemLoad.capacity;
+
+    assert.equal(waiting.runningTaskCount, started.runningTaskCount - 1);
+    assert.equal(waiting.waitingTaskCount, started.waitingTaskCount + 1);
+    removeTask('list-waiting-task');
   });
 
   it('detects stale tracked processes when taskStore has no matching entry', () => {

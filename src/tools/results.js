@@ -587,7 +587,9 @@ export function listAllTasks() {
  */
 export function listTaskState() {
   const taskList = buildTaskList();
-  const runningTaskCount = taskList.tasks.filter((task) => task.status === 'running').length;
+  // Started tasks hold an agent process; tasks still waiting for admission do not.
+  const runningTaskCount = countStartedTasks();
+  const waitingTaskCount = taskList.tasks.filter((task) => task.status === 'running' && task.waitingFor).length;
   const systemLoad = getSystemLoad({ runningTaskCount });
   return {
     ...taskList,
@@ -596,6 +598,7 @@ export function listTaskState() {
       capacity: {
         ...(systemLoad.capacity || {}),
         runningTaskCount,
+        waitingTaskCount,
         staleProcessCount: taskList.staleProcesses.length,
         trackedChildCount: systemLoad.process?.trackedChildren ?? systemLoad.ours ?? 0,
       },
