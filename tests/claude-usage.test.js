@@ -47,6 +47,7 @@ describe('claude usage', () => {
     assert.deepEqual(stats.tokens, { input: 1288, output: 206, cacheRead: 107278, cacheWrite: 47497, total: 156269 });
     assert.deepEqual(stats.main, { input: 8, output: 184, cacheRead: 107278, cacheWrite: 16796, total: 124266 });
     assert.deepEqual(stats.subagents, { count: 1, tokens: 30708 });
+    assert.deepEqual(stats.subagentItems, [{ id: 'agent-1', type: null, description: null, tokens: 30708 }]);
     assert.equal(stats.models['claude-haiku-5-5'].total, 156269);
     assert.equal(stats.cost, 0.0085);
     assert.equal(stats.turns, 3);
@@ -75,8 +76,10 @@ describe('claude usage', () => {
   it('counts a continued sub-agent once, with its latest report', () => {
     let events = backgroundSubagentRun();
     events.splice(5, 0, { type: 'system', subtype: 'task_notification', task_id: 'agent-1', usage: { total_tokens: 40000 } });
+    events[1].message.content[0].input = { subagent_type: 'Explore', description: 'Find the routes' };
     let stats = extractClaudeStats(events, { resumed: true });
     assert.deepEqual(stats.subagents, { count: 1, tokens: 40000 });
+    assert.deepEqual(stats.subagentItems, [{ id: 'agent-1', type: 'Explore', description: 'Find the routes', tokens: 40000 }], 'a sub-agent is a node with the type and task of its Agent call');
   });
 
   it('books helper-model usage as its own share, not as sub-agents (no sub-agent report)', () => {

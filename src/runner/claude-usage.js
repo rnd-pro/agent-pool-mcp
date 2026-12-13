@@ -126,27 +126,62 @@ export function extractClaudeResponseText(events) {
 }
 
 /**
- * Sub-agent totals reported in the stream, keyed by sub-agent id; a repeated report of the same
- * sub-agent (it was continued) replaces the earlier one.
+ * Sub-agent totals reported in the stream, keyed by sub-agent id, with the Agent call that started it;
+ * a repeated report of the same sub-agent (it was continued) replaces the earlier total.
  *
  * @param {object[]} events
- * @returns {Map<string, number>}
+ * @returns {Map<string, {tokens: number, toolUseId: string|null}>}
  */
 function subagentReports(events) {
   let reports = new Map();
+  let report = (id, tokens, toolUseId) => reports.set(id, {
+    tokens,
+    toolUseId: toolUseId ?? reports.get(id)?.toolUseId ?? null,
+  });
   for (let event of events) {
     if (event?.type === 'system' && event.subtype === 'task_notification' && event.usage) {
       let id = event.task_id ?? event.tool_use_id;
-      if (id) reports.set(id, count(event.usage.total_tokens));
+      if (id) report(id, count(event.usage.total_tokens), event.tool_use_id);
       continue;
     }
     let toolResult = event?.type === 'user' ? event.tool_use_result : null;
     if (toolResult && typeof toolResult === 'object' && !toolResult.isAsync && toolResult.totalTokens !== undefined) {
-      let id = toolResult.agentId ?? event.message?.content?.find?.(block => block?.tool_use_id)?.tool_use_id;
-      if (id) reports.set(id, count(toolResult.totalTokens));
+      let toolUseId = event.message?.content?.find?.(block => block?.tool_use_id)?.tool_use_id ?? null;
+      let id = toolResult.agentId ?? toolUseId;
+      if (id) report(id, count(toolResult.totalTokens), toolUseId);
     }
   }
   return reports;
+}
+
+const SUBAGENT_ITEMS_KEPT = 20;
+const DESCRIPTION_CHARS = 120;
+
+/**
+ * The reported sub-agents as execution tree nodes: id, agent type and task description of the Agent
+ * call that started each, and its tokens (at most SUBAGENT_ITEMS_KEPT).
+ *
+ * @param {object[]} events
+ * @param {Map<string, {tokens: number, toolUseId: string|null}>} reports
+ * @returns {Array<{id: string, type: string|null, description: string|null, tokens: number}>}
+ */
+function subagentItems(events, reports) {
+  let calls = new Map();
+  for (let event of events) {
+    if (event?.type !== 'assistant') continue;
+    for (let block of event.message?.content ?? []) {
+      if (block?.type === 'tool_use' && (block.name === 'Agent' || block.name === 'Task')) calls.set(block.id, block.input ?? {});
+    }
+  }
+  return [...reports].slice(0, SUBAGENT_ITEMS_KEPT).map(([id, report]) => {
+    let input = calls.get(report.toolUseId) ?? {};
+    return {
+      id,
+      type: typeof input.subagent_type === 'string' ? input.subagent_type : null,
+      description: typeof input.description === 'string' ? input.description.slice(0, DESCRIPTION_CHARS) : null,
+      tokens: report.tokens,
+    };
+  });
 }
 
 /**
@@ -241,7 +276,7 @@ export function extractClaudeStats(events, { resumed = false, previousSession = 
   let last = results.at(-1);
   let main = sum(results.map(result => fromResultUsage(result.usage)));
   let reports = subagentReports(events);
-  let reportedSubagentTokens = [...reports.values()].reduce((total, tokens) => total + tokens, 0);
+  let reportedSubagentTokens = [...reports.values()].reduce((total, report) => total + report.tokens, 0);
   let totals = sessionTotalsOf(last);
 
   let share = null;
@@ -278,6 +313,7 @@ export function extractClaudeStats(events, { resumed = false, previousSession = 
     helper: {
       tokens: helperTokens,
     },
+    subagentItems: subagentItems(events, reports),
     models: share ? share.models : null,
     scope: resumed ? 'resumed_session' : 'new_session',
     cost,
