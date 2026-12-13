@@ -24,6 +24,7 @@ import { getSystemLoad, getRateLimitCooldown, recordRateLimitFromResult } from '
 import { VALID_PROVIDERS, isValidProvider, unknownProviderMessage } from './runner/provider-registry.js';
 import { defaultProvider, isProviderEnabled, resolveProvider } from './runner/provider-policy.js';
 import { resolveExecutionRoute, routeRefusalResult } from './runner/execution-route.js';
+import { readModelRouting } from './runner/model-routing.js';
 import { checkAttemptRoute, preflightAttempt } from './runner/launch-preflight.js';
 import { claudeRunGuard } from './runner/claude-run-guard.js';
 import { getSlotLedger } from './runner/slot-ledger.js';
@@ -1154,6 +1155,9 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   });
   const routingRecord = {
     ...primaryRoute.routing,
+    // How the provider is paid for (modelRouting.auth): subscription usage is reported apart from the
+    // API-equivalent cost.
+    billing: readModelRouting().auth?.[primaryRoute.provider]?.mode === 'subscription' ? 'subscription' : 'api',
     ...(primaryRoute.provider === 'claude' ? {
       subagentModel: runGuard.subagents?.model ?? null,
       orchestrateOnly: runGuard.orchestrateOnly,
