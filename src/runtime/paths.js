@@ -7,11 +7,29 @@ import path from 'node:path';
 // ledger, cooldowns, group rotation) lives in the state home. A host running its own installation beside the
 // shared one (the desktop app) sets PORTAL_STATE_DIR and keeps reading the shared settings.
 function configHome(env = process.env) {
-  return path.resolve(env.AGENT_PORTAL_CONFIG_DIR || path.join(os.homedir(), '.agent-portal'));
+  return refuseRealHomeUnderTest(path.resolve(env.AGENT_PORTAL_CONFIG_DIR || path.join(os.homedir(), '.agent-portal')), env);
 }
 
 function stateHome(env = process.env) {
-  return path.resolve(env.PORTAL_STATE_DIR || configHome(env));
+  return refuseRealHomeUnderTest(path.resolve(env.PORTAL_STATE_DIR || configHome(env)), env);
+}
+
+/**
+ * Under the Node.js test runner (NODE_TEST_CONTEXT) a settings or state path inside the user's real
+ * ~/.agent-portal is an isolation failure: the test would read or rewrite the live installation. The real
+ * home comes from the account, not from HOME, which test setups move.
+ * @param {string} dir
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {string}
+ */
+function refuseRealHomeUnderTest(dir, env) {
+  if (!env.NODE_TEST_CONTEXT) return dir;
+  let realHome = path.join(os.userInfo().homedir, '.agent-portal');
+  let relative = path.relative(realHome, dir);
+  if (!relative.startsWith('..') && !path.isAbsolute(relative)) {
+    throw new Error(`Test isolation: ${dir} is inside the real ${realHome}; run the tests through npm test (tests/_ledger-setup.js).`);
+  }
+  return dir;
 }
 
 /**
@@ -19,7 +37,7 @@ function stateHome(env = process.env) {
  * @returns {string}
  */
 export function getPortalConfigPath(env = process.env) {
-  return path.resolve(env.PORTAL_CONFIG_PATH || path.join(configHome(env), 'agent-portal.json'));
+  return refuseRealHomeUnderTest(path.resolve(env.PORTAL_CONFIG_PATH || path.join(configHome(env), 'agent-portal.json')), env);
 }
 
 /**

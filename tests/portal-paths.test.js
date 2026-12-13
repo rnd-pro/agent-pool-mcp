@@ -71,4 +71,16 @@ describe('portal settings and state paths', () => {
     assert.equal(getPortalConfigPath(), '/etc/portal/custom.json');
     assert.equal(getSlotLedger()._dir, '/var/ledger');
   });
+
+  it('runs every test against a temporary home, never the real ~/.agent-portal', () => {
+    let realHome = path.join(os.userInfo().homedir, '.agent-portal');
+    assert.notEqual(os.homedir(), os.userInfo().homedir);
+    assert.ok(!getPortalStatePath().startsWith(realHome));
+
+    process.env.PORTAL_STATE_DIR = realHome;
+    assert.throws(() => getPortalStatePath('projects'), /Test isolation/);
+    delete process.env.PORTAL_STATE_DIR;
+    process.env.PORTAL_CONFIG_PATH = path.join(realHome, 'agent-portal.json');
+    assert.throws(() => getPortalConfigPath(), /Test isolation/);
+  });
 });
