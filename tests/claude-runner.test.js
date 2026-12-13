@@ -13,6 +13,7 @@ let oldAnthropicBaseUrl;
 let oldAnthropicAuthToken;
 let oldAnthropicApiKey;
 let oldGatewayDiscovery;
+let oldEvents;
 let tmpDir;
 
 describe('claude runner', () => {
@@ -26,6 +27,7 @@ describe('claude runner', () => {
     oldAnthropicAuthToken = process.env.ANTHROPIC_AUTH_TOKEN;
     oldAnthropicApiKey = process.env.ANTHROPIC_API_KEY;
     oldGatewayDiscovery = process.env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY;
+    oldEvents = process.env.CLAUDE_RUNNER_EVENTS;
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-runner-test-'));
     process.env.PORTAL_CONFIG_DIR = tmpDir;
 
@@ -55,6 +57,12 @@ if (process.env.CLAUDE_RUNNER_STDIN_FILE) {
 }
 if (process.env.CLAUDE_RUNNER_STDERR) {
   process.stderr.write(process.env.CLAUDE_RUNNER_STDERR);
+}
+if (process.env.CLAUDE_RUNNER_EVENTS) {
+  const resumed = process.argv.includes('--resume');
+  const sets = JSON.parse(process.env.CLAUDE_RUNNER_EVENTS);
+  for (const event of resumed ? sets.resumed : sets.first) console.log(JSON.stringify(event));
+  process.exit(0);
 }
 const events = [
   { type: 'system', subtype: 'init', session_id: 'session-test' },
@@ -113,7 +121,42 @@ for (const event of events) console.log(JSON.stringify(event));
     } else {
       process.env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = oldGatewayDiscovery;
     }
+    if (oldEvents === undefined) {
+      delete process.env.CLAUDE_RUNNER_EVENTS;
+    } else {
+      process.env.CLAUDE_RUNNER_EVENTS = oldEvents;
+    }
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('counts a resumed run as its share of the session totals, with per-model usage and cost', async () => {
+    let sessionId = '6d1c3a52-1c3d-4e5f-9a7b-0c1d2e3f4a5b';
+    let usage = (input, output, cacheRead, cacheWrite, costUSD) => ({
+      'claude-haiku-5-5': {
+        inputTokens: input,
+        outputTokens: output,
+        cacheReadInputTokens: cacheRead,
+        cacheCreationInputTokens: cacheWrite,
+        costUSD,
+      },
+    });
+    process.env.CLAUDE_RUNNER_EVENTS = JSON.stringify({
+      first: [
+        { type: 'system', subtype: 'init', session_id: sessionId },
+        { type: 'result', result: 'OK', total_cost_usd: 0.003, usage: { input_tokens: 2, output_tokens: 4, cache_read_input_tokens: 100, cache_creation_input_tokens: 200 }, modelUsage: usage(2, 4, 100, 200, 0.003) },
+      ],
+      resumed: [
+        { type: 'system', subtype: 'init', session_id: sessionId },
+        { type: 'result', result: 'AGAIN', total_cost_usd: 0.005, usage: { input_tokens: 2, output_tokens: 7, cache_read_input_tokens: 300, cache_creation_input_tokens: 50 }, modelUsage: usage(4, 11, 400, 250, 0.005) },
+      ],
+    });
+    let { runClaudeStreaming } = await import('../src/runner/claude-runner.js');
+    let first = await runClaudeStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5, newSessionId: sessionId });
+    assert.equal(first.stats.tokens.total, 306);
+    let resumed = await runClaudeStreaming({ prompt: 'again', cwd: tmpDir, timeout: 5, sessionId });
+    assert.deepEqual(resumed.stats.tokens, { input: 2, output: 7, cacheRead: 300, cacheWrite: 50, total: 359 });
+    assert.equal(resumed.stats.models['claude-haiku-5-5'].total, 359);
+    assert.equal(Number(resumed.stats.cost.toFixed(6)), 0.002);
   });
 
   it('sends team rules and a system prompt through the system channel, and presets the session id', async () => {

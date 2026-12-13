@@ -13,8 +13,15 @@
  * - A sub-agent reports its own total in `system/task_notification.usage.total_tokens` (background)
  *   or in the Agent tool result `tool_use_result.totalTokens` (foreground).
  *
- * So a new session takes the exact per-model session totals; a resumed session sums the main
- * thread and the sub-agent reports, and leaves the per-model split and the cost unknown (null).
+ * - The non-main usage of a run is its sub-agents (their reports) plus Claude Code's helper calls on the
+ *   small-fast model, which no sub-agent report covers; the helper share is the remainder.
+ *
+ * So a new session takes the exact per-model session totals. A resumed session takes its own share as
+ * the difference between its session totals and the totals stored after the session's previous run
+ * (claude-session-usage.js; verified with Claude Code 2.1.341: `modelUsage` and `total_cost_usd`
+ * accumulate over the resumed runs, also when another session ran in the same directory in between).
+ * Without that snapshot it sums the main thread and the sub-agent reports and leaves the per-model
+ * split, the helper share and the cost unknown (null).
  *
  * @module agent-pool/runner/claude-usage
  */
@@ -143,42 +150,123 @@ function subagentReports(events) {
 }
 
 /**
+ * @typedef {TokenBreakdown & {costUsd: number|null}} ModelUsage
+ *
+ * The cumulative totals of a Claude Code session after a run: usage per model and cost.
+ * @typedef {object} SessionTotals
+ * @property {Record<string, ModelUsage>} models
+ * @property {number|null} costUsd
+ */
+
+/**
+ * @param {unknown} value
+ * @returns {number|null}
+ */
+function usd(value) {
+  if (value === null || value === undefined || value === '') return null;
+  let number = Number(value);
+  return Number.isFinite(number) && number >= 0 ? number : null;
+}
+
+/**
+ * The session totals a result event reports, or null when it reports no per-model usage.
+ *
+ * @param {object} result
+ * @returns {SessionTotals|null}
+ */
+function sessionTotalsOf(result) {
+  let entries = Object.entries(result.modelUsage ?? {});
+  if (entries.length === 0) return null;
+  return {
+    models: Object.fromEntries(entries.map(([model, usage]) => [model, {
+      ...fromModelUsage(usage),
+      costUsd: usd(usage.costUSD),
+    }])),
+    costUsd: usd(result.total_cost_usd ?? result.cost_usd),
+  };
+}
+
+/**
+ * One run's share of a session: the current totals minus the totals after the previous run. Null when
+ * they do not fit together (a model shrank or disappeared), so the share stays unknown.
+ *
+ * @param {SessionTotals} current
+ * @param {SessionTotals} previous
+ * @returns {SessionTotals|null}
+ */
+function sessionShare(current, previous) {
+  let models = {};
+  for (let model of new Set([...Object.keys(current.models), ...Object.keys(previous.models ?? {})])) {
+    let now = current.models[model];
+    let before = previous.models?.[model] ?? breakdown(0, 0, 0, 0);
+    if (!now) return null;
+    let delta = breakdown(
+      now.input - before.input,
+      now.output - before.output,
+      now.cacheRead - before.cacheRead,
+      now.cacheWrite - before.cacheWrite,
+    );
+    if ([delta.input, delta.output, delta.cacheRead, delta.cacheWrite].some(value => value < 0)) return null;
+    let costUsd = now.costUsd !== null && (before.costUsd ?? 0) !== null
+      ? now.costUsd - (before.costUsd ?? 0)
+      : null;
+    if (delta.total > 0 || (costUsd ?? 0) > 0) models[model] = { ...delta, costUsd };
+  }
+  let costUsd = current.costUsd !== null && previous.costUsd !== null && previous.costUsd !== undefined
+    ? current.costUsd - previous.costUsd
+    : null;
+  if (costUsd !== null && costUsd < 0) return null;
+  return {
+    models,
+    costUsd,
+  };
+}
+
+/**
  * Run statistics in the pool's common `stats` shape (`tokens.total` and `cost` are what the task
  * records read), or null when the run reported no result at all (usage unknown, not zero).
  *
+ * `tokens` is the run's own usage: main thread, sub-agents and helper calls. `subagents.tokens` and
+ * `helper.tokens` are shares of it, never added on top. `sessionTotals` is what the next resumed run of
+ * the session needs as `previousSession`.
+ *
  * @param {object[]} events
- * @param {{ resumed?: boolean }} [options] resumed: the run continued an existing session
+ * @param {{ resumed?: boolean, previousSession?: SessionTotals|null }} [options] resumed: the run
+ *   continued an existing session; previousSession: that session's totals after its previous run
  * @returns {object|null}
  */
-export function extractClaudeStats(events, { resumed = false } = {}) {
+export function extractClaudeStats(events, { resumed = false, previousSession = null } = {}) {
   let results = resultEvents(events);
   if (results.length === 0) return null;
   let last = results.at(-1);
   let main = sum(results.map(result => fromResultUsage(result.usage)));
   let reports = subagentReports(events);
   let reportedSubagentTokens = [...reports.values()].reduce((total, tokens) => total + tokens, 0);
-  let modelEntries = Object.entries(last.modelUsage ?? {});
+  let totals = sessionTotalsOf(last);
+
+  let share = null;
+  if (!resumed) share = totals;
+  else if (totals && previousSession) share = sessionShare(totals, previousSession);
+  let shareTokens = share ? sum(Object.values(share.models)) : null;
+  if (shareTokens && shareTokens.total < main.total) share = null;
 
   let tokens;
-  let subagentTokens;
-  let models = null;
-  let cost = null;
-  if (!resumed && modelEntries.length > 0) {
-    models = Object.fromEntries(modelEntries.map(([model, usage]) => [model, {
-      ...fromModelUsage(usage),
-      costUsd: Number.isFinite(Number(usage.costUSD)) ? Number(usage.costUSD) : null,
-    }]));
-    tokens = sum(Object.values(models));
-    subagentTokens = Math.max(0, tokens.total - main.total);
+  let subagentTokens = reportedSubagentTokens;
+  let helperTokens = null;
+  if (share) {
+    tokens = shareTokens;
+    let nonMain = tokens.total - main.total;
+    subagentTokens = Math.min(reportedSubagentTokens, nonMain);
+    helperTokens = nonMain - subagentTokens;
   } else {
-    subagentTokens = reportedSubagentTokens;
     tokens = {
       ...main,
-      total: main.total + subagentTokens,
+      total: main.total + reportedSubagentTokens,
     };
   }
-
-  if (!resumed) cost = last.total_cost_usd ?? last.cost_usd ?? null;
+  let cost = resumed
+    ? share?.costUsd ?? null
+    : usd(last.total_cost_usd ?? last.cost_usd);
 
   return {
     tokens,
@@ -187,10 +275,14 @@ export function extractClaudeStats(events, { resumed = false } = {}) {
       count: reports.size,
       tokens: subagentTokens,
     },
-    models,
+    helper: {
+      tokens: helperTokens,
+    },
+    models: share ? share.models : null,
     scope: resumed ? 'resumed_session' : 'new_session',
     cost,
     costUsd: cost,
+    sessionTotals: totals,
     durationMs: last.duration_ms ?? null,
     turns: results.reduce((total, result) => total + count(result.num_turns), 0) || null,
     results: results.length,

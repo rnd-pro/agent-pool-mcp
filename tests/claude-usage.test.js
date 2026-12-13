@@ -46,7 +46,7 @@ describe('claude usage', () => {
     let stats = extractClaudeStats(backgroundSubagentRun());
     assert.deepEqual(stats.tokens, { input: 1288, output: 206, cacheRead: 107278, cacheWrite: 47497, total: 156269 });
     assert.deepEqual(stats.main, { input: 8, output: 184, cacheRead: 107278, cacheWrite: 16796, total: 124266 });
-    assert.deepEqual(stats.subagents, { count: 1, tokens: 156269 - 124266 });
+    assert.deepEqual(stats.subagents, { count: 1, tokens: 30708 });
     assert.equal(stats.models['claude-haiku-5-5'].total, 156269);
     assert.equal(stats.cost, 0.0085);
     assert.equal(stats.turns, 3);
@@ -77,6 +77,75 @@ describe('claude usage', () => {
     events.splice(5, 0, { type: 'system', subtype: 'task_notification', task_id: 'agent-1', usage: { total_tokens: 40000 } });
     let stats = extractClaudeStats(events, { resumed: true });
     assert.deepEqual(stats.subagents, { count: 1, tokens: 40000 });
+  });
+
+  it('books helper-model usage as its own share, not as sub-agents (no sub-agent report)', () => {
+    // Pilot run 2 shape: the main thread on the routed model, Claude Code's helper calls on the small-fast
+    // model, no Agent call. The helper usage is in modelUsage only.
+    let events = [
+      { type: 'system', subtype: 'init', session_id: 's-2', model: 'claude-sonnet-5-5' },
+      {
+        type: 'result',
+        result: 'done',
+        num_turns: 3,
+        total_cost_usd: 0.2953,
+        usage: { input_tokens: 6, output_tokens: 1593, cache_read_input_tokens: 90000, cache_creation_input_tokens: 30000 },
+        modelUsage: {
+          'claude-sonnet-5-5': { inputTokens: 6, outputTokens: 1593, cacheReadInputTokens: 90000, cacheCreationInputTokens: 30000, costUSD: 0.2750 },
+          'claude-haiku-5-5': { inputTokens: 20452, outputTokens: 27, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0.0203 },
+        },
+      },
+    ];
+    let stats = extractClaudeStats(events);
+    assert.deepEqual(stats.subagents, { count: 0, tokens: 0 });
+    assert.deepEqual(stats.helper, { tokens: 20479 });
+    assert.equal(stats.tokens.total, 121599 + 20479);
+    assert.equal(stats.cost, 0.2953);
+  });
+
+  it('splits reported sub-agents from the helper remainder in a new session', () => {
+    let stats = extractClaudeStats(backgroundSubagentRun());
+    assert.deepEqual(stats.subagents, { count: 1, tokens: 30708 });
+    assert.deepEqual(stats.helper, { tokens: 156269 - 124266 - 30708 });
+  });
+
+  it('takes a resumed turn as the difference of the session totals: per-model usage and cost', () => {
+    // Claude Code 2.1.341, claude-haiku-5-5 (probe R6-2): the second run resumed the first one's session.
+    let first = [
+      {
+        type: 'result',
+        result: 'OK',
+        num_turns: 1,
+        total_cost_usd: 0.0030096600000000004,
+        usage: { input_tokens: 2, output_tokens: 4, cache_read_input_tokens: 12126, cache_creation_input_tokens: 14431 },
+        modelUsage: { 'claude-haiku-5-5': { inputTokens: 2, outputTokens: 4, cacheReadInputTokens: 12126, cacheCreationInputTokens: 14431, costUSD: 0.0030096600000000004 } },
+      },
+    ];
+    let resumed = [
+      {
+        type: 'result',
+        result: 'AGAIN',
+        num_turns: 1,
+        total_cost_usd: 0.0053931100000000004,
+        usage: { input_tokens: 2, output_tokens: 7, cache_read_input_tokens: 15475, cache_creation_input_tokens: 11125 },
+        modelUsage: { 'claude-haiku-5-5': { inputTokens: 4, outputTokens: 11, cacheReadInputTokens: 27601, cacheCreationInputTokens: 25556, costUSD: 0.0053931100000000004 } },
+      },
+    ];
+    let previousSession = extractClaudeStats(first).sessionTotals;
+    let stats = extractClaudeStats(resumed, { resumed: true, previousSession });
+    assert.deepEqual(stats.tokens, { input: 2, output: 7, cacheRead: 15475, cacheWrite: 11125, total: 26609 });
+    assert.equal(stats.models['claude-haiku-5-5'].total, 26609);
+    assert.equal(Number(stats.cost.toFixed(8)), 0.00238345);
+    assert.deepEqual(stats.helper, { tokens: 0 });
+    assert.equal(stats.scope, 'resumed_session');
+    assert.equal(stats.sessionTotals.models['claude-haiku-5-5'].total, 53172);
+  });
+
+  it('keeps a resumed turn without an earlier session snapshot unknown: no per-model split, cost null', () => {
+    let stats = extractClaudeStats(backgroundSubagentRun(), { resumed: true });
+    assert.equal(stats.models, null);
+    assert.equal(stats.cost, null);
+    assert.equal(stats.helper.tokens, null);
   });
 
   it('reports unknown usage (null), not zero, when the run printed no result', () => {

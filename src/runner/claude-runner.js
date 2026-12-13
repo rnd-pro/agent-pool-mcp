@@ -15,6 +15,7 @@ import {
 import { resolvePortalUrl } from './url-resolver.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { extractClaudeResponseText, extractClaudeStats } from './claude-usage.js';
+import { readSessionTotals, writeSessionTotals } from './claude-session-usage.js';
 import { claudeRunControls, claudeRunGuard, countGuardRefusals } from './claude-run-guard.js';
 
 function permissionMode(approvalMode) {
@@ -156,6 +157,9 @@ export function runClaudeStreaming({
     // servers (plugin servers, connectors and their stored credentials) stay out.
     if (portalUrl || process.env.PORTAL_MODE) args.push('--strict-mcp-config');
 
+    // A resumed run counts its own share of the session totals against the totals after the previous run.
+    let previousSession = sessionId ? readSessionTotals(sessionId) : null;
+
     let config = loadConfig();
     let effectiveTimeout = timeout ?? config.limits.timeout;
     let timeoutMs = effectiveTimeout * 1000;
@@ -206,7 +210,7 @@ export function runClaudeStreaming({
       resolve({
         sessionId: extractSessionId(events) ?? presetSessionId,
         response: responseText || '[WAIT] Agent is still working (soft inactivity timeout reached). Partial results returned.',
-        stats: runStats(events, Boolean(sessionId), runGuard),
+        stats: runStats(events, Boolean(sessionId), runGuard, previousSession),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
         errors: [],
@@ -300,13 +304,15 @@ export function runClaudeStreaming({
       let result = {
         sessionId: extractSessionId(events) ?? presetSessionId,
         response: extractClaudeResponseText(events),
-        stats: runStats(events, Boolean(sessionId), runGuard),
+        stats: runStats(events, Boolean(sessionId), runGuard, previousSession),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
         errors: extractErrors(events).concat(filteredStderrErrors(stderrData)),
         exitCode: code,
         totalEvents: events.length,
       };
+
+      writeSessionTotals(result.sessionId, result.stats?.sessionTotals);
 
       if (resolved) {
         if (taskId) updateTaskResult(taskId, result);
@@ -328,10 +334,11 @@ export function runClaudeStreaming({
  * @param {object[]} events
  * @param {boolean} resumed
  * @param {import('./claude-run-guard.js').RunGuard} runGuard
+ * @param {import('./claude-usage.js').SessionTotals|null} previousSession
  * @returns {object|null}
  */
-function runStats(events, resumed, runGuard) {
-  let stats = extractClaudeStats(events, { resumed });
+function runStats(events, resumed, runGuard, previousSession) {
+  let stats = extractClaudeStats(events, { resumed, previousSession });
   if (!stats) return null;
   return {
     ...stats,
