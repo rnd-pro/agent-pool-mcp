@@ -167,9 +167,11 @@ const AGENT_CACHE_TTL = 5000;
  * 
  * @param {string} cwd - Project root
  * @param {string} slug - Agent name (e.g. 'backend-engineer')
+ * @param {object} [options]
+ * @param {string[]} [options.stageSkills] skills of the work stage, added after the role's own skills
  * @returns {{ slug: string, prompt: string, resourceGroup: string|null, provider: string|null, model: string|null, models: string[], icon: string, color: string, description: string, role: string, skills: string[] } | null}
  */
-export function resolveAgent(cwd, slug) {
+export function resolveAgent(cwd, slug, { stageSkills = [] } = {}) {
   if (!slug) return null;
 
   const { agentsDir, skillsDir } = resolveContentDirs();
@@ -177,7 +179,7 @@ export function resolveAgent(cwd, slug) {
     console.error(`[agent-resolver] Team memory not configured; cannot resolve agent '${slug}'.`);
     return null;
   }
-  const cacheKey = `${agentsDir}:${slug}`;
+  const cacheKey = `${agentsDir}:${slug}:${stageSkills.join(',')}`;
   const cached = _agentCache.get(cacheKey);
   if (cached && (Date.now() - cached.ts < AGENT_CACHE_TTL)) return cached.def;
 
@@ -192,7 +194,8 @@ export function resolveAgent(cwd, slug) {
     const raw = readFileSync(filePath, 'utf8');
     const { meta, body } = parseFrontmatter(raw);
 
-    const skillNames = Array.isArray(meta.skills) ? meta.skills : [];
+    const roleSkills = Array.isArray(meta.skills) ? meta.skills : [];
+    const skillNames = [...new Set([...roleSkills, ...stageSkills])];
     const prompt = resolveSkills(body, skillNames, skillsDir);
 
     const def = {

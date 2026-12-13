@@ -1,0 +1,277 @@
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { builtInModelRouting, mergeModelRouting } from '../src/runner/model-routing.js';
+import {
+  RUN_GUARD_ENV,
+  RUN_GUARD_MARK,
+  claudeRunControls,
+  claudeRunGuard,
+  countGuardRefusals,
+  decideToolUse,
+  isReadOnlyCommand,
+} from '../src/runner/claude-run-guard.js';
+
+const policy = builtInModelRouting();
+const admitted = () => ({
+  admitted: true,
+  load: null,
+});
+const constrained = () => ({
+  admitted: false,
+  reason: 'host_cpu',
+  message: 'Host is constrained (cpu: load 1.6 per CPU). Task not started; it can start when the host recovers.',
+});
+const guardScript = fileURLToPath(new URL('../src/runner/claude-run-guard.js', import.meta.url));
+
+describe('native sub-agent policy', () => {
+  it('runs every native sub-agent on the routine model with a concurrency limit and host admission', () => {
+    let guard = claudeRunGuard({
+      stage: 'execute',
+    }, policy);
+    assert.deepEqual(guard.subagents, {
+      model: 'claude-haiku-5-5',
+      tier: 'routine',
+      maxConcurrent: 2,
+      admission: true,
+    });
+    let { env } = claudeRunControls(guard, {
+      hookCommand: 'guard',
+    });
+    assert.equal(env.CLAUDE_CODE_SUBAGENT_MODEL, 'claude-haiku-5-5');
+    assert.equal(env.CLAUDE_CODE_SUBAGENT_MODEL_FORCE, '1');
+    assert.equal(env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS, '2');
+    assert.equal(env.ANTHROPIC_SMALL_FAST_MODEL, 'claude-haiku-5-5');
+    assert.deepEqual(JSON.parse(env[RUN_GUARD_ENV]), guard);
+  });
+
+  it('keeps the sub-agent tier within maxTier: a premium tier in the config is ignored', () => {
+    let raised = mergeModelRouting(policy, {
+      nativeSubagents: {
+        tier: 'planning',
+        maxConcurrent: 1,
+      },
+    });
+    assert.equal(claudeRunGuard({}, raised).subagents.model, 'claude-sonnet-5-5');
+    assert.equal(claudeRunGuard({}, raised).subagents.maxConcurrent, 1);
+    let premium = mergeModelRouting(policy, {
+      nativeSubagents: {
+        tier: 'premium',
+      },
+    });
+    assert.equal(claudeRunGuard({}, premium).subagents.model, 'claude-haiku-5-5');
+  });
+
+  it('refuses a new sub-agent while the host is constrained and admits it otherwise', () => {
+    let guard = claudeRunGuard({
+      stage: 'execute',
+    }, policy);
+    let event = {
+      tool_name: 'Agent',
+      tool_input: {
+        subagent_type: 'Explore',
+      },
+    };
+    assert.equal(decideToolUse(event, guard, {
+      admit: admitted,
+    }), null);
+    let refusal = decideToolUse(event, guard, {
+      admit: constrained,
+    });
+    assert.match(refusal, /No new sub-agent now/);
+    assert.ok(refusal.startsWith(RUN_GUARD_MARK));
+  });
+
+  it('wires the hook for the Agent tool in per-run settings only', () => {
+    let { args } = claudeRunControls(claudeRunGuard({
+      stage: 'execute',
+    }, policy), {
+      hookCommand: 'guard',
+    });
+    let settings = JSON.parse(args[args.indexOf('--settings') + 1]);
+    assert.deepEqual(Object.keys(settings), ['hooks']);
+    assert.equal(settings.hooks.PreToolUse[0].matcher, 'Agent|Task');
+    assert.equal(settings.hooks.PreToolUse[0].hooks[0].command, 'guard');
+    assert.equal(args.includes('--disallowedTools'), false);
+  });
+});
+
+describe('orchestrate-only stages', () => {
+  it('removes the writing tools and guards the shell on orchestrate and scope', () => {
+    for (let stage of ['orchestrate', 'scope']) {
+      let guard = claudeRunGuard({
+        stage,
+      }, policy);
+      assert.equal(guard.orchestrateOnly, true);
+      let { args } = claudeRunControls(guard, {
+        hookCommand: 'guard',
+      });
+      let disallowed = args.indexOf('--disallowedTools');
+      assert.deepEqual(args.slice(disallowed + 1, disallowed + 5), ['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
+      let matcher = JSON.parse(args[args.indexOf('--settings') + 1]).hooks.PreToolUse[0].matcher;
+      assert.equal(matcher, 'Agent|Task|Edit|MultiEdit|Write|NotebookEdit|Bash');
+    }
+    assert.equal(claudeRunGuard({
+      stage: 'execute',
+    }, policy).orchestrateOnly, false);
+  });
+
+  it('refuses execution and redirects it to the plan or a decomposition', () => {
+    let guard = claudeRunGuard({
+      stage: 'orchestrate',
+    }, policy);
+    let write = decideToolUse({
+      tool_name: 'Write',
+      tool_input: {
+        file_path: 'a.js',
+      },
+    }, guard, {
+      admit: admitted,
+    });
+    assert.match(write, /orchestrate stage plans and delegates/);
+    assert.match(write, /decompose/);
+    assert.match(decideToolUse({
+      tool_name: 'Bash',
+      tool_input: {
+        command: 'npm test',
+      },
+    }, guard, {
+      admit: admitted,
+    }), /Only read-only shell commands/);
+    assert.equal(decideToolUse({
+      tool_name: 'Bash',
+      tool_input: {
+        command: 'git status && git diff --stat | head -20',
+      },
+    }, guard, {
+      admit: admitted,
+    }), null);
+    assert.equal(decideToolUse({
+      tool_name: 'Read',
+      tool_input: {},
+    }, guard, {
+      admit: admitted,
+    }), null);
+    let execute = claudeRunGuard({
+      stage: 'execute',
+    }, policy);
+    assert.equal(decideToolUse({
+      tool_name: 'Write',
+      tool_input: {},
+    }, execute, {
+      admit: admitted,
+    }), null);
+  });
+
+  it('classifies shell commands as read-only only when no part writes', () => {
+    let readOnly = [
+      'git status',
+      'git -C /repo log --oneline -5',
+      'ls -la 2>&1',
+      'find . -name "*.js" | wc -l',
+      'grep -n "a|b > c" src/x.js',
+      'cat x 2>/dev/null && ls',
+      `node /opt/portal/bin/mcp-agent-portal.js call workflow_board '{"action":"decompose","note":"a; b > c"}' --project "/repo"`,
+    ];
+    let writing = [
+      'cat a > b',
+      'rm -rf build',
+      'find . -name x -delete',
+      'echo $(touch x)',
+      'git commit -m x',
+      'git log; touch a',
+      'node script.js',
+      'npm test',
+      'sed -i s/a/b/ x',
+    ];
+    for (let command of readOnly) assert.equal(isReadOnlyCommand(command), true, command);
+    for (let command of writing) assert.equal(isReadOnlyCommand(command), false, command);
+  });
+});
+
+describe('run guard hook process', () => {
+  let tmp;
+  before(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'run-guard-'));
+  });
+  after(() => fs.rmSync(tmp, {
+    recursive: true,
+    force: true,
+  }));
+
+  function hook(guard, event) {
+    return spawnSync(process.execPath, [guardScript], {
+      input: JSON.stringify(event),
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        [RUN_GUARD_ENV]: JSON.stringify(guard),
+        AGENT_POOL_ADMISSION: 'off',
+      },
+    });
+  }
+
+  it('answers a PreToolUse deny for a refused call and nothing for an allowed one, then exits', () => {
+    let guard = claudeRunGuard({
+      stage: 'orchestrate',
+    }, policy);
+    let refused = hook(guard, {
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Edit',
+      tool_input: {
+        file_path: path.join(tmp, 'a.js'),
+      },
+    });
+    assert.equal(refused.status, 0);
+    let output = JSON.parse(refused.stdout);
+    assert.equal(output.hookSpecificOutput.hookEventName, 'PreToolUse');
+    assert.equal(output.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(output.hookSpecificOutput.permissionDecisionReason, /Edit is refused/);
+    let allowed = hook(guard, {
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Agent',
+      tool_input: {},
+    });
+    assert.equal(allowed.status, 0);
+    assert.equal(allowed.stdout, '');
+  });
+
+  it('counts the calls the guard refused in a run', () => {
+    let events = [
+      {
+        type: 'user',
+        message: {
+          content: [
+            {
+              type: 'tool_result',
+              is_error: true,
+              content: `${RUN_GUARD_MARK} The orchestrate stage plans and delegates; it does not execute.`,
+            },
+          ],
+        },
+      },
+      {
+        type: 'user',
+        message: {
+          content: [
+            {
+              type: 'tool_result',
+              is_error: true,
+              content: [
+                {
+                  type: 'text',
+                  text: 'Command failed',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    ];
+    assert.equal(countGuardRefusals(events), 1);
+  });
+});

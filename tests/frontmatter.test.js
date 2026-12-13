@@ -188,6 +188,14 @@ Agent body
     assert.ok(agent.prompt.indexOf('Required QA skill content') < agent.prompt.indexOf('Agent body'));
   });
 
+  it('adds the skills of a work stage to the role context, and refuses a missing one', () => {
+    const staged = withMemoryRoot(path.join(TEST_CWD, '.agent-portal'), () => resolveAgent(TEST_CWD, 'qa', { stageSkills: ['inline-skill'] }));
+    assert.deepStrictEqual(staged.skills, ['qa-skill', 'inline-skill']);
+    assert.ok(staged.prompt.indexOf('Inline guidance content') < staged.prompt.indexOf('Agent body'));
+    const missing = withMemoryRoot(path.join(TEST_CWD, '.agent-portal'), () => resolveAgent(TEST_CWD, 'qa', { stageSkills: ['agent-orchestration'] }));
+    assert.equal(missing, null, 'the run is refused instead of starting without its stage skill');
+  });
+
   it('composes agent prompts from configured skills root', () => {
     const memoryRoot = path.join(TEST_CWD, 'configured-memory');
     const agentsDir = path.join(memoryRoot, 'agents');

@@ -15,6 +15,7 @@ import {
 import { resolvePortalUrl } from './url-resolver.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { extractClaudeResponseText, extractClaudeStats } from './claude-usage.js';
+import { claudeRunControls, claudeRunGuard, countGuardRefusals } from './claude-run-guard.js';
 
 function permissionMode(approvalMode) {
   if (approvalMode === 'plan') return 'plan';
@@ -96,6 +97,10 @@ export function runClaudeStreaming({
   taskSecret,
   systemPrompt,
   newSessionId = taskId,
+  stage = null,
+  runGuard = claudeRunGuard({
+    stage,
+  }),
 }) {
   return new Promise((resolve) => {
     // Team rules and the caller's system prompt go to Claude's system channel, not into the task text.
@@ -115,6 +120,10 @@ export function runClaudeStreaming({
     let viaStdin = Buffer.byteLength(prompt, 'utf8') > CLAUDE_ARGV_PROMPT_LIMIT;
     let args = ['-p', ...(viaStdin ? [] : [prompt]), '--output-format', 'stream-json', '--verbose', '--permission-mode', permissionMode(approvalMode)];
     if (systemParts.length > 0) args.push('--append-system-prompt', systemParts.join('\n\n'));
+    // The routing policy inside the run: native sub-agent model, limit and admission, and the
+    // orchestrate-only tool guard (claude-run-guard.js).
+    let controls = claudeRunControls(runGuard);
+    args.push(...controls.args);
     let effectiveAllowedTools = normalizeAllowedTools(allowedTools);
     if (effectiveAllowedTools.length > 0) args.push('--allowedTools', ...effectiveAllowedTools);
 
@@ -164,7 +173,7 @@ export function runClaudeStreaming({
         PORTAL_BACKEND: undefined,
         AGENT_POOL_DEPTH: String(currentDepth + 1),
         ...(portalUrl ? { PORTAL_MCP_URL: portalUrl } : {}),
-        ...(effectiveModel ? { ANTHROPIC_SMALL_FAST_MODEL: effectiveModel } : {}),
+        ...controls.env,
         // Set last and unconditionally: the freshly minted per-task secret, or
         // undefined to scrub any value inherited from the parent process so a
         // child can never impersonate the parent's verified slug.
@@ -197,7 +206,7 @@ export function runClaudeStreaming({
       resolve({
         sessionId: extractSessionId(events) ?? presetSessionId,
         response: responseText || '[WAIT] Agent is still working (soft inactivity timeout reached). Partial results returned.',
-        stats: extractClaudeStats(events, { resumed: Boolean(sessionId) }),
+        stats: runStats(events, Boolean(sessionId), runGuard),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
         errors: [],
@@ -291,7 +300,7 @@ export function runClaudeStreaming({
       let result = {
         sessionId: extractSessionId(events) ?? presetSessionId,
         response: extractClaudeResponseText(events),
-        stats: extractClaudeStats(events, { resumed: Boolean(sessionId) }),
+        stats: runStats(events, Boolean(sessionId), runGuard),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
         errors: extractErrors(events).concat(filteredStderrErrors(stderrData)),
@@ -311,6 +320,32 @@ export function runClaudeStreaming({
     if (viaStdin) child.stdin.end(prompt);
     else child.stdin.end();
   });
+}
+
+/**
+ * The run's usage stats with the policy its native sub-agents and tools ran under.
+ *
+ * @param {object[]} events
+ * @param {boolean} resumed
+ * @param {import('./claude-run-guard.js').RunGuard} runGuard
+ * @returns {object|null}
+ */
+function runStats(events, resumed, runGuard) {
+  let stats = extractClaudeStats(events, { resumed });
+  if (!stats) return null;
+  return {
+    ...stats,
+    subagents: {
+      ...stats.subagents,
+      model: runGuard.subagents?.model ?? null,
+      maxConcurrent: runGuard.subagents?.maxConcurrent ?? null,
+    },
+    guard: {
+      stage: runGuard.stage,
+      orchestrateOnly: runGuard.orchestrateOnly,
+      refused: countGuardRefusals(events),
+    },
+  };
 }
 
 function extractSessionId(events) {

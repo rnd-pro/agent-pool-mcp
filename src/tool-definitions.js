@@ -54,6 +54,11 @@ const ROUTING_PROPERTIES = {
     enum: ['low', 'normal', 'high'],
     description: 'Moves the routed model one tier down or up (never into premium). Default: normal.',
   },
+  stage_skills: {
+    type: 'array',
+    items: { type: 'string' },
+    description: 'Skills of the stage, by name from the skill catalog, added to the agent role context after its own skills. A missing skill refuses the run. Ignored with system_prompt (the caller assembled it).',
+  },
 };
 
 const PROVIDER_REASONING_EFFORT_PROPERTY = {

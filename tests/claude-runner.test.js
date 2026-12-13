@@ -38,11 +38,17 @@ if (process.env.CLAUDE_RUNNER_ARGS_FILE) {
 if (process.env.CLAUDE_RUNNER_ENV_FILE) {
   fs.writeFileSync(process.env.CLAUDE_RUNNER_ENV_FILE, JSON.stringify({
     ANTHROPIC_SMALL_FAST_MODEL: process.env.ANTHROPIC_SMALL_FAST_MODEL || null,
+    CLAUDE_CODE_SUBAGENT_MODEL: process.env.CLAUDE_CODE_SUBAGENT_MODEL || null,
+    CLAUDE_CODE_SUBAGENT_MODEL_FORCE: process.env.CLAUDE_CODE_SUBAGENT_MODEL_FORCE || null,
+    CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: process.env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS || null,
     ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL || null,
     ANTHROPIC_AUTH_TOKEN: process.env.ANTHROPIC_AUTH_TOKEN || null,
     ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY || null,
     CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: process.env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY || null
   }));
+}
+if (process.env.CLAUDE_RUNNER_PID_FILE) {
+  fs.appendFileSync(process.env.CLAUDE_RUNNER_PID_FILE, process.pid + '\\n');
 }
 if (process.env.CLAUDE_RUNNER_STDIN_FILE) {
   fs.writeFileSync(process.env.CLAUDE_RUNNER_STDIN_FILE, fs.readFileSync(0));
@@ -211,7 +217,7 @@ for (const event of events) console.log(JSON.stringify(event));
     assert.equal(args.includes('default'), false);
   });
 
-  it('pins Claude small-fast requests to the explicit provider model', async () => {
+  it('runs native sub-agents and small-fast requests on the policy sub-agent model, not the run model', async () => {
     let argsFile = path.join(tmpDir, 'args-model.json');
     let envFile = path.join(tmpDir, 'env-model.json');
     process.env.CLAUDE_RUNNER_ARGS_FILE = argsFile;
@@ -223,7 +229,10 @@ for (const event of events) console.log(JSON.stringify(event));
     let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
     let env = JSON.parse(fs.readFileSync(envFile, 'utf8'));
     assert.equal(args[args.indexOf('--model') + 1], 'claude-sonnet-4-6');
-    assert.equal(env.ANTHROPIC_SMALL_FAST_MODEL, 'claude-sonnet-4-6');
+    assert.equal(env.ANTHROPIC_SMALL_FAST_MODEL, 'claude-haiku-5-5');
+    assert.equal(env.CLAUDE_CODE_SUBAGENT_MODEL, 'claude-haiku-5-5');
+    assert.equal(env.CLAUDE_CODE_SUBAGENT_MODEL_FORCE, '1');
+    assert.equal(env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS, '2');
   });
 
   it('passes Claude reasoning effort to Claude Code', async () => {
@@ -292,5 +301,46 @@ for (const event of events) console.log(JSON.stringify(event));
     assert.equal(env.ANTHROPIC_AUTH_TOKEN, null);
     assert.equal(env.ANTHROPIC_API_KEY, null);
     assert.equal(env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY, null);
+  });
+
+  it('guards an orchestrate-stage run and records the sub-agent policy in the run stats', async () => {
+    let argsFile = path.join(tmpDir, 'args-orchestrate.json');
+    process.env.CLAUDE_RUNNER_ARGS_FILE = argsFile;
+
+    let { runClaudeStreaming } = await import('../src/runner/claude-runner.js');
+    let result = await runClaudeStreaming({ prompt: 'plan', cwd: tmpDir, model: 'claude-sonnet-5-5', stage: 'orchestrate', timeout: 5 });
+
+    let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
+    assert.ok(args.includes('--settings'));
+    let disallowed = args.indexOf('--disallowedTools');
+    assert.deepEqual(args.slice(disallowed + 1, disallowed + 5), ['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
+    assert.equal(result.stats.subagents.model, 'claude-haiku-5-5');
+    assert.equal(result.stats.subagents.maxConcurrent, 2);
+    assert.deepEqual(result.stats.guard, { stage: 'orchestrate', orchestrateOnly: true, refused: 0 });
+  });
+
+  it('leaves no process between turns: each turn exits, the next resumes the session', async () => {
+    let argsFile = path.join(tmpDir, 'args-turns.json');
+    let pidFile = path.join(tmpDir, 'pids.txt');
+    process.env.CLAUDE_RUNNER_ARGS_FILE = argsFile;
+    process.env.CLAUDE_RUNNER_PID_FILE = pidFile;
+    try {
+      let { runClaudeStreaming } = await import('../src/runner/claude-runner.js');
+      let { listChildren } = await import('../src/runner/process-manager.js');
+      let first = await runClaudeStreaming({ prompt: 'turn 1', cwd: tmpDir, timeout: 5, taskId: '7a0c8a52-1c3d-4e5f-9a7b-0c1d2e3f4a5b' });
+      let second = await runClaudeStreaming({ prompt: 'turn 2', cwd: tmpDir, timeout: 5, sessionId: first.sessionId });
+
+      let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
+      assert.equal(args[args.indexOf('--resume') + 1], 'session-test');
+      assert.equal(second.stats.scope, 'resumed_session');
+      let pids = fs.readFileSync(pidFile, 'utf8').trim().split('\n').map(Number);
+      assert.equal(pids.length, 2);
+      for (let pid of pids) {
+        assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+      }
+      assert.equal(listChildren().filter(child => pids.includes(child.pid)).length, 0);
+    } finally {
+      delete process.env.CLAUDE_RUNNER_PID_FILE;
+    }
   });
 });

@@ -24,6 +24,7 @@ import { getSystemLoad, getRateLimitCooldown, recordRateLimitFromResult } from '
 import { VALID_PROVIDERS, isValidProvider, unknownProviderMessage } from './runner/provider-registry.js';
 import { defaultProvider, isProviderEnabled, resolveProvider } from './runner/provider-policy.js';
 import { resolveExecutionRoute, routeRefusalResult } from './runner/execution-route.js';
+import { claudeRunGuard } from './runner/claude-run-guard.js';
 import { getSlotLedger } from './runner/slot-ledger.js';
 import { getTaskSecretStore } from './runner/task-secret-store.js';
 import { createTask, completeTask, failTask, formatTaskResult, getActiveTasks, listTaskState, cancelTask, finishTask, setNotifyCallback, pushTaskEvent, countStartedTasks } from './tools/results.js';
@@ -883,7 +884,9 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     agentContext = args.system_prompt;
   } else if (args.agent_slug) {
     // Resolve agent from the team-memory `agents/{slug}.md` (single source of truth).
-    agentDef = resolveAgent(cwd, args.agent_slug);
+    agentDef = resolveAgent(cwd, args.agent_slug, {
+      stageSkills: Array.isArray(args.stage_skills) ? args.stage_skills.filter(isNonEmptyString) : [],
+    });
     if (agentDef) {
       agentContext = agentDef.prompt;
       let groupInfo = agentDef.resourceGroup ? `, group=${agentDef.resourceGroup}` : '';
@@ -1161,10 +1164,24 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     taskSecret = null;
   }
 
+  // Inside a Claude Code run the same policy governs its native sub-agents and, on an orchestrate-only
+  // stage, its tools (src/runner/claude-run-guard.js). The decision is recorded with the route.
+  const runGuard = claudeRunGuard({
+    stage: primaryRoute.routing.stage,
+  });
+  const routingRecord = {
+    ...primaryRoute.routing,
+    ...(primaryRoute.provider === 'claude' ? {
+      subagentModel: runGuard.subagents?.model ?? null,
+      orchestrateOnly: runGuard.orchestrateOnly,
+    } : {}),
+  };
   const taskOpts = {
     prompt,
     cwd,
     taskSecret,
+    stage: primaryRoute.routing.stage,
+    runGuard,
     model: primaryRoute.model,
     reasoningEffort: normalizeReasoningEffort(
       args.reasoningEffort
@@ -1217,7 +1234,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     {
       provider,
       model: taskOpts.model ?? null,
-      routing: primaryRoute.routing,
+      routing: routingRecord,
       reasoningEffort: taskOpts.reasoningEffort ?? null,
       serviceTier: taskOpts.serviceTier ?? null,
       runner: args.runner ?? null,
@@ -1318,7 +1335,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     structuredContent: {
       taskId,
       routing: {
-        ...primaryRoute.routing,
+        ...routingRecord,
         skippedProfiles: routed.skipped,
       },
     },

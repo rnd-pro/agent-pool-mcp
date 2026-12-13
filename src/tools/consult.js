@@ -128,6 +128,7 @@ export function consultPeer(args, defaultCwd) {
         prompt,
         cwd,
         model: route.model,
+        stage: 'consult',
         approvalMode: 'plan',
         timeout: 0, // no timeout — runs until completion
         taskId,

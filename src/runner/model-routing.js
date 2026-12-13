@@ -11,6 +11,9 @@
  * ({approvedBy, reason}), and a premium model (Opus class) also needs `allowPremium: true` in the
  * installation config. Deterministic operations (`deterministic` stages) get no model at all.
  *
+ * The policy also governs inside a Claude Code run (claude-run-guard.js): `nativeSubagents` (tier, limit and
+ * admission of Claude Code's own sub-agents) and `orchestrateOnlyStages` (stages that may not execute).
+ *
  * Source, merged over the built-in policy: AGENT_POOL_MODEL_ROUTING (JSON, tests and headless
  * hosts), else the Portal config (agent-portal.json) `agentPortal.modelRouting`.
  *
@@ -34,6 +37,13 @@ export const MODEL_TIERS = Object.freeze(['routine', 'planning', 'architecture',
  * @property {string[]} deterministic stages that never run a model
  * @property {string[]} strictProviders providers whose models must have a known tier
  * @property {Record<string, ModelTier>} modelTiers extra exact model -> tier classifications
+ * @property {NativeSubagentPolicy} nativeSubagents Claude Code's own sub-agents inside a run (claude-run-guard.js)
+ * @property {string[]} orchestrateOnlyStages stages that plan and delegate and may not execute
+ *
+ * @typedef {object} NativeSubagentPolicy
+ * @property {ModelTier} tier tier of every native sub-agent, never above maxTier
+ * @property {number} maxConcurrent sub-agents running at once in one run
+ * @property {boolean} admission refuse new sub-agents while the host is constrained
  */
 
 /**
@@ -99,6 +109,15 @@ export function builtInModelRouting() {
       'claude',
     ],
     modelTiers: {},
+    nativeSubagents: {
+      tier: 'routine',
+      maxConcurrent: 2,
+      admission: true,
+    },
+    orchestrateOnlyStages: [
+      'orchestrate',
+      'scope',
+    ],
   };
 }
 
@@ -163,11 +182,14 @@ export function mergeModelRouting(base, override = {}) {
   let complexity = {
     ...base.complexity,
   };
+  let maxTier = isTier(next.maxTier) && next.maxTier !== 'premium' ? next.maxTier : base.maxTier;
+  let native = objectOrEmpty(next.nativeSubagents);
+  let maxConcurrent = Number(native.maxConcurrent);
   for (let [level, steps] of Object.entries(objectOrEmpty(next.complexity))) {
     if (Number.isInteger(steps)) complexity[level] = steps;
   }
   return {
-    maxTier: isTier(next.maxTier) && next.maxTier !== 'premium' ? next.maxTier : base.maxTier,
+    maxTier,
     allowPremium: typeof next.allowPremium === 'boolean' ? next.allowPremium : base.allowPremium,
     models,
     stages: {
@@ -185,6 +207,12 @@ export function mergeModelRouting(base, override = {}) {
       ...base.modelTiers,
       ...tierMap(next.modelTiers),
     },
+    nativeSubagents: {
+      tier: isTier(native.tier) && tierRank(native.tier) <= tierRank(maxTier) ? native.tier : base.nativeSubagents.tier,
+      maxConcurrent: Number.isInteger(maxConcurrent) && maxConcurrent > 0 ? maxConcurrent : base.nativeSubagents.maxConcurrent,
+      admission: typeof native.admission === 'boolean' ? native.admission : base.nativeSubagents.admission,
+    },
+    orchestrateOnlyStages: Array.isArray(next.orchestrateOnlyStages) ? next.orchestrateOnlyStages.map(String) : base.orchestrateOnlyStages,
   };
 }
 
