@@ -372,7 +372,12 @@ describe('consultation modes: prompt, answer and refusal', () => {
   });
 
   it('returns the mode, the evidence and the guard refusals to the initiator', () => {
-    createTask('modes-peer', 'peer', null, 'yolo', ROOT, 'peer-reviewer', null);
+    createTask('modes-peer', 'peer', null, 'yolo', ROOT, 'peer-reviewer', null, null, null, null, null, {
+      routing: {
+        provider: 'claude',
+        executor: { required: ['mcp-hub'] },
+      },
+    });
     completeTask('modes-peer', {
       response: '## Verdict: AGREE\n\n## Reasoning\nok\n\n## Evidence\n- src/a.js at abc123: exports one function\n',
       stats: {
@@ -385,6 +390,7 @@ describe('consultation modes: prompt, answer and refusal', () => {
     assert.equal(answer.structuredContent.mode, 'investigative');
     assert.equal(answer.structuredContent.evidence, '- src/a.js at abc123: exports one function');
     assert.equal(answer.structuredContent.guardRefusals, 1);
+    assert.deepEqual(answer.structuredContent.routing.executor.required, ['mcp-hub']);
     assert.match(answer.content[0].text, /\(investigative\) finished/);
     assert.equal(evidenceOf('## Verdict: AGREE'), null);
     removeTask('modes-peer');

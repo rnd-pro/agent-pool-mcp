@@ -222,6 +222,8 @@ export function consultationAnswer(taskId, parentId, grant = null) {
     resources: grant?.resources ?? null,
     evidence: evidenceOf(response),
     guardRefusals: stats?.guard?.refused ?? null,
+    // The route the peer ran on: provider, exact model, tier, and the executor requirement it met.
+    routing: task?.routing ?? null,
     response,
     error: task?.error ?? null,
     tokens: Number.isFinite(tokens) ? tokens : null,
