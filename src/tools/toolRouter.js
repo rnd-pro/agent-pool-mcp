@@ -6,6 +6,7 @@ const JSON_RESULT_TOOLS = new Set([
   'list_tasks',
   'get_board_state',
   'release_slot',
+  'suspend_task',
 ]);
 
 function isToolExposed(name, env = process.env) {
@@ -26,6 +27,7 @@ export function createToolRouter({ handlers, guardToolCall, getActiveTasks }) {
     get_task_result: handlers.handleGetTaskResult,
     cancel_task: handlers.handleCancelTask,
     finish_task: handlers.handleFinishTask,
+    suspend_task: handlers.handleSuspendTask,
     release_slot: handlers.handleReleaseSlot,
     list_tasks: handlers.handleListTasks,
     get_board_state: handlers.handleGetBoardState,

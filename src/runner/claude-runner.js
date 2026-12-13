@@ -19,7 +19,9 @@ import { readSessionTotals, writeSessionTotals } from './claude-session-usage.js
 import { claudeRunControls, claudeRunGuard, countGuardRefusals } from './claude-run-guard.js';
 import { instructionParts } from './team-instructions.js';
 import { killGroup } from './process-manager.js';
-import { claudeRunObservation, loginViolation, recordProviderObservation } from './provider-availability.js';
+import { claudeRunObservation } from './provider-availability.js';
+import { createModelWatch } from './model-watch.js';
+import { runControlFile, takeSuspension } from './run-controls.js';
 
 function permissionMode(approvalMode) {
   if (approvalMode === 'plan') return 'plan';
@@ -105,6 +107,7 @@ export function runClaudeStreaming({
   newSessionId = taskId,
   stage = null,
   hardTimeoutSeconds = null,
+  route = null,
   runGuard = claudeRunGuard({
     stage,
   }),
@@ -131,7 +134,9 @@ export function runClaudeStreaming({
     // orchestrate-only tool guard (claude-run-guard.js).
     // The run's sub-agent slots: the hook claims one per native sub-agent, up to the policy's total.
     let slotDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-pool-subagents-'));
-    let controls = claudeRunControls(runGuard, { slotDir });
+    // A task can be suspended at its next safe checkpoint (run-controls.js, an owner pause).
+    let controlFile = taskId ? runControlFile(taskId) : null;
+    let controls = claudeRunControls(runGuard, { slotDir, controlFile });
     args.push(...controls.args);
     let effectiveAllowedTools = normalizeAllowedTools(allowedTools);
     if (effectiveAllowedTools.length > 0) args.push('--allowedTools', ...effectiveAllowedTools);
@@ -217,7 +222,20 @@ export function runClaudeStreaming({
     if (taskId) setTaskPid(taskId, child.pid);
 
     let events = [];
-    let loginBreach = null;
+    // The live check of the run's login, quota and models: a violation stops the run at once.
+    let violation = null;
+    let watch = createModelWatch({
+      route: route ?? {
+        model: effectiveModel,
+        provider: 'claude',
+      },
+      subagentModel: runGuard.subagents?.model ?? null,
+      onStop: (stop) => {
+        violation = stop;
+        if (taskId) pushTaskStderr(taskId, `${stop.message} The run was stopped.`);
+        killGroup(child.pid);
+      },
+    });
     let stderrData = '';
     let buffer = '';
     let resolved = false;
@@ -284,17 +302,8 @@ export function runClaudeStreaming({
         try {
           let parsed = JSON.parse(trimmed);
           events.push(parsed);
-          // The run's own login and quota reports: kept for the next admission, and a run on an API key
-          // login or on paid credits stops here (the init report comes before the first model call).
-          if (!loginBreach && (parsed.type === 'rate_limit_event' || (parsed.type === 'system' && parsed.subtype === 'init'))) {
-            let observation = claudeRunObservation([parsed]);
-            recordProviderObservation('claude', observation);
-            loginBreach = loginViolation('claude', observation);
-            if (loginBreach) {
-              if (taskId) pushTaskStderr(taskId, `${loginBreach.message} The run was stopped.`);
-              killGroup(child.pid);
-            }
-          }
+          // The init report comes before the first model call, and each assistant message names its model.
+          watch.observe(parsed);
 
           if (taskId) {
             let normalized = normalizeClaudeEvent(parsed);
@@ -325,6 +334,7 @@ export function runClaudeStreaming({
       }
       let started = startedSubagents(slotDir);
       fs.rmSync(slotDir, { recursive: true, force: true });
+      let suspended = takeSuspension(controlFile);
 
       if (buffer.trim()) {
         try {
@@ -343,7 +353,8 @@ export function runClaudeStreaming({
         errors: extractErrors(events).concat(filteredStderrErrors(stderrData)),
         exitCode: code,
         totalEvents: events.length,
-        ...(loginBreach ? { routeViolation: loginBreach } : {}),
+        ...(violation ? { routeViolation: violation } : {}),
+        ...(suspended ? { suspended } : {}),
       };
 
       writeSessionTotals(result.sessionId, result.stats?.sessionTotals);

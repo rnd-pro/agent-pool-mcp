@@ -119,6 +119,7 @@ export const TRANSPORT_ONLY_TOOLS = new Set([
   'list_tasks',
   'release_slot',
   'finish_task',
+  'suspend_task',
   'track_files',
   'untrack_files',
   'get_tracked_files',
@@ -303,6 +304,19 @@ export function getToolDefinitions(ctx = {}) {
       type: 'object',
       properties: {
         task_id: { type: 'string', description: 'Task ID to cancel.' },
+      },
+      required: ['task_id'],
+    },
+  },
+  {
+    name: 'suspend_task',
+    description: 'Suspend a running Claude Code task at its next safe checkpoint (an owner pause): the next tool call is refused before it starts and the turn ends, so no tool is cut off and the session can be resumed. `release: true` withdraws a request the task has not reached yet.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string', description: 'Task ID to suspend.' },
+        reason: { type: 'string', description: 'Why the task is suspended; shown to the agent at the checkpoint.' },
+        release: { type: 'boolean', description: 'Withdraw the request instead. Defaults to false.' },
       },
       required: ['task_id'],
     },

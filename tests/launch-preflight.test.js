@@ -61,8 +61,8 @@ function result(models) {
   };
 }
 
-function script(events, { holdMs = 0 } = {}) {
-  fs.writeFileSync(SCRIPT, JSON.stringify({ events, holdMs }));
+function script(events, { holdMs = 0, toolCallMs = 0 } = {}) {
+  fs.writeFileSync(SCRIPT, JSON.stringify({ events, holdMs, toolCallMs }));
 }
 
 function writePolicy(modelRouting) {
@@ -118,10 +118,20 @@ describe('launch preflight, login and quota, and observed models', () => {
       '#!/usr/bin/env node',
       `const fs = require('node:fs');`,
       `fs.appendFileSync(${JSON.stringify(LAUNCHES)}, JSON.stringify({ pid: process.pid, argv: process.argv.slice(2) }) + '\\n');`,
-      `const { events, holdMs } = JSON.parse(fs.readFileSync(${JSON.stringify(SCRIPT)}, 'utf8'));`,
+      `const { events, holdMs, toolCallMs } = JSON.parse(fs.readFileSync(${JSON.stringify(SCRIPT)}, 'utf8'));`,
       `const [first, ...rest] = events;`,
       `process.stdout.write(JSON.stringify(first) + '\\n');`,
       `setTimeout(() => { for (const event of rest) process.stdout.write(JSON.stringify(event) + '\\n'); }, holdMs);`,
+      // A tool call before the rest of the run goes through the run guard hook, as Claude Code does.
+      `const settings = process.argv.indexOf('--settings');`,
+      `if (toolCallMs && settings > 0) setTimeout(() => {`,
+      `  const hook = JSON.parse(process.argv[settings + 1]).hooks.PreToolUse[0].hooks[0].command;`,
+      `  const out = require('node:child_process').execSync(hook, { input: JSON.stringify({ tool_name: 'Read', tool_input: { file_path: 'a.js' } }) }).toString();`,
+      `  if (out && JSON.parse(out).continue === false) {`,
+      `    process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', result: JSON.parse(out).stopReason, session_id: 'stub-session', num_turns: 1, usage: { input_tokens: 1, output_tokens: 1 } }) + '\\n');`,
+      `    process.exit(0);`,
+      `  }`,
+      `}, toolCallMs);`,
     ].join('\n'), { mode: 0o755 });
     for (let key of ['AGENT_PORTAL_CONFIG_DIR', 'PORTAL_CONFIG_DIR', 'AGENT_POOL_DEPTH', 'PATH', 'AGENT_POOL_COOLDOWN_FILE', 'AGENT_POOL_ADMISSION', 'AGENT_POOL_PROVIDERS', 'AGENT_POOL_MODEL_ROUTING', 'PORTAL_MCP_URL', 'PORTAL_MODE', 'AGENT_POOL_AVAILABILITY_FILE']) {
       previous[key] = process.env[key];
@@ -248,22 +258,81 @@ describe('launch preflight, login and quota, and observed models', () => {
     fs.rmSync(AVAILABILITY, { force: true });
   });
 
-  it('records a run on another model than its route, and fails it when the policy says so', async () => {
-    script([init(), assistant('claude-opus-5-5'), result(['claude-opus-5-5'])]);
-    let alert = await callTool('delegate_task', { cwd: PROJECT, prompt: 'p', context_mode: 'off', route: portalRoute() });
-    let alertId = await settle(alert);
-    let alertTask = results.getTask(alertId);
+  it('stops a run on an unauthorized model at its first report, without a fallback, and records requested and actual', async () => {
+    script([init('none', 'claude-opus-5-5'), assistant('claude-opus-5-5'), result(['claude-opus-5-5'])], { holdMs: 3000 });
+    let before = launches().length;
+    let started = Date.now();
+    let response = await callTool('delegate_task', { cwd: PROJECT, prompt: 'p', context_mode: 'off', resource_group: 'two-claude' });
+    let taskId = await settle(response);
+    let task = results.getTask(taskId);
+    assert.equal(task.status, 'error');
+    assert.ok(Date.now() - started < 2500, 'the run was stopped at its init report, not finished');
+    assert.equal(launches().length - before, 1, 'no fallback profile runs after an unauthorized model');
+    assert.match(task.error, /not authorized/);
+    let check = task.result.routeCheck;
+    assert.equal(check.action, 'stop');
+    assert.equal(check.requested, HAIKU);
+    assert.deepEqual(check.unauthorized, ['claude-opus-5-5']);
+    assert.ok(check.actual.includes('claude-opus-5-5'));
+    let violation = (task.liveEvents ?? []).find(event => event.type === 'route_violation');
+    assert.equal(violation.stopped, true);
+    assert.equal(violation.requested, HAIKU);
+  });
+
+  it('records an allowed deviation with requested and actual, and fails it when the policy says so', async () => {
+    let sonnetRoute = portalRoute({ model: SONNET, tier: 'planning' });
+    script([init('none', HAIKU), assistant(HAIKU), result([HAIKU])]);
+    let alert = await callTool('delegate_task', { cwd: PROJECT, prompt: 'p', context_mode: 'off', route: sonnetRoute });
+    let alertTask = results.getTask(await settle(alert));
     assert.equal(alertTask.status, 'done', 'the default action records and alerts');
-    assert.equal(alertTask.result.stats.routeCheck.mismatch, true);
-    assert.equal(alertTask.result.stats.routeCheck.action, 'alert');
-    assert.deepEqual(alertTask.result.stats.routeCheck.unexpected, ['claude-opus-5-5']);
+    let check = alertTask.result.stats.routeCheck;
+    assert.equal(check.mismatch, true);
+    assert.equal(check.action, 'alert');
+    assert.equal(check.requested, SONNET);
+    assert.deepEqual(check.actual, [HAIKU]);
+    assert.deepEqual(check.deviations, [HAIKU]);
+    assert.deepEqual(check.unauthorized, []);
     assert.match(JSON.stringify(alertTask.liveEvents), /route_violation/);
 
     writePolicy({ observedModel: { onMismatch: 'fail' } });
-    let fail = await callTool('delegate_task', { cwd: PROJECT, prompt: 'p', context_mode: 'off', route: portalRoute() });
+    let fail = await callTool('delegate_task', { cwd: PROJECT, prompt: 'p', context_mode: 'off', route: sonnetRoute });
     let failId = await settle(fail);
     assert.equal(results.getTask(failId).status, 'error');
     assert.match(results.getTask(failId).error, /Route mismatch/);
+
+    writePolicy({ observedModel: { deviations: 'none' } });
+    let strict = await callTool('delegate_task', { cwd: PROJECT, prompt: 'p', context_mode: 'off', route: sonnetRoute });
+    let strictTask = results.getTask(await settle(strict));
+    assert.equal(strictTask.status, 'error', 'without allowed deviations any other model is unauthorized');
+    assert.equal(strictTask.result.routeCheck.action, 'stop');
     writePolicy({});
+  });
+
+  it('suspends a running task at its next tool call when the owner pauses it, and lets a released one finish', async () => {
+    script([init(), assistant(HAIKU), result([HAIKU])], { holdMs: 2500, toolCallMs: 600 });
+    let response = await callTool('delegate_task', { cwd: PROJECT, prompt: 'p', context_mode: 'off', route: portalRoute() });
+    let taskId = response.structuredContent.taskId;
+    for (let i = 0; i < 100 && results.getTask(taskId)?.status !== 'running'; i++) await new Promise(resolve => setTimeout(resolve, 20));
+    let paused = JSON.parse((await callTool('suspend_task', { task_id: taskId, reason: 'owner pause' })).content[0].text);
+    assert.equal(paused.requested, true);
+    let started = Date.now();
+    await settle(response);
+    let task = results.getTask(taskId);
+    assert.ok(Date.now() - started < 2000, 'the run stopped at its tool call, before the rest of its work');
+    assert.equal(task.result.suspended.reason, 'owner pause');
+    assert.equal(task.result.sessionId, 'stub-session', 'the session stays resumable');
+
+    let resumed = await callTool('delegate_task', { cwd: PROJECT, prompt: 'p', context_mode: 'off', route: portalRoute() });
+    let resumedId = resumed.structuredContent.taskId;
+    for (let i = 0; i < 100 && results.getTask(resumedId)?.status !== 'running'; i++) await new Promise(resolve => setTimeout(resolve, 20));
+    await callTool('suspend_task', { task_id: resumedId });
+    let released = JSON.parse((await callTool('suspend_task', { task_id: resumedId, release: true })).content[0].text);
+    assert.equal(released.released, true);
+    await settle(resumed);
+    assert.equal(results.getTask(resumedId).status, 'done');
+    assert.equal(results.getTask(resumedId).result.suspended, undefined);
+
+    let finished = JSON.parse((await callTool('suspend_task', { task_id: resumedId })).content[0].text);
+    assert.equal(finished.requested, false, 'a finished task is left as it is');
   });
 });

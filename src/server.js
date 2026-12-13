@@ -29,7 +29,8 @@ import { checkAttemptRoute, preflightAttempt } from './runner/launch-preflight.j
 import { claudeRunGuard } from './runner/claude-run-guard.js';
 import { getSlotLedger } from './runner/slot-ledger.js';
 import { getTaskSecretStore } from './runner/task-secret-store.js';
-import { createTask, completeTask, failTask, formatTaskResult, getActiveTasks, listTaskState, cancelTask, finishTask, setNotifyCallback, pushTaskEvent, countStartedTasks } from './tools/results.js';
+import { createTask, completeTask, failTask, formatTaskResult, getActiveTasks, getTask, listTaskState, cancelTask, finishTask, setNotifyCallback, pushTaskEvent, countStartedTasks } from './tools/results.js';
+import { releaseSuspend, requestSuspend } from './runner/run-controls.js';
 import { admissionRefusalResult } from './runner/host-admission.js';
 import { admitAgent, adoptOrphanWaiters, admissionQueueSnapshot, releaseAgent, removeWaiterSpec, withdrawWaiter, writeWaiterSpec } from './runner/admission-queue.js';
 import { startWhenAdmitted } from './tools/task-admission.js';
@@ -700,6 +701,7 @@ export function createServer() {
       handleGetTaskResult,
       handleCancelTask,
       handleFinishTask,
+      handleSuspendTask,
       handleReleaseSlot,
       handleListTasks,
       handleGetBoardState,
@@ -755,6 +757,22 @@ function handleCancelTask(args) {
 
 function handleFinishTask(args) {
   return finishTask(args.task_id, args);
+}
+
+// An owner pause: the task stops at its next safe checkpoint (run-controls.js); a finished task is left as it is.
+function handleSuspendTask(args = {}) {
+  const taskId = args.task_id;
+  if (!isNonEmptyString(taskId)) {
+    return { content: [{ type: 'text', text: '❌ Missing required `task_id` argument for suspend_task.' }], isError: true };
+  }
+  if (args.release === true) {
+    const released = releaseSuspend(taskId);
+    return { content: [{ type: 'text', text: JSON.stringify({ ok: true, taskId, released }) }] };
+  }
+  const status = getTask(taskId)?.status ?? null;
+  const running = status === 'running' || status === 'queued';
+  if (running) requestSuspend(taskId, typeof args.reason === 'string' ? args.reason : null);
+  return { content: [{ type: 'text', text: JSON.stringify({ ok: true, taskId, requested: running, status }) }] };
 }
 
 async function handleReleaseSlot(args = {}) {
@@ -1280,6 +1298,8 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
           sessionId: index > 0 && profile.provider !== provider ? undefined : taskOpts.sessionId,
           // The first attempt's native session id is the task id; a retry needs a fresh one.
           newSessionId: index === 0 ? taskId : randomUUID(),
+          // The live model check judges every reported model against this attempt's route.
+          route: profile.routing,
         };
         try {
           result = await runFn(attemptOpts);
@@ -1293,10 +1313,15 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
             type: 'route_violation',
             message: routeCheck.message,
             failed: routeCheck.fail,
+            stopped: routeCheck.stop,
+            requested: result.routeCheck?.requested ?? null,
+            actual: result.routeCheck?.actual ?? [],
             attempt: index + 1,
           });
           console.error(`[agent-pool] ${routeCheck.message} (task ${taskId})`);
         }
+        // An unauthorized model ends the task: no fallback profile runs after it.
+        if (routeCheck.stop) return result;
       }
 
       // A failed attempt that reports a rate limit opens a cooldown for its provider only.
