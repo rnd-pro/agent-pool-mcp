@@ -14,6 +14,7 @@ import {
 } from './provider-config.js';
 import { resolvePortalUrl } from './url-resolver.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
+import { extractClaudeResponseText, extractClaudeStats } from './claude-usage.js';
 
 function permissionMode(approvalMode) {
   if (approvalMode === 'plan') return 'plan';
@@ -192,11 +193,11 @@ export function runClaudeStreaming({
 
     let watchdog = createProcessWatchdog(timeoutMs, () => {
       resolved = true;
-      let responseText = extractResponseText(events);
+      let responseText = extractClaudeResponseText(events);
       resolve({
         sessionId: extractSessionId(events) ?? presetSessionId,
         response: responseText || '[WAIT] Agent is still working (soft inactivity timeout reached). Partial results returned.',
-        stats: extractStats(events),
+        stats: extractClaudeStats(events, { resumed: Boolean(sessionId) }),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
         errors: [],
@@ -289,8 +290,8 @@ export function runClaudeStreaming({
 
       let result = {
         sessionId: extractSessionId(events) ?? presetSessionId,
-        response: extractResponseText(events),
-        stats: extractStats(events),
+        response: extractClaudeResponseText(events),
+        stats: extractClaudeStats(events, { resumed: Boolean(sessionId) }),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
         errors: extractErrors(events).concat(filteredStderrErrors(stderrData)),
@@ -312,33 +313,10 @@ export function runClaudeStreaming({
   });
 }
 
-function extractResponseText(events) {
-  let resultEvent = events.find(e => e.type === 'result' && typeof e.result === 'string');
-  if (resultEvent?.result) return resultEvent.result;
-
-  return events
-    .filter(e => e.type === 'assistant' && e.message?.content)
-    .flatMap(e => e.message.content)
-    .filter(block => block.type === 'text' && block.text)
-    .map(block => block.text)
-    .join('\n');
-}
-
 function extractSessionId(events) {
   return events.find(e => e.session_id)?.session_id
     ?? events.find(e => e.message?.id)?.message?.id
     ?? null;
-}
-
-function extractStats(events) {
-  let result = events.find(e => e.type === 'result');
-  if (!result) return null;
-  return {
-    costUsd: result.total_cost_usd ?? result.cost_usd ?? null,
-    durationMs: result.duration_ms ?? null,
-    turns: result.num_turns ?? null,
-    usage: result.usage ?? null,
-  };
 }
 
 function extractToolCalls(events) {

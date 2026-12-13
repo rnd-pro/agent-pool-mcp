@@ -885,8 +885,10 @@ function formatCompletedTaskResult(entry) {
       const tks = typeof s.tokens === 'object' ? s.tokens.total : s.tokens;
       statParts.push(`- Tokens: ${tks} total`);
     }
+    if (s.subagents?.count > 0) statParts.push(`- Sub-agents: ${s.subagents.count} (${s.subagents.tokens} tokens)`);
     if (s.cost !== undefined && s.cost !== null) statParts.push(`- Cost: $${Number(s.cost).toFixed(4)}`);
-    if (s.duration_ms) statParts.push(`- Duration: ${(s.duration_ms / 1000).toFixed(1)}s`);
+    let durationMs = s.duration_ms ?? s.durationMs;
+    if (durationMs) statParts.push(`- Duration: ${(durationMs / 1000).toFixed(1)}s`);
   }
   if (result.exitCode !== null && result.exitCode !== undefined) {
     statParts.push(`- Exit code: ${result.exitCode}`);
