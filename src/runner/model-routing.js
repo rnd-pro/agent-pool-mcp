@@ -35,6 +35,7 @@ export const MODEL_TIERS = Object.freeze(['routine', 'planning', 'architecture',
 export const APPROVAL_MODES = Object.freeze(['plan', 'auto_edit', 'yolo']);
 
 export const OBSERVED_MODEL_ACTIONS = Object.freeze(['alert', 'fail']);
+export const OBSERVED_MODEL_DEVIATIONS = Object.freeze(['lower_tier', 'none']);
 
 /**
  * @typedef {'routine'|'planning'|'architecture'|'premium'} ModelTier
@@ -79,7 +80,10 @@ export const OBSERVED_MODEL_ACTIONS = Object.freeze(['alert', 'fail']);
  * @property {{maxSteps: number}} escalation tier steps a rework may add, never above maxTier
  * @property {{enabled: boolean}} consultations whether consult_peer may run (its tier is stages.consult)
  * @property {import('./delegation-limits.js').DelegationLimits} delegation limits of delegated work
- * @property {{onMismatch: 'alert'|'fail'}} observedModel what a run on another model than its route does
+ * @property {{onMismatch: 'alert'|'fail', deviations: 'lower_tier'|'none', allowedModels: string[]}} observedModel
+ *   a run on another model than its route: an unauthorized model (above the route's tier, premium, unknown)
+ *   stops the run at once; an allowed deviation (`deviations`: a known model at or below the route's tier,
+ *   or `none`; plus `allowedModels`) is recorded with requested and actual model and takes `onMismatch`
  * @property {Record<string, {mode: 'subscription'|'any', allowOverage: boolean}>} auth required login per provider
  * @property {Record<string, ProjectLayer>} projects project layers by project id
  */
@@ -178,6 +182,8 @@ export function builtInModelRouting() {
     delegation: builtInDelegationLimits(),
     observedModel: {
       onMismatch: 'alert',
+      deviations: 'lower_tier',
+      allowedModels: [],
     },
     auth: {
       claude: {
@@ -352,7 +358,8 @@ export function mergeModelRouting(base, override = {}) {
   let limits = objectOrEmpty(next.limits);
   let escalationSteps = Number(objectOrEmpty(next.escalation).maxSteps);
   let consultations = objectOrEmpty(next.consultations);
-  let onMismatch = objectOrEmpty(next.observedModel).onMismatch;
+  let observed = objectOrEmpty(next.observedModel);
+  let onMismatch = observed.onMismatch;
   let auth = {
     ...base.auth,
   };
@@ -418,6 +425,10 @@ export function mergeModelRouting(base, override = {}) {
     delegation: mergeDelegationLimits(base.delegation, next.delegation),
     observedModel: {
       onMismatch: OBSERVED_MODEL_ACTIONS.includes(onMismatch) ? onMismatch : base.observedModel.onMismatch,
+      deviations: OBSERVED_MODEL_DEVIATIONS.includes(observed.deviations) ? observed.deviations : base.observedModel.deviations,
+      allowedModels: Array.isArray(observed.allowedModels)
+        ? observed.allowedModels.filter(model => typeof model === 'string' && model.trim() && !PREMIUM_PATTERNS.some(pattern => pattern.test(model)))
+        : base.observedModel.allowedModels,
     },
     auth,
     projects: {

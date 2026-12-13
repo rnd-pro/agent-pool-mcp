@@ -7,8 +7,8 @@
  * credits). The latest report per provider is kept in the state home. Host admission refuses a launch
  * on an API key login (terminal until the owner removes the provider's record) or on paid credits
  * (until the reported window resets), per the policy's `auth`, and waits while the quota
- * window is rejected; a run aborts when its own init or quota report breaks the policy, and its
- * observed models are compared with its route afterwards.
+ * window is rejected; a run aborts when its own init or quota report breaks the policy, and each model
+ * it reports is judged against its route as it appears (model-watch.js, `observedModelVerdict`).
  *
  * Measured, not enforceable before the first call: the quota state and paid-credit use of a window
  * that changes between runs, and model availability (Claude Code reports no model list).
@@ -19,7 +19,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getPortalStatePath } from '../runtime/paths.js';
-import { readModelRouting } from './model-routing.js';
+import { modelTierOf, readModelRouting, tierRank } from './model-routing.js';
 
 /**
  * @typedef {object} RateLimitReport
@@ -204,41 +204,79 @@ export function availabilityRefusal(provider, { policy = readModelRouting(), env
 }
 
 /**
- * Compare the models a run used with its route: the main thread must run the route's model; native
- * sub-agents and the helper may run only their policy model.
+ * The verdict on one model a run reported: `expected` (the route's model, or the policy's sub-agent and
+ * helper model), an allowed `deviation` (the policy's `observedModel`: by default a known model of the
+ * provider at or below the route's tier; `deviations: 'none'` allows none; `allowedModels` lists more), or
+ * `unauthorized` (a higher or premium tier, an unknown model, another provider's model).
  *
- * @param {{model?: string|null}} route
+ * @param {string} model
+ * @param {object} context
+ * @param {{model?: string|null, tier?: string|null, provider?: string|null}} context.route
+ * @param {string|null} [context.subagentModel]
+ * @param {import('./model-routing.js').ModelRoutingPolicy} context.policy
+ * @returns {'expected'|'deviation'|'unauthorized'}
+ */
+export function observedModelVerdict(model, { route, subagentModel = null, policy }) {
+  let matches = id => Boolean(id) && (model === id || model.startsWith(`${id}-`));
+  if (matches(route?.model) || matches(subagentModel)) return 'expected';
+  let rule = policy.observedModel ?? {};
+  if ((rule.allowedModels ?? []).some(matches)) return 'deviation';
+  if (rule.deviations === 'none') return 'unauthorized';
+  let provider = route?.provider ?? 'claude';
+  let tier = modelTierOf(provider, model, policy);
+  let ceiling = route?.tier ?? policy.maxTier;
+  if (!tier || tier === 'premium' || tierRank(tier) > tierRank(ceiling)) return 'unauthorized';
+  return 'deviation';
+}
+
+/**
+ * Compare the models a run used with its route: requested against actual, each other model judged by
+ * `observedModelVerdict`. An unauthorized model stops the run; a deviation takes the policy's action.
+ *
+ * @param {{model?: string|null, tier?: string|null, provider?: string|null}} route
  * @param {RunObservation|null} observation
  * @param {{model?: string}|null} [subagents] the run guard's sub-agent policy
- * @returns {{checked: boolean, expected: string|null, mainModels: string[], models: string[], unexpected: string[], mismatch: boolean}}
+ * @param {import('./model-routing.js').ModelRoutingPolicy} [policy]
+ * @returns {{checked: boolean, expected: string|null, requested: string|null, actual: string[], mainModels: string[], models: string[], unexpected: string[], deviations: string[], unauthorized: string[], mismatch: boolean}}
  */
-export function observedRouteCheck(route, observation, subagents = null) {
+export function observedRouteCheck(route, observation, subagents = null, policy = readModelRouting()) {
   let expected = route?.model ?? null;
   let mainModels = observation?.mainModels ?? [];
   let models = observation?.models ?? [];
+  let base = {
+    expected,
+    requested: expected,
+    actual: models,
+    mainModels,
+    models,
+  };
   if (!expected || !models.length) {
     return {
       checked: false,
-      expected,
-      mainModels,
-      models,
+      ...base,
       unexpected: [],
+      deviations: [],
+      unauthorized: [],
       mismatch: false,
     };
   }
-  let matches = (model, allowed) => allowed.some(id => id && (model === id || model.startsWith(`${id}-`)));
-  let allowed = [expected, subagents?.model ?? null];
-  let unexpected = [
-    ...mainModels.filter(model => !matches(model, [expected])),
-    ...models.filter(model => !matches(model, allowed)),
-  ];
-  unexpected = [...new Set(unexpected)];
+  let context = {
+    route,
+    subagentModel: subagents?.model ?? null,
+    policy,
+  };
+  let unexpected = [...new Set([
+    // The main thread runs the route's model; the sub-agent model there is a deviation like any other.
+    ...mainModels.filter(model => observedModelVerdict(model, { ...context, subagentModel: null }) !== 'expected'),
+    ...models.filter(model => observedModelVerdict(model, context) !== 'expected'),
+  ])];
+  let unauthorized = unexpected.filter(model => observedModelVerdict(model, context) === 'unauthorized');
   return {
     checked: true,
-    expected,
-    mainModels,
-    models,
+    ...base,
     unexpected,
+    deviations: unexpected.filter(model => !unauthorized.includes(model)),
+    unauthorized,
     mismatch: unexpected.length > 0,
   };
 }

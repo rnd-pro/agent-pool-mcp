@@ -191,20 +191,22 @@ export function consultationAnswer(taskId, parentId) {
 }
 
 /**
- * The answer once the peer settles, or its running state past its hard limit and the wait margin.
+ * The answer once the peer settles, or its running state past its hard limit and the wait margin. The
+ * limit counts from the start of the run: a wait for capacity before it is not part of it.
  *
  * @param {Promise<unknown>} settled
+ * @param {Promise<boolean>} admitted resolves when the run may start (false: it never starts)
  * @param {string} taskId
  * @param {string|null} parentId
  * @param {number} hardSeconds
  * @returns {Promise<object>}
  */
-function awaitVerdict(settled, taskId, parentId, hardSeconds) {
+export function awaitVerdict(settled, admitted, taskId, parentId, hardSeconds) {
   let timer;
-  let deadline = new Promise((resolve) => {
+  let deadline = admitted.then(() => new Promise((resolve) => {
     timer = setTimeout(resolve, (hardSeconds + WAIT_MARGIN_SECONDS) * 1000);
     timer.unref?.();
-  });
+  }));
   return Promise.race([settled, deadline]).then(() => {
     clearTimeout(timer);
     return consultationAnswer(taskId, parentId);
@@ -332,7 +334,8 @@ export async function consultPeer(args, defaultCwd) {
     admissionId: taskId,
   });
 
-  const settled = startWhenAdmitted(taskId, admission, evaluate)
+  const admitted = startWhenAdmitted(taskId, admission, evaluate);
+  const settled = admitted
     .then(async (started) => {
       if (!started) return;
       const preflight = preflightAttempt({
@@ -360,6 +363,7 @@ export async function consultPeer(args, defaultCwd) {
         approvalMode: 'plan',
         timeout,
         hardTimeoutSeconds: limits.hardSeconds,
+        route: route.routing,
         taskId,
       });
       const routeCheck = checkAttemptRoute(result, route.routing, runGuard);
@@ -372,7 +376,7 @@ export async function consultPeer(args, defaultCwd) {
     })
     .catch((err) => failTask(taskId, err.message));
 
-  if (args.wait === true) return awaitVerdict(settled, taskId, parentId, limits.hardSeconds);
+  if (args.wait === true) return awaitVerdict(settled, admitted.catch(() => false), taskId, parentId, limits.hardSeconds);
 
   const waitInfo = admission.admitted ? '' : `\n\nWaiting for capacity, starts automatically: ${admission.message}`;
   return {

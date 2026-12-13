@@ -29,6 +29,7 @@ import { admitStep, redeemStepSlot, releaseStepSlot } from './step-capacity.js';
 import { evaluateHostAdmission } from '../runner/host-admission.js';
 import { resolveExecutionRoute } from '../runner/execution-route.js';
 import { availabilityRefusal } from '../runner/provider-availability.js';
+import { claudeStepControls } from './step-controls.js';
 import { defaultProvider, isProviderEnabled } from '../runner/provider-policy.js';
 
 const ACTIVE_POLL_INTERVAL_MS = 3_000;
@@ -313,27 +314,33 @@ function executeSchedule(schedule) {
     // Skills are pre-provisioned, just pass as part of prompt
     prompt = `Activate skill "${schedule.skill}" first.\n\n${prompt}`;
   }
-  const args = buildCliArgs(provider, prompt, {
+  const claude = claudeStepControls(provider, 'schedule', route.routing);
+  const args = [...buildCliArgs(provider, prompt, {
     approvalMode: schedule.approvalMode || 'yolo',
     model: route.model,
     reasoningEffort: schedule.reasoningEffort ?? schedule.reasoning_effort,
     serviceTier: schedule.serviceTier ?? schedule.service_tier,
-  });
+  }), ...(claude?.args ?? [])];
 
   const child = spawn(binary, args, {
     cwd: schedule.cwd || cwd,
-    env: createProviderEnv(provider, { ...process.env, TERM: 'dumb', CI: '1' }),
+    env: createProviderEnv(provider, { ...process.env, TERM: 'dumb', CI: '1', ...(claude?.env ?? {}) }),
     stdio: ['pipe', 'pipe', 'pipe'],
     detached: true,
   });
+  claude?.attach(child);
 
   let stdout = '';
   let stderr = '';
-  child.stdout.on('data', (d) => { stdout += d.toString(); });
+  child.stdout.on('data', (d) => {
+    stdout += d.toString();
+    claude?.feed(d);
+  });
   child.stderr.on('data', (d) => { stderr += d.toString(); });
 
   child.on('close', (code) => {
     const { events, response } = extractResponse(provider, stdout);
+    const check = claude?.finish(events) ?? null;
 
     const result = {
       scheduleId: schedule.id,
@@ -346,7 +353,8 @@ function executeSchedule(schedule) {
       completedAt: new Date().toISOString(),
       exitCode: code,
       response: response.substring(0, 5000),
-      error: code === 0 ? null : boundedProcessError(stderr, code),
+      error: check?.failed ? check.error : code === 0 ? null : boundedProcessError(stderr, code),
+      ...(check ? { routeCheck: check.routeCheck } : {}),
       totalEvents: events.length,
     };
 
@@ -611,12 +619,14 @@ function spawnStep(stepDef, run, runId, bounceReason) {
       // Skills can be active via prompt injection, as we do for scheduled tasks
       prompt = `Activate skill "${skill}" first.\n\n${prompt}`;
     }
-    const args = route ? buildCliArgs(provider, prompt, {
+    // A remote runner has no local hook or watch: only local steps get them.
+    const claude = stepDef.type === 'execution_node' || isRemote ? null : claudeStepControls(provider, 'pipeline', route?.routing ?? null);
+    const args = route ? [...buildCliArgs(provider, prompt, {
       approvalMode: stepDef.approvalMode || 'yolo',
       model,
       reasoningEffort,
       serviceTier,
-    }) : [];
+    }), ...(claude?.args ?? [])] : [];
     if (provider === 'antigravity' && (policy || groupConfig.include_dirs?.length > 0)) {
       const notes = [];
       if (policy) notes.push(`Policy file requested by scheduler: ${policy}`);
@@ -655,6 +665,7 @@ function spawnStep(stepDef, run, runId, bounceReason) {
           TERM: 'dumb',
           CI: '1',
           AGENT_POOL_DEPTH: String(currentDepth + 1),
+          ...(claude?.env ?? {}),
         }),
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: true,
@@ -663,16 +674,28 @@ function spawnStep(stepDef, run, runId, bounceReason) {
     }
 
     const child = spawn(spawnCmd, spawnArgs, spawnOpts);
+    claude?.attach(child);
     let stderr = '';
-    child.stdout.on('data', () => {});
+    let stdout = '';
+    child.stdout.on('data', (chunk) => {
+      if (!claude) return;
+      stdout += chunk.toString();
+      claude.feed(chunk);
+    });
     child.stderr.on('data', chunk => {
       if (stderr.length < 4000) stderr += chunk.toString();
     });
 
     child.on('close', (code) => {
+      const check = claude?.finish(extractResponse(provider, stdout).events) ?? null;
       // Update step exit code in in-memory state directly (same process)
       const currentRun = runCache.get(runId);
-      if (currentRun?.steps[stepDef.name]) {
+      if (currentRun?.steps[stepDef.name] && check) currentRun.steps[stepDef.name].routeCheck = check.routeCheck;
+      if (currentRun?.steps[stepDef.name] && check?.failed) {
+        currentRun.steps[stepDef.name].exitCode = code || 1;
+        currentRun.steps[stepDef.name].error = check.error;
+        persistRun(runId, currentRun);
+      } else if (currentRun?.steps[stepDef.name]) {
         if (code !== 0) {
           currentRun.steps[stepDef.name].exitCode = code;
           currentRun.steps[stepDef.name].error = boundedProcessError(stderr, code);

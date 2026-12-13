@@ -48,47 +48,65 @@ export function preflightAttempt({ route, approvalMode = null, authorization = n
 }
 
 /**
- * Compare an attempt's reported models with its route and apply the policy's `observedModel` action.
- * The check is stored on the result's stats (`routeCheck`); a login violation the runner stopped the
- * run for is an error of the attempt.
+ * Compare an attempt's reported models with its route and apply the policy's `observedModel` rule. The
+ * check is stored on the result's stats (`routeCheck`: requested and actual models, deviations and
+ * unauthorized models, the action taken). An unauthorized model stopped the run already (model-watch.js)
+ * and fails the attempt without a fallback (`stop`); an allowed deviation takes `onMismatch`. A login
+ * violation the runner stopped the run for is an error of the attempt.
  *
  * @param {object|null} result runner result
  * @param {object} route
  * @param {{subagents?: {model?: string}|null}|null} [runGuard]
  * @param {import('./model-routing.js').ModelRoutingPolicy} [policy]
- * @returns {{mismatch: boolean, fail: boolean, message: string|null}}
+ * @returns {{mismatch: boolean, fail: boolean, stop: boolean, message: string|null}}
  */
 export function checkAttemptRoute(result, route, runGuard = null, policy = readModelRouting()) {
   if (!result) {
     return {
       mismatch: false,
       fail: false,
+      stop: false,
       message: null,
     };
   }
-  if (result.routeViolation) {
-    result.errors = [result.routeViolation.message, ...(result.errors ?? [])];
+  let stopped = result.routeViolation ?? null;
+  if (stopped) {
+    result.errors = [stopped.message, ...(result.errors ?? [])];
   }
-  let check = observedRouteCheck(route, result.stats?.observed ?? null, runGuard?.subagents ?? null);
-  let action = check.mismatch ? policy.observedModel.onMismatch : null;
-  if (result.stats) {
-    result.stats.routeCheck = {
-      ...check,
-      action,
-    };
-  }
-  if (!check.mismatch) {
+  let check = observedRouteCheck(route, result.stats?.observed ?? null, runGuard?.subagents ?? null, policy);
+  let unauthorized = check.unauthorized.length > 0 || stopped?.reason === 'model_unauthorized';
+  let action = unauthorized ? 'stop' : check.mismatch ? policy.observedModel.onMismatch : null;
+  let stoppedModel = stopped?.reason === 'model_unauthorized' ? stopped.model : null;
+  let routeCheck = {
+    ...check,
+    ...(stoppedModel ? {
+      checked: true,
+      actual: [...new Set([...check.actual, stoppedModel])],
+      unexpected: [...new Set([...check.unexpected, stoppedModel])],
+      unauthorized: [...new Set([...check.unauthorized, stoppedModel])],
+      mismatch: true,
+    } : {}),
+    action,
+  };
+  // A run stopped before its result event has no stats; the check stays on the result.
+  if (result.stats) result.stats.routeCheck = routeCheck;
+  result.routeCheck = routeCheck;
+  if (!check.mismatch && !unauthorized) {
     return {
       mismatch: false,
       fail: false,
+      stop: false,
       message: null,
     };
   }
-  let message = `Route mismatch: the run used ${check.unexpected.join(', ')} where the route allows ${route.model}${runGuard?.subagents?.model ? ` (sub-agents ${runGuard.subagents.model})` : ''}.`;
-  if (action === 'fail') result.errors = [message, ...(result.errors ?? [])];
+  let message = unauthorized
+    ? `Unauthorized model: the run used ${routeCheck.unauthorized.join(', ')} where the route requested ${route.model}; it was stopped and is not retried on another profile.`
+    : `Route mismatch: the run used ${check.deviations.join(', ')} where the route requested ${route.model}${runGuard?.subagents?.model ? ` (sub-agents ${runGuard.subagents.model})` : ''}; an allowed deviation (${action}).`;
+  if (action === 'fail' || (unauthorized && stopped?.reason !== 'model_unauthorized')) result.errors = [message, ...(result.errors ?? [])];
   return {
     mismatch: true,
-    fail: action === 'fail',
+    fail: action === 'fail' || unauthorized,
+    stop: unauthorized,
     message,
   };
 }
