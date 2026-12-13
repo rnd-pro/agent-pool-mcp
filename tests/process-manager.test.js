@@ -50,6 +50,23 @@ Pages wired down:                              20.
     assert.equal(capacity.reason, 'memory');
   });
 
+  it('shrinks the parallel limit with the host load instead of admitting any number below the gate', () => {
+    const limitAt = (loadRatio1m) => calculateCapacity({
+      cpuCount: 14,
+      loadRatio1m,
+      availableMemoryBytes: 64 * 1024 * 1024 * 1024,
+      external: 0,
+      trackedChildren: 0,
+      runningTaskCount: 0,
+      estimatedNewTaskBytes: 512 * 1024 * 1024,
+      memoryReserveBytes: 512 * 1024 * 1024,
+    }).recommendedMaxParallelTasks;
+    assert.equal(limitAt(0.5), 7);
+    assert.equal(limitAt(1), 7);
+    assert.equal(limitAt(1.25), 3);
+    assert.equal(limitAt(1.4), 1);
+  });
+
   it('reports no new task capacity when memory is below the per-task estimate', () => {
     const capacity = calculateCapacity({
       cpuCount: 8,

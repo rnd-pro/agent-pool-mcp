@@ -7,7 +7,10 @@
 
 import { randomUUID } from 'node:crypto';
 import { runAntigravityStreaming } from '../runner/antigravity-runner.js';
-import { createTask, completeTask, failTask } from './results.js';
+import { createTask, completeTask, failTask, countStartedTasks } from './results.js';
+import { loadConfig } from '../runner/config.js';
+import { evaluateHostAdmission } from '../runner/host-admission.js';
+import { startWhenAdmitted } from './task-admission.js';
 
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
@@ -92,23 +95,36 @@ export function consultPeer(args, defaultCwd) {
 
   const prompt = parts.join('\n');
 
+  // The same host admission as delegate_task: a peer run waits for capacity instead of starting on a
+  // constrained host (or failing).
+  const evaluate = () => evaluateHostAdmission({
+    runningTaskCount: countStartedTasks(),
+    maxConcurrent: loadConfig().limits.maxConcurrent,
+    provider: 'antigravity',
+  });
+  const admission = evaluate();
   createTask(taskId, `[peer-review] ${preview(args.proposal, 100)}`, 'Peer is reviewing your proposal. Continue with other work while waiting.', 'plan');
 
-  runAntigravityStreaming({
-    prompt,
-    cwd: args.cwd ?? defaultCwd,
-    model: args.model,
-    approvalMode: 'plan',
-    timeout: 0, // no timeout — runs until completion
-    taskId,
-  })
-    .then((result) => completeTask(taskId, result))
+  startWhenAdmitted(taskId, admission, evaluate)
+    .then(async (started) => {
+      if (!started) return;
+      const result = await runAntigravityStreaming({
+        prompt,
+        cwd: args.cwd ?? defaultCwd,
+        model: args.model,
+        approvalMode: 'plan',
+        timeout: 0, // no timeout — runs until completion
+        taskId,
+      });
+      completeTask(taskId, result);
+    })
     .catch((err) => failTask(taskId, err.message));
 
+  const waitInfo = admission.admitted ? '' : `\n\nWaiting for capacity, starts automatically: ${admission.message}`;
   return {
     content: [{
       type: 'text',
-      text: `🤝 Peer consultation started.\n\n- **Task ID**: \`${taskId}\`\n- **Proposal**: ${preview(args.proposal, 120)}...\n\nUse \`get_task_result\` with this task_id to check the verdict.`,
+      text: `🤝 Peer consultation ${admission.admitted ? 'started' : 'accepted'}.\n\n- **Task ID**: \`${taskId}\`\n- **Proposal**: ${preview(args.proposal, 120)}...${waitInfo}\n\nUse \`get_task_result\` with this task_id to check the verdict.`,
     }],
   };
 }

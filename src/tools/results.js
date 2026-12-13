@@ -253,6 +253,35 @@ export function pushTaskStderr(taskId, chunk) {
 }
 
 /**
+ * Mark a task as waiting for host admission (not started), or clear the mark when it starts.
+ *
+ * @param {string} taskId
+ * @param {{reason: string, message: string}|null} refusal
+ */
+export function setTaskWaiting(taskId, refusal) {
+  const entry = taskStore.get(taskId);
+  if (!entry) return;
+  entry.waitingFor = refusal ? {
+    reason: refusal.reason,
+    message: refusal.message,
+    since: entry.waitingFor?.since ?? Date.now(),
+  } : null;
+}
+
+/**
+ * Tasks that hold or will soon hold an agent process: running and not waiting for admission.
+ *
+ * @returns {number}
+ */
+export function countStartedTasks() {
+  let count = 0;
+  for (const entry of taskStore.values()) {
+    if (entry.status === 'running' && !entry.waitingFor) count += 1;
+  }
+  return count;
+}
+
+/**
  * Associate a PID with a task (called after spawn).
  *
  * @param {string} taskId
@@ -601,6 +630,7 @@ function buildTaskList() {
       resourceConfigSha256: entry.resourceConfigSha256,
       sessionId: entry.sessionId,
       resourceGroup: entry.resourceGroup,
+      waitingFor: entry.waitingFor ?? null,
       error: entry.error,
       trackedChildren: children.map((c) => ({
         pid: c.pid,

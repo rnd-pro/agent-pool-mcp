@@ -35,6 +35,13 @@ const DELEGATE_CONTEXT_PROPERTIES = {
   },
 };
 
+const DELEGATE_ADMISSION_PROPERTY = {
+  wait_for_capacity: {
+    type: 'boolean',
+    description: 'When the host cannot start another agent now (provider cooldown, concurrency limit, CPU, memory or agent limit): true (default) returns the task id at once and the task starts automatically when capacity frees, without polling; false returns a structured "not started" refusal (structuredContent.admission) for callers that keep their own queue.',
+  },
+};
+
 const PROVIDER_REASONING_EFFORT_PROPERTY = {
   reasoningEffort: {
     type: 'string',
@@ -147,6 +154,7 @@ export function getToolDefinitions(ctx = {}) {
         resource_group: { type: 'string', description: 'Existing resource group from local portal configuration. Overrides the agent frontmatter resource_group.' },
         system_prompt: { type: 'string', description: 'Pre-resolved system prompt to prepend to the task. Overrides agent_slug resolution. Used by portal for portal-level agent injection.' },
         ...DELEGATE_CONTEXT_PROPERTIES,
+        ...DELEGATE_ADMISSION_PROPERTY,
         parent_chat_id: { type: 'string', description: 'The parent chat or task ID that initiated this delegation. Used for hierarchy. Optional.' },
         chat_id: { type: 'string', description: 'Chat ID to bind this task to in the UI. Optional.' },
       },
@@ -184,6 +192,7 @@ export function getToolDefinitions(ctx = {}) {
         resource_group: { type: 'string', description: 'Existing resource group from local portal configuration. Overrides the agent frontmatter resource_group.' },
         system_prompt: { type: 'string', description: 'Pre-resolved system prompt to prepend to the task. Overrides agent_slug resolution.' },
         ...DELEGATE_CONTEXT_PROPERTIES,
+        ...DELEGATE_ADMISSION_PROPERTY,
         parent_chat_id: { type: 'string', description: 'The parent chat or task ID that initiated this delegation. Used for hierarchy. Optional.' },
         chat_id: { type: 'string', description: 'The chat ID created for this task via create_chat. Optional.' },
       },
@@ -642,6 +651,7 @@ export function getToolDefinitions(ctx = {}) {
         include_dirs: { type: 'array', items: { type: 'string' }, description: 'Scope directories override for child tasks. Default: group include_dirs.' },
         allowed_tools: { type: 'array', items: { type: 'string' }, description: 'Provider tool allowlist override for compatible runners.' },
         ...DELEGATE_CONTEXT_PROPERTIES,
+        ...DELEGATE_ADMISSION_PROPERTY,
         on_wait_hint: { type: 'string', description: 'Optional wait hint shown while the task runs.' },
         count: { type: 'number', description: 'Number of agents to spawn. Default: 1.' },
         cwd: { type: 'string', description: 'Working directory. Defaults to current working directory.' },

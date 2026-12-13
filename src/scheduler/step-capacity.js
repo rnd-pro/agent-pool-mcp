@@ -59,10 +59,29 @@ export function resolveStepLimit(stepDef, run, getGroup, cwd) {
  * @param {string} args.runId
  * @param {(cwd: string, name: string) => (object|null)} args.getGroup
  * @param {string} args.cwd
- * @returns {{ admitted: boolean, admissionId: string|null, group: string|null, reason?: string }}
+ * @param {() => {admitted: boolean, reason?: string, message?: string}} [args.hostAdmission] the host
+ *   admission check (src/runner/host-admission.js); a refusal defers the step like a full group
+ * @returns {{ admitted: boolean, admissionId: string|null, group: string|null, reason?: string, message?: string }}
  */
-export function admitStep(ledger, { stepDef, run, runId, getGroup, cwd }) {
+export function admitStep(ledger, {
+  stepDef,
+  run,
+  runId,
+  getGroup,
+  cwd,
+  hostAdmission,
+}) {
   const { group, limit } = resolveStepLimit(stepDef, run, getGroup, cwd);
+  const host = hostAdmission?.();
+  if (host && !host.admitted) {
+    return {
+      admitted: false,
+      admissionId: null,
+      group,
+      reason: host.reason,
+      message: host.message,
+    };
+  }
   if (!limit) {
     return { admitted: true, admissionId: null, group };
   }

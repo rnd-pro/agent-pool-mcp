@@ -19,6 +19,9 @@ const DEFAULT_KILL_GRACE_MS = 500;
 const MIB = 1024 * 1024;
 const DEFAULT_ESTIMATED_TASK_MEMORY_BYTES = 512 * MIB;
 const DEFAULT_MEMORY_RESERVE_BYTES = 512 * MIB;
+/** 1-minute load per CPU from which new tasks are throttled, and from which none start. */
+export const BUSY_LOAD_RATIO = 1;
+export const CONSTRAINED_LOAD_RATIO = 1.5;
 
 /**
  * Register a spawned child process for tracking.
@@ -172,13 +175,17 @@ export function countAgentProcesses(table, agentPath, { exclude = [] } = {}) {
  * Get system-wide Antigravity process load.
  * Counts all `agy` processes on the system, separating ours from external.
  *
+ * @param {{runningTaskCount?: number, scanAgents?: boolean}} [options]
  * @returns {{total: number, ours: number, external: number, warning: string|null, cpu: object, memory: object, capacity: object}}
  */
 export function getSystemLoad(options = {}) {
   let total = 0;
   let notOurs = 0;
   try {
-    const antigravityPath = execSync('which agy 2>/dev/null || true', { encoding: 'utf-8' }).trim();
+    // scanAgents: false skips the process-table scan (admission checks only need CPU and memory).
+    const antigravityPath = options.scanAgents === false
+      ? ''
+      : execSync('which agy 2>/dev/null || true', { encoding: 'utf-8' }).trim();
     if (antigravityPath) {
       const table = execFileSync('ps', ['-axo', 'pid=,args='], { encoding: 'utf-8' });
       total = countAgentProcesses(table, antigravityPath, { exclude: [process.pid] });
@@ -264,6 +271,9 @@ export function getSystemLoad(options = {}) {
  * Calculate host capacity for new agent tasks.
  * `recommendedMaxParallelTasks` is total safe parallelism including already
  * running tracked children; already-started children do not consume memory twice.
+ * It is half the CPUs on an idle host and shrinks linearly to 1 while the load per
+ * CPU rises from BUSY_LOAD_RATIO to CONSTRAINED_LOAD_RATIO, so a host held busy by
+ * other work admits fewer agents instead of any number.
  *
  * @param {object} input
  * @param {number} input.cpuCount
@@ -278,7 +288,12 @@ export function getSystemLoad(options = {}) {
  */
 export function calculateCapacity(input) {
   const cpuCount = Math.max(1, nonNegativeInteger(input.cpuCount, 1));
-  const cpuParallelLimit = Math.max(1, Math.floor(cpuCount / 2));
+  const loadRatio = Number.isFinite(input.loadRatio1m) ? input.loadRatio1m : 0;
+  const idleParallelLimit = Math.max(1, Math.floor(cpuCount / 2));
+  const loadHeadroom = (CONSTRAINED_LOAD_RATIO - loadRatio) / (CONSTRAINED_LOAD_RATIO - BUSY_LOAD_RATIO);
+  const cpuParallelLimit = loadRatio < BUSY_LOAD_RATIO
+    ? idleParallelLimit
+    : Math.max(1, Math.floor(idleParallelLimit * Math.min(1, Math.max(0, loadHeadroom))));
   const availableMemoryBytes = Math.max(0, nonNegativeInteger(input.availableMemoryBytes, 0));
   const estimatedNewTaskBytes = Math.max(1, nonNegativeInteger(input.estimatedNewTaskBytes, DEFAULT_ESTIMATED_TASK_MEMORY_BYTES));
   const memoryReserveBytes = Math.max(0, nonNegativeInteger(input.memoryReserveBytes, DEFAULT_MEMORY_RESERVE_BYTES));
@@ -297,10 +312,10 @@ export function calculateCapacity(input) {
   if (estimatedAdditionalTaskSlots < 1) {
     state = 'constrained';
     reason = 'memory';
-  } else if (input.loadRatio1m >= 1.5) {
+  } else if (loadRatio >= CONSTRAINED_LOAD_RATIO) {
     state = 'constrained';
     reason = 'cpu';
-  } else if (input.loadRatio1m >= 1 || input.external > 0) {
+  } else if (loadRatio >= BUSY_LOAD_RATIO || input.external > 0) {
     state = 'busy';
     reason = input.external > 0 ? 'external_agents' : 'cpu';
   }

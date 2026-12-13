@@ -9,6 +9,9 @@ delegate_task({ resource_group: "implementation", prompt: "Add JSDoc to all func
 // Returns: { task_id: "abc-123" }
 // Check: get_task_result({ task_id: "abc-123" })
 
+## Capacity
+Every agent start passes one host admission (`src/runner/host-admission.js`): the provider's 429 cooldown, `limits.maxConcurrent`, host memory and CPU (1-minute load per CPU from 1.5 refuses), and an agent limit derived from the load (half the CPUs on an idle host, down to 1 as the load per CPU rises from 1.0 to 1.5). A refused start is a wait, not a failure: `delegate_task` still returns the task id and the task starts by itself when the host admits it (its events say why it waits). Callers that keep their own queue pass `wait_for_capacity: false` (or a board `admission_id`) and get `structuredContent.admission` with `reason` and, for a cooldown, `until`. `consult_peer`, pipeline steps and scheduled runs wait the same way. `AGENT_POOL_ADMISSION=off` disables the host checks.
+
 ## Pipelines
 Create multi-step pipelines with `create_pipeline`. Run them with `run_pipeline`. Steps are executed sequentially.
 

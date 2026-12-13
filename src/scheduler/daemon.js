@@ -26,6 +26,7 @@ import { boundedProcessError } from '../runner/process-error.js';
 import { getProjectStatePath, getTeamMemoryPath } from '../runtime/paths.js';
 import { getSlotLedger } from '../runner/slot-ledger.js';
 import { admitStep, redeemStepSlot, releaseStepSlot } from './step-capacity.js';
+import { evaluateHostAdmission } from '../runner/host-admission.js';
 
 const ACTIVE_POLL_INTERVAL_MS = 3_000;
 const POLL_INTERVAL_MS = 30_000;
@@ -286,7 +287,10 @@ function executeSchedule(schedule) {
         error: error.message,
       }, null, 2));
     } catch { /* ignore write errors */ }
-    updateSchedule(schedule.id, { lastRun: new Date().toISOString() });
+    updateSchedule(schedule.id, {
+      lastRun: new Date().toISOString(),
+      deferredSince: null,
+    });
     console.error(`[scheduler] Refused: ${schedule.id}: ${error.message}`);
     return;
   }
@@ -341,7 +345,10 @@ function executeSchedule(schedule) {
   child.stdin.end();
   child.unref();
 
-  updateSchedule(schedule.id, { lastRun: new Date().toISOString() });
+  updateSchedule(schedule.id, {
+    lastRun: new Date().toISOString(),
+    deferredSince: null,
+  });
   console.error(`[scheduler] Started: ${schedule.id} → ${provider} pid ${child.pid}`);
 }
 
@@ -675,6 +682,35 @@ function isAlive(pid) {
  * Uses in-memory cache for state; persists to disk on changes.
  * @returns {boolean} true if any pipeline is actively running
  */
+/** Agent processes this daemon runs now: the running pipeline steps (one per parallel pid). */
+function runningStepCount() {
+  let count = 0;
+  for (const run of runCache.values()) {
+    if (run.status !== 'running') continue;
+    for (const step of Object.values(run.steps ?? {})) {
+      if (step.status === 'running') count += Math.max(1, step.pids?.length ?? 0);
+    }
+  }
+  return count;
+}
+
+/**
+ * The shared host admission for a daemon spawn; a refusal defers the spawn to a later tick.
+ *
+ * @param {string} [provider]
+ */
+function hostAdmission(provider) {
+  return evaluateHostAdmission({
+    runningTaskCount: runningStepCount(),
+    provider: provider || DEFAULT_PROVIDER,
+  });
+}
+
+function logStepDeferred(stepDef, admission, runId) {
+  const why = admission.message ?? `group at capacity (group: ${admission.group})`;
+  console.error(`[pipeline] step deferred (step "${stepDef.name}", run: ${runId}): ${why}`);
+}
+
 function tickPipelines() {
   // Pick up new runs added to disk since last tick (e.g., from runPipeline)
   const runStateDir = runsDir();
@@ -740,9 +776,16 @@ function tickPipelines() {
 
       // ── Handle bounce_pending: re-run the step ──
       if (step.status === 'bounce_pending') {
-        const admission = admitStep(getSlotLedger(), { stepDef, run, runId, getGroup, cwd });
+        const admission = admitStep(getSlotLedger(), {
+          stepDef,
+          run,
+          runId,
+          getGroup,
+          cwd,
+          hostAdmission: () => hostAdmission(stepDef.provider),
+        });
         if (!admission.admitted) {
-          console.error(`[pipeline] step deferred: group at capacity (step "${stepDef.name}", group: ${admission.group}, run: ${runId})`);
+          logStepDeferred(stepDef, admission, runId);
           continue;
         }
         step.status = 'running';
@@ -867,9 +910,16 @@ function tickPipelines() {
         }
 
         if (shouldStart && run.status === 'running') {
-          const admission = admitStep(getSlotLedger(), { stepDef, run, runId, getGroup, cwd });
+          const admission = admitStep(getSlotLedger(), {
+            stepDef,
+            run,
+            runId,
+            getGroup,
+            cwd,
+            hostAdmission: () => hostAdmission(stepDef.provider),
+          });
           if (!admission.admitted) {
-            console.error(`[pipeline] step deferred: group at capacity (step "${stepDef.name}", group: ${admission.group}, run: ${runId})`);
+            logStepDeferred(stepDef, admission, runId);
             continue;
           }
           step.status = 'running';
@@ -889,9 +939,16 @@ function tickPipelines() {
       if (step.status === 'waiting_bounce') {
         const depStepName = stepDef.trigger?.step;
         if (depStepName && run.steps[depStepName]?.status === 'success') {
-          const admission = admitStep(getSlotLedger(), { stepDef, run, runId, getGroup, cwd });
+          const admission = admitStep(getSlotLedger(), {
+            stepDef,
+            run,
+            runId,
+            getGroup,
+            cwd,
+            hostAdmission: () => hostAdmission(stepDef.provider),
+          });
           if (!admission.admitted) {
-            console.error(`[pipeline] step deferred: group at capacity (step "${stepDef.name}", group: ${admission.group}, run: ${runId})`);
+            logStepDeferred(stepDef, admission, runId);
             continue;
           }
           step.status = 'running';
@@ -954,6 +1011,21 @@ function tick() {
   for (const schedule of schedules) {
     if (!schedule.cron || !schedule.prompt) continue;
 
+    // A run deferred for host capacity starts once the host admits it (one deferred run at most).
+    if (schedule.deferredSince) {
+      const admission = hostAdmission(schedule.provider);
+      if (!admission.admitted) continue;
+      const deferredLock = join(cwd, '.agent', 'locks', `${schedule.id}_deferred_${Date.parse(schedule.deferredSince)}.lock`);
+      try {
+        mkdirSync(dirname(deferredLock), { recursive: true });
+        writeFileSync(deferredLock, String(process.pid), { flag: 'wx' });
+      } catch {
+        continue; // Another daemon started it
+      }
+      executeSchedule(schedule);
+      continue;
+    }
+
     // Check if cron matches current minute
     if (!matchesCron(schedule.cron, now)) continue;
 
@@ -978,6 +1050,15 @@ function tick() {
       continue; // Another daemon got the lock
     }
 
+    const admission = hostAdmission(schedule.provider);
+    if (!admission.admitted) {
+      updateSchedule(schedule.id, {
+        lastRun: now.toISOString(),
+        deferredSince: now.toISOString(),
+      });
+      console.error(`[scheduler] Deferred: ${schedule.id}: ${admission.message}`);
+      continue;
+    }
     executeSchedule(schedule);
   }
 

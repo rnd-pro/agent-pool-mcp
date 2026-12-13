@@ -27,7 +27,9 @@ import { getSystemLoad, getRateLimitCooldown, recordRateLimitFromResult } from '
 import { VALID_PROVIDERS, isValidProvider, unknownProviderMessage } from './runner/provider-registry.js';
 import { getSlotLedger } from './runner/slot-ledger.js';
 import { getTaskSecretStore } from './runner/task-secret-store.js';
-import { createTask, completeTask, failTask, formatTaskResult, getActiveTasks, listAllTasks, listTaskState, cancelTask, finishTask, setNotifyCallback, pushTaskEvent } from './tools/results.js';
+import { createTask, completeTask, failTask, formatTaskResult, getActiveTasks, listTaskState, cancelTask, finishTask, setNotifyCallback, pushTaskEvent, countStartedTasks } from './tools/results.js';
+import { evaluateHostAdmission, admissionRefusalResult } from './runner/host-admission.js';
+import { startWhenAdmitted } from './tools/task-admission.js';
 import { listSkills, getSkillContent, createSkill, deleteSkill, provisionSkill } from './tools/skills.js';
 import { consultPeer } from './tools/consult.js';
 import { addSchedule, listSchedules, removeSchedule, getScheduledResults, getDaemonStatus } from './scheduler/scheduler.js';
@@ -813,20 +815,6 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     };
   }
 
-  // Pre-dispatch guard: honour an active 429/rate-limit cooldown of the named
-  // provider. Group profiles are checked per attempt (a cooling provider falls
-  // back to the next profile).
-  const cooldown = args.provider ? getRateLimitCooldown(args.provider) : { active: false };
-  if (cooldown.active) {
-    return {
-      content: [{
-        type: 'text',
-        text: `⏸️ Provider ${cooldown.provider === '*' ? 'cooldown' : `"${cooldown.provider}" cooldown`} active until ${new Date(cooldown.until).toISOString()} after a 429/rate-limit response. Task not started.`,
-      }],
-      isError: true,
-    };
-  }
-
   const taskId = randomUUID();
   const scope = resolveWorkspaceDirs(config, args.cwd ?? defaultCwd, args.include_dirs);
   if (scope.error) {
@@ -844,28 +832,20 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     };
   }
 
-  // Concurrency limit
-  const activeCount = listAllTasks().filter(t => t.status === 'running').length;
-  if (config.limits.maxConcurrent > 0 && activeCount >= config.limits.maxConcurrent) {
-    return {
-      content: [{ type: 'text', text: `⚠️ Concurrency limit reached (${activeCount}/${config.limits.maxConcurrent} active tasks). Wait for existing tasks to complete or cancel them first.` }],
-      isError: true,
-    };
-  }
-
-  // Resource-aware admission: fail closed only when the host is constrained
-  // (no memory headroom, or 1m load >= 1.5 per CPU). `busy` (load >= 1 or other
-  // agents running) only warns. AGENT_POOL_ADMISSION=off disables the gate.
-  const admissionLoad = process.env.AGENT_POOL_ADMISSION === 'off' ? null : getSystemLoad();
-  if (admissionLoad?.capacity?.state === 'constrained') {
-    return {
-      content: [{
-        type: 'text',
-        text: `⏸️ Host is constrained (${admissionLoad.capacity.reason || 'resource pressure'}). Recommended parallel tasks: ${admissionLoad.capacity.recommendedMaxParallelTasks}. Task not started.`,
-      }],
-      isError: true,
-    };
-  }
+  // Host admission (src/runner/host-admission.js): the named provider's 429 cooldown, the
+  // maxConcurrent limit, host memory and CPU, and the load-derived agent limit. Group profiles
+  // are also checked per attempt (a cooling provider falls back to the next profile). A caller
+  // with its own durable queue (the board passes admission_id) or wait_for_capacity:false gets the
+  // structured "not started" refusal and keeps the work queued; any other caller gets its task id
+  // now and the task waits here, without model calls, until the host admits it.
+  const admissionInput = () => ({
+    runningTaskCount: countStartedTasks(),
+    maxConcurrent: config.limits.maxConcurrent,
+    provider: args.provider || null,
+  });
+  const admission = evaluateHostAdmission(admissionInput());
+  const callerQueues = isNonEmptyString(args.admission_id) || args.wait_for_capacity === false;
+  if (!admission.admitted && callerQueues) return admissionRefusalResult(admission);
 
   let prompt = args.prompt;
 
@@ -977,6 +957,11 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
       };
     }
     ledgerAdmissionId = admissionId;
+    // A reserved group slot expires unless the task starts soon, so a group task does not wait here.
+    if (!admission.admitted) {
+      await getSlotLedger().release({ admissionId }).catch(() => {});
+      return admissionRefusalResult(admission);
+    }
   }
 
   // Direct skill activation when no agent_slug is provided.
@@ -1240,8 +1225,10 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
     return lastResult;
   }
 
-  runWithProfileFallback()
-    .then((result) => {
+  startWhenAdmitted(taskId, admission, () => evaluateHostAdmission(admissionInput()))
+    .then(async (started) => {
+      if (!started) return;
+      const result = await runWithProfileFallback();
       if (isFailedRunResult(result)) {
         failTask(taskId, resultFailureReason(result), result);
         return;
@@ -1258,11 +1245,12 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }) {
   // System load awareness
   const load = getSystemLoad();
   const loadInfo = load.warning ? `\n\n${load.warning}` : '';
+  const waitInfo = admission.admitted ? '' : `\n\nWaiting for capacity, starts automatically: ${admission.message}`;
 
   return {
     content: [{
       type: 'text',
-      text: `${emoji} ${label}\n\n- **Task ID**: \`${taskId}\`\n- **Mode**: ${mode}${runnerInfo}${skillInfo}${policyInfo}\n- **Prompt**: ${preview(args.prompt, 100)}...${loadInfo}\n\nUse \`get_task_result\` with this task_id to check status.`,
+      text: `${emoji} ${label}\n\n- **Task ID**: \`${taskId}\`\n- **Mode**: ${mode}${runnerInfo}${skillInfo}${policyInfo}\n- **Prompt**: ${preview(args.prompt, 100)}...${loadInfo}${waitInfo}\n\nUse \`get_task_result\` with this task_id to check status.`,
     }],
   };
 }
@@ -1975,6 +1963,7 @@ async function handleDelegateToGroup(args) {
   }
 
   const taskIds = [];
+  const notStarted = [];
 
   for (let i = 0; i < count; i++) {
     const profile = getGroupNextProfile(cwd, args.group, group);
@@ -2002,6 +1991,7 @@ async function handleDelegateToGroup(args) {
       timeout: args.timeout ?? group.timeout ?? undefined,
       groupConfig: { name: args.group, ...group },
       resource_group: args.group,
+      wait_for_capacity: args.wait_for_capacity,
     };
 
     const result = await handleDelegate(delegateArgs, {
@@ -2011,14 +2001,18 @@ async function handleDelegateToGroup(args) {
     });
 
     // Extract task_id from response text
-    const match = result.content[0].text.match(/`([0-9a-f-]{36})`/);
+    const match = result.isError ? null : result.content[0].text.match(/`([0-9a-f-]{36})`/);
     if (match) taskIds.push(match[1]);
+    else notStarted.push(result.content[0].text);
   }
 
+  const notStartedInfo = notStarted.length > 0
+    ? `\n\nNot started (${notStarted.length}):\n${notStarted.map((text) => `- ${text}`).join('\n')}`
+    : '';
   return {
     content: [{
       type: 'text',
-      text: `👥 Delegated to group \`${args.group}\` — ${count} agent(s) spawned.\n\n${taskIds.map((id, i) => `- Agent ${i + 1}: \`${id}\``).join('\n')}\n\nUse \`get_task_result\` to check each agent's status.`,
+      text: `👥 Delegated to group \`${args.group}\` — ${taskIds.length} of ${count} agent(s) accepted.\n\n${taskIds.map((id, i) => `- Agent ${i + 1}: \`${id}\``).join('\n')}${notStartedInfo}\n\nUse \`get_task_result\` to check each agent's status.`,
     }],
   };
 }

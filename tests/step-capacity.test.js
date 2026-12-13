@@ -188,4 +188,17 @@ describe('step-capacity (WS-LEDGER daemon gating)', () => {
       { group: 'missing', limit: null },
     );
   });
+  it('defers a step while the host refuses, without reserving a group slot, and admits it after', () => {
+    let ledger = new SlotLedger({ dir });
+    let getGroup = fakeGetGroup({ capped: { max_agents: 1 } });
+    let host = { admitted: false, reason: 'host_cpu', message: 'Host is constrained (cpu). Task not started.' };
+    let args = { stepDef: { name: 's', group: 'capped' }, run, runId: 'r-host', getGroup, cwd, hostAdmission: () => host };
+    let deferred = admitStep(ledger, args);
+    assert.equal(deferred.admitted, false);
+    assert.equal(deferred.reason, 'host_cpu');
+    assert.equal(ledger.activeCountSync('capped'), 0);
+    host = { admitted: true };
+    assert.equal(admitStep(ledger, args).admitted, true);
+    assert.equal(ledger.activeCountSync('capped'), 1);
+  });
 });
