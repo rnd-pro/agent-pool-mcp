@@ -204,6 +204,7 @@ for (const event of events) console.log(JSON.stringify(event));
       assert.match(system, new RegExp(`RUN CONTEXT ${revision}`));
       assert.doesNotMatch(system, /Local rule\.|LOCAL FALLBACK/);
       assert.equal(args.includes('--resume'), Boolean(sessionId));
+      assert.equal(args[args.indexOf('--system-prompt-snapshot') + 1], 'off', 'a resume sends the current system prompt, not the recorded one');
       assert.ok(!args[1].includes('RUN CONTEXT'), 'the run context stays out of the session history');
     }
   });

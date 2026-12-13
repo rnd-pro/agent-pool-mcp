@@ -107,9 +107,10 @@ export function runClaudeStreaming({
   }),
 }) {
   return new Promise((resolve) => {
-    // Team rules and the caller's system prompt go to Claude's system channel, not into the task text.
-    // The system channel is sent again with every invocation, a resumed session included, and never becomes
-    // part of the session history: the current instructions and run context always apply, earlier ones do not.
+    // Team rules and the caller's system prompt go to Claude's system channel, not into the task text, so they
+    // never become part of the session history. Claude Code records a conversation's system prompt on its first
+    // request and replays that record on resume, ignoring the text a later launch passes; with the snapshot off,
+    // every invocation, a resumed session included, sends the current instructions and run context instead.
     let systemParts = instructionParts({
       teamInstructions: teamInstructionsText,
       runContext,
@@ -119,7 +120,10 @@ export function runClaudeStreaming({
     // A long prompt goes through stdin: argv is limited (ARG_MAX) and visible in the process table.
     let viaStdin = Buffer.byteLength(prompt, 'utf8') > CLAUDE_ARGV_PROMPT_LIMIT;
     let args = ['-p', ...(viaStdin ? [] : [prompt]), '--output-format', 'stream-json', '--verbose', '--permission-mode', permissionMode(approvalMode)];
-    if (systemParts.length > 0) args.push('--append-system-prompt', systemParts.join('\n\n'));
+    if (systemParts.length > 0) {
+      args.push('--append-system-prompt', systemParts.join('\n\n'));
+      args.push('--system-prompt-snapshot', 'off');
+    }
     // The routing policy inside the run: native sub-agent model, limit and admission, and the
     // orchestrate-only tool guard (claude-run-guard.js).
     let controls = claudeRunControls(runGuard);
