@@ -23,9 +23,18 @@
  * the run's guard refuses the call.
  *
  * Read-only runs (`readOnlyStages` of the routing policy, and every independent audit) may not edit: the
- * edit tools are removed and refused, and so are MCP tools that are not reads; the shell stays, so tests
- * and checks run. A shell command can still write, so the Portal compares the worktree before and after
- * the run and does not accept a run that changed it.
+ * edit tools are removed and refused, and so are MCP tools that are not reads and shell commands that are
+ * neither reads nor checks. Checks still run: tests, lint, type checks and Project Graph reads. A check can
+ * still write through the code it runs, so the Portal compares the worktree before and after the run and
+ * does not accept a run that changed it.
+ *
+ * Google access (agent-access.js): with the Portal's agent scope on, every run refuses shell commands that
+ * reach Google directly and any call that names a denied file, and starts without the profile's Google
+ * credentials.
+ *
+ * Suspension: a run with a control file stops at its next safe checkpoint once Agent Pool writes the file
+ * (`suspend_task`, an owner pause): the hook refuses the next tool call before it starts and ends the turn
+ * (`continue: false`), so no tool is cut off and Claude Code keeps the session for a resume.
  *
  * Every control is a per-run flag or environment variable: the user's Claude Code settings stay untouched.
  * Run as a script, this module is the hook: it reads the PreToolUse event on stdin and the run's guard
@@ -34,10 +43,15 @@
  * @module agent-pool/runner/claude-run-guard
  */
 
+import fs from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { accessEnv, deniedIdIn, googleShellRefusal, readAgentAccess } from './agent-access.js';
 import { readModelRouting } from './model-routing.js';
 import { evaluateHostAdmission } from './host-admission.js';
+import { isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall } from './read-only-calls.js';
 import { claimSubagentSlot, managedChildReason, MANAGED_CHILD_HINT, routeSubagentCall } from './subagent-routing.js';
+
+export { isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall };
 
 export const RUN_GUARD_ENV = 'AGENT_POOL_RUN_GUARD';
 export const RUN_GUARD_MARK = '[agent-pool run guard]';
@@ -54,63 +68,9 @@ const WRITE_TOOLS = [
   'NotebookEdit',
 ];
 
-const READ_ONLY_COMMANDS = new Set([
-  'cat',
-  'cd',
-  'du',
-  'file',
-  'grep',
-  'head',
-  'jq',
-  'ls',
-  'pwd',
-  'rg',
-  'sort',
-  'stat',
-  'tail',
-  'tree',
-  'uniq',
-  'wc',
-  'which',
-]);
-
-const READ_ONLY_GIT = new Set([
-  'blame',
-  'branch',
-  'cat-file',
-  'describe',
-  'diff',
-  'grep',
-  'log',
-  'ls-files',
-  'merge-base',
-  'remote',
-  'rev-parse',
-  'shortlog',
-  'show',
-  'status',
-]);
-
-// MCP tools an orchestrate-only stage may call: reads by name, and the board actions that read or delegate.
-const READ_ONLY_MCP_TOOL = /^(get|list|read|search|find|discover|describe|recall|download)(_|$)/;
-// The Portal hub names the Google Workspace tools `google_<product>_<tool>`: judged by the Workspace tool.
-const WORKSPACE_TOOL_PREFIX = /^google_(docs|drive|sheets)_/;
-const BOARD_TOOL = 'workflow_board';
-const BOARD_READ_OR_DELEGATE_ACTIONS = new Set([
-  'help',
-  'list_boards',
-  'get_board',
-  'queue',
-  'recovery',
-  'list_events',
-  'decompose',
-]);
-const HUB_CALL_TOOL = 'call_tool';
 const MCP_TOOL_MATCHER = 'mcp__.*';
-
-const FIND_ACTIONS = /(^|\s)-(exec|execdir|ok|okdir|delete|fprint|fprintf|fls)\b/;
-const BOARD_CLI = /^node\s+\S*mcp-agent-portal\.js\s+call\s+workflow_board(\s|$)/;
-const HARMLESS_REDIRECT = /\d?>&\d|\d?>\s*\/dev\/null/g;
+const ALL_TOOLS_MATCHER = '*';
+export const SUSPEND_REACHED_SUFFIX = '.reached';
 
 /**
  * @typedef {object} SubagentPolicy
@@ -124,9 +84,11 @@ const HARMLESS_REDIRECT = /\d?>&\d|\d?>\s*\/dev\/null/g;
  * @typedef {object} RunGuard
  * @property {string|null} stage
  * @property {boolean} orchestrateOnly
- * @property {boolean} [readOnly] edit and MCP write tools refused, the shell allowed
+ * @property {boolean} [readOnly] edit tools, MCP writes and writing shell commands refused; reads and checks run
  * @property {SubagentPolicy|null} subagents null when the provider has no model for the sub-agent tier
+ * @property {import('./agent-access.js').AgentAccess} [access] Google access outside the Portal hub
  * @property {string|null} [slotDir] the run's sub-agent slot directory (claudeRunControls)
+ * @property {string|null} [controlFile] the run's suspension file (claudeRunControls)
  */
 
 /**
@@ -136,10 +98,11 @@ const HARMLESS_REDIRECT = /\d?>&\d|\d?>\s*\/dev\/null/g;
  * @param {string|null} [run.stage]
  * @param {string} [run.provider]
  * @param {boolean} [run.readOnly] a read-only run whatever its stage (an independent audit)
+ * @param {import('./agent-access.js').AgentAccess} [run.access]
  * @param {ReturnType<typeof readModelRouting>} [policy]
  * @returns {RunGuard}
  */
-export function claudeRunGuard({ stage = null, provider = 'claude', readOnly = false } = {}, policy = readModelRouting()) {
+export function claudeRunGuard({ stage = null, provider = 'claude', readOnly = false, access = readAgentAccess() } = {}, policy = readModelRouting()) {
   let native = policy.nativeSubagents;
   let model = policy.models[provider]?.[native.tier] ?? null;
   let orchestrateOnly = Boolean(stage) && policy.orchestrateOnlyStages.includes(stage);
@@ -147,6 +110,7 @@ export function claudeRunGuard({ stage = null, provider = 'claude', readOnly = f
     stage,
     orchestrateOnly,
     readOnly: !orchestrateOnly && (readOnly === true || (Boolean(stage) && (policy.readOnlyStages ?? []).includes(stage))),
+    access,
     subagents: model ? {
       model,
       tier: native.tier,
@@ -182,13 +146,16 @@ export function runGuardHookCommand() {
  * @param {object} [options]
  * @param {string} [options.hookCommand]
  * @param {string|null} [options.slotDir] directory the hook claims the run's sub-agent slots in
- * @returns {{env: Record<string, string>, args: string[]}}
+ * @param {string|null} [options.controlFile] the run's suspension file: the hook then sees every tool call
+ * @returns {{env: Record<string, string|undefined>, args: string[]}}
  */
-export function claudeRunControls(guard, { hookCommand = runGuardHookCommand(), slotDir = null } = {}) {
+export function claudeRunControls(guard, { hookCommand = runGuardHookCommand(), slotDir = null, controlFile = null } = {}) {
   let env = {
+    ...accessEnv(guard.access, slotDir),
     [RUN_GUARD_ENV]: JSON.stringify({
       ...guard,
       slotDir,
+      controlFile,
     }),
   };
   if (guard.subagents) {
@@ -197,11 +164,11 @@ export function claudeRunControls(guard, { hookCommand = runGuardHookCommand(), 
     env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS = String(guard.subagents.maxConcurrent);
     env.ANTHROPIC_SMALL_FAST_MODEL = guard.subagents.model;
   }
-  let matchers = [
+  let matchers = controlFile ? [ALL_TOOLS_MATCHER] : [...new Set([
     ...AGENT_TOOLS,
-    ...(guard.orchestrateOnly ? [...WRITE_TOOLS, 'Bash', MCP_TOOL_MATCHER] : []),
-    ...(guard.readOnly ? [...WRITE_TOOLS, MCP_TOOL_MATCHER] : []),
-  ];
+    ...(guard.orchestrateOnly || guard.readOnly ? [...WRITE_TOOLS, 'Bash', MCP_TOOL_MATCHER] : []),
+    ...(guard.access?.enforced ? ['Bash', MCP_TOOL_MATCHER] : []),
+  ])];
   let args = [];
   if (matchers.length) {
     let settings = {
@@ -229,97 +196,6 @@ export function claudeRunControls(guard, { hookCommand = runGuardHookCommand(), 
 }
 
 /**
- * The command with its quoted strings blanked, so operators inside quotes do not count.
- *
- * @param {string} command
- * @returns {string|null} null when it substitutes commands (`$(...)`, backticks)
- */
-function unquoted(command) {
-  let out = '';
-  let quote = null;
-  for (let char of command) {
-    if (quote) {
-      if (char === quote) quote = null;
-      out += quote === '"' && '`$('.includes(char) ? char : ' ';
-      continue;
-    }
-    if (char === '\'' || char === '"') {
-      quote = char;
-      out += ' ';
-      continue;
-    }
-    out += char;
-  }
-  if (/\$\(|`/.test(out)) return null;
-  return out;
-}
-
-/**
- * @param {string[]} words the words after `git`
- * @returns {string|undefined}
- */
-function gitSubcommand(words) {
-  for (let index = 0; index < words.length; index++) {
-    let word = words[index];
-    if (word === '-C' || word === '-c') {
-      index += 1;
-      continue;
-    }
-    if (!word.startsWith('-')) return word;
-  }
-  return undefined;
-}
-
-/**
- * Whether a shell command only reads: every piped or chained part is a read-only command, and nothing is
- * written through a redirection. The Portal's workflow board CLI is allowed: it is the delegation path.
- *
- * @param {string} command
- * @returns {boolean}
- */
-export function isReadOnlyCommand(command) {
-  let text = String(command ?? '').trim();
-  if (!text) return false;
-  let bare = unquoted(text)?.replace(HARMLESS_REDIRECT, redirect => ' '.repeat(redirect.length));
-  if (!bare || />/.test(bare)) return false;
-  let parts = [];
-  let start = 0;
-  for (let match of bare.matchAll(/&&|\|\||[;|&\n]/g)) {
-    parts.push([bare.slice(start, match.index), text.slice(start, match.index)]);
-    start = match.index + match[0].length;
-  }
-  parts.push([bare.slice(start), text.slice(start)]);
-  return parts.every(([part, original]) => {
-    let words = part.trim().split(/\s+/).filter(Boolean);
-    if (!words.length) return true;
-    let [name] = words;
-    if (name === 'git') return READ_ONLY_GIT.has(gitSubcommand(words.slice(1)));
-    if (name === 'find') return !FIND_ACTIONS.test(part);
-    if (name === 'node') return BOARD_CLI.test(original.trim().replace(/"/g, ''));
-    return READ_ONLY_COMMANDS.has(name);
-  });
-}
-
-/**
- * Whether an MCP tool call only reads (or delegates through the workflow board). `mcp__<server>__<tool>`;
- * the hub's `call_tool` is judged by the tool and arguments it forwards.
- *
- * @param {string} tool
- * @param {object} [input]
- * @returns {boolean}
- */
-export function isReadOnlyMcpCall(tool, input = {}) {
-  let name = String(tool).split('__').slice(2).join('__');
-  let args = input && typeof input === 'object' ? input : {};
-  if (name === HUB_CALL_TOOL) {
-    name = String(args.name ?? '');
-    args = args.arguments && typeof args.arguments === 'object' ? args.arguments : {};
-  }
-  if (name === BOARD_TOOL) return BOARD_READ_OR_DELEGATE_ACTIONS.has(String(args.action ?? ''));
-  return READ_ONLY_MCP_TOOL.test(name.replace(WORKSPACE_TOOL_PREFIX, ''));
-}
-
-/**
  * Decide one PreToolUse event. Null allows the call; a reason refuses it.
  *
  * @param {{tool_name?: string, tool_input?: object}} event
@@ -330,6 +206,8 @@ export function isReadOnlyMcpCall(tool, input = {}) {
  */
 export function decideToolUse(event, guard, { admit = () => evaluateHostAdmission() } = {}) {
   let tool = String(event?.tool_name ?? '');
+  let accessRefusal = decideAccess(tool, event?.tool_input, guard);
+  if (accessRefusal) return accessRefusal;
   if (AGENT_TOOLS.has(tool)) {
     let refusal = decideSubagent(event?.tool_input, guard, admit);
     if (refusal) return refusal;
@@ -349,8 +227,30 @@ export function decideToolUse(event, guard, { admit = () => evaluateHostAdmissio
 }
 
 /**
- * A read-only run: no edit tool and no MCP write; any shell command runs (the Portal's worktree check
- * catches a shell write).
+ * Google access outside the hub (agent-access.js): a shell command that reaches Google directly, or a
+ * shell command or MCP call naming a denied file.
+ *
+ * @param {string} tool
+ * @param {object|undefined} input
+ * @param {RunGuard} guard
+ * @returns {string|null}
+ */
+function decideAccess(tool, input, guard) {
+  if (!guard.access?.enforced) return null;
+  if (tool === 'Bash') {
+    let refusal = googleShellRefusal(input?.command, guard.access);
+    return refusal ? `${RUN_GUARD_MARK} This shell command is refused: ${refusal}.` : null;
+  }
+  let denied = deniedIdIn(input, guard.access);
+  if (denied) {
+    return `${RUN_GUARD_MARK} ${tool} names ${denied}, a file outside every agent route (task trackers are read and written only by the Portal's intake and reporting path).`;
+  }
+  return null;
+}
+
+/**
+ * A read-only run: no edit tool, no MCP write and no shell command that writes; reads and checks run
+ * (the Portal's worktree check catches a write by the code a check runs).
  *
  * @param {string} tool
  * @param {object|undefined} input
@@ -362,6 +262,9 @@ function decideReadOnly(tool, input, guard) {
   if (WRITE_TOOLS.includes(tool)) return `${readOnly} ${tool} is refused; report the change you would make in your answer.`;
   if (tool.startsWith('mcp__') && !isReadOnlyMcpCall(tool, input)) {
     return `${readOnly} Only reading MCP tools run here; report what should be written in your answer.`;
+  }
+  if (tool === 'Bash' && !isReadOnlyCheckCommand(input?.command)) {
+    return `${readOnly} Only reads and checks (tests, lint, type checks, git log and diff, Project Graph reads) run here, without redirections; report the change you would make in your answer.`;
   }
   return null;
 }
@@ -448,8 +351,39 @@ export function hookResponse(input, guardJson) {
   if (!guard || typeof guard !== 'object' || !event || typeof event !== 'object') {
     return denyOutput(`${RUN_GUARD_MARK} The run guard could not read this tool call, so it is refused.`);
   }
+  let suspended = suspendOutput(guard);
+  if (suspended) return suspended;
   let reason = decideToolUse(event, guard);
   return reason ? denyOutput(reason) : null;
+}
+
+/**
+ * The safe checkpoint of a suspended run: the next tool call is refused before it starts and the turn
+ * ends (`continue: false`); the hook records that the checkpoint was reached next to the control file.
+ *
+ * @param {RunGuard} guard
+ * @returns {object|null}
+ */
+export function suspendOutput(guard) {
+  if (!guard.controlFile) return null;
+  let request;
+  try {
+    request = JSON.parse(fs.readFileSync(guard.controlFile, 'utf8'));
+  } catch {
+    return null;
+  }
+  let reason = `${RUN_GUARD_MARK} Suspended at a safe checkpoint: ${request?.reason ?? 'the owner paused this task'}. Stop here; the task resumes this session later.`;
+  try {
+    fs.writeFileSync(`${guard.controlFile}${SUSPEND_REACHED_SUFFIX}`, JSON.stringify({
+      at: Date.now(),
+      reason: request?.reason ?? null,
+    }));
+  } catch { /* the stop itself still holds */ }
+  return {
+    continue: false,
+    stopReason: reason,
+    ...denyOutput(reason),
+  };
 }
 
 async function runHook() {

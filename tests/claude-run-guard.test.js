@@ -55,6 +55,7 @@ describe('native sub-agent policy', () => {
     assert.deepEqual(JSON.parse(env[RUN_GUARD_ENV]), {
       ...guard,
       slotDir: null,
+      controlFile: null,
     });
   });
 
@@ -488,7 +489,7 @@ describe('read-only stage guard (configurable, off by default)', () => {
     assert.equal(claudeRunGuard({ stage: 'orchestrate', readOnly: true }, policy).readOnly, false, 'orchestrate keeps its stricter guard');
   });
 
-  it('removes the edit tools and hooks edits and MCP tools, but not the shell', () => {
+  it('removes the edit tools and hooks edits, MCP tools and the shell', () => {
     let controls = claudeRunControls(claudeRunGuard({ stage: 'audit', readOnly: true }, policy), {
       hookCommand: 'hook',
     });
@@ -496,11 +497,10 @@ describe('read-only stage guard (configurable, off by default)', () => {
     assert.deepEqual(controls.args.slice(disallowed + 1), ['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
     let settings = JSON.parse(controls.args[controls.args.indexOf('--settings') + 1]);
     let matcher = settings.hooks.PreToolUse[0].matcher.split('|');
-    assert.ok(matcher.includes('Edit') && matcher.includes('mcp__.*'));
-    assert.ok(!matcher.includes('Bash'));
+    assert.ok(matcher.includes('Edit') && matcher.includes('mcp__.*') && matcher.includes('Bash'));
   });
 
-  it('refuses edits and MCP writes, allows reads and any shell command', () => {
+  it('refuses edits, MCP writes and writing shell commands, allows reads and checks', () => {
     let guard = claudeRunGuard({ stage: 'audit', readOnly: true }, policy);
     for (let tool of ['Edit', 'Write', 'NotebookEdit', 'MultiEdit']) {
       assert.match(decideToolUse(event(tool, { file_path: 'a.js' }), guard, { admit: admitted }), /read-only/);
@@ -514,7 +514,39 @@ describe('read-only stage guard (configurable, off by default)', () => {
       arguments: {},
     }), guard, { admit: admitted }), null);
     assert.equal(decideToolUse(event('Read', { file_path: 'a.js' }), guard, { admit: admitted }), null);
-    assert.equal(decideToolUse(event('Bash', { command: 'npm test' }), guard, { admit: admitted }), null);
-    assert.equal(decideToolUse(event('Bash', { command: 'echo x > notes.txt' }), guard, { admit: admitted }), null, 'shell writes are caught by the worktree check');
+    let allowed = [
+      'npm test',
+      'npm run lint',
+      'npm run test:unit -- --grep x',
+      'npx eslint src/a.js',
+      'npx tsc --noEmit -p .',
+      'node --test tests/a.test.js',
+      'git log --oneline -5',
+      'git diff HEAD~1 -- src',
+      'git status --short',
+      'npx project-graph-mcp skeleton src',
+      'node node_modules/project-graph-mcp/src/cli.js usages foo',
+      'grep -rn foo src | head -20',
+      'sed -n 1,40p src/a.js',
+    ];
+    for (let command of allowed) {
+      assert.equal(decideToolUse(event('Bash', { command }), guard, { admit: admitted }), null, command);
+    }
+    let refused = [
+      'echo x > notes.txt',
+      'rm -rf src',
+      'git commit -am x',
+      'git checkout -- src',
+      'sed -i s/a/b/ src/a.js',
+      'npx eslint --fix src/a.js',
+      'npm run build',
+      'npm install',
+      'node scripts/migrate.js',
+      'touch a',
+      'npm test && rm a',
+    ];
+    for (let command of refused) {
+      assert.match(decideToolUse(event('Bash', { command }), guard, { admit: admitted }) ?? '', /read-only/, command);
+    }
   });
 });
