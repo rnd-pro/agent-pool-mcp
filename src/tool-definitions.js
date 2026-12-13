@@ -70,6 +70,11 @@ const ROUTING_PROPERTIES = {
     items: { type: 'string' },
     description: 'Skills of the stage, by name from the skill catalog, added to the agent role context after its own skills. A missing skill refuses the run. Ignored with system_prompt (the caller assembled it).',
   },
+  selected_skills: {
+    type: 'array',
+    items: { type: 'string' },
+    description: 'Optional skills or workflows the orchestrator selected for this run, by the names its run context lists. Through the Agent Portal, their bodies are added to the role context, and the run records them. A missing one parks the run. Agent Pool alone ignores them.',
+  },
 };
 
 const PROVIDER_REASONING_EFFORT_PROPERTY = {
