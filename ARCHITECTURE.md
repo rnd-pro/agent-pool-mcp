@@ -43,6 +43,11 @@ defaults to `~/.agent-portal/bench/shturman/`.
 - **Every attempt**: `runner/launch-preflight.js` runs before each launch, fallback attempt, retry and resume, together with the provider availability record (`runner/provider-availability.js`: API-key login, paid overage, rejected usage window). Host admission refuses the same records.
 - **Observed model**: after each Claude Code run the reported models are compared with the route (`stats.routeCheck`); `observedModel.onMismatch` decides between recording an alert and failing the run.
 
+### Team instructions and run context
+- **Source**: the Portal prepares the role prompt (`system_prompt`), the team instructions (`team_instructions`) and the run context (`run_context`) from Team Memory and the current policy at every intake, including a resumed session. Agent Pool passes them through unchanged. Claude Code receives them as `--append-system-prompt`, which is sent with every invocation, `--resume` included, so the conversation history cannot replace them. Other CLIs get them as a prompt prefix.
+- **Local fallback**: without `team_instructions`, a run falls back to `context/team/team-rules.md` in the Portal settings folder. The prompt marks this text as `[LOCAL FALLBACK, not from Team Memory]`.
+- **Stage guard**: orchestrate stages may still read Team Memory through the hub's read-only Google tools (`google_docs_*`, `google_drive_*`, `google_sheets_*`). The hook refuses their write tools like every other write.
+
 ### Process Management
 - **Detached Spawn**: Workers are spawned in their own process groups.
 - **TTL Cleanup**: Completed task results are purged from memory after 10 minutes.
