@@ -12,6 +12,12 @@
  * bound each initiator: a consultation cannot start another one, and the count and recorded cost of its
  * consultations stay within `maxConsultations` and `maxSpendUsd`.
  *
+ * Modes (consultation-modes.js, resolved from the resource policy layers and the initiator's task scope):
+ * advisory (default) answers from the context it was given, without tools; investigative reads the granted
+ * resources and returns its evidence; review is an independent check of an artifact against its acceptance
+ * criteria, with findings and evidence. Every mode runs read-only under the run guard
+ * (consultation-guard.js), in a session of its own, and never acts for the initiator.
+ *
  * @module agent-pool/tools/consult
  */
 
@@ -22,6 +28,7 @@ import { resolveExecutionRoute, routeRefusalResult } from '../runner/execution-r
 import { checkAttemptRoute, preflightAttempt } from '../runner/launch-preflight.js';
 import { claudeRunGuard } from '../runner/claude-run-guard.js';
 import { accessOfTaskScope, consultationScope } from '../runner/agent-access.js';
+import { resolveConsultation } from '../runner/consultation-modes.js';
 import { createTask, completeTask, failTask, getTask, listAllTasks, recordConsultation } from './results.js';
 import { loadConfig } from '../runner/config.js';
 import { readModelRouting } from '../runner/model-routing.js';
@@ -36,6 +43,30 @@ function isNonEmptyString(value) {
 function preview(value, limit) {
   return typeof value === 'string' ? value.substring(0, limit) : '';
 }
+
+const EVIDENCE_SECTION = [
+  '## Evidence',
+  '[Each source you read: path, git commit or document revision, Project Graph query or Team Memory document,',
+  'and what it showed. Write "none" when you read nothing. Never claim a check you did not run.]',
+];
+
+const MODE_INSTRUCTIONS = {
+  advisory: [
+    'MODE: advisory. You have no tools: answer only from the context and proposal above.',
+    'Say which facts you could not verify.',
+  ],
+  investigative: [
+    'MODE: investigative. You may read the resources granted to you ({resources}), read-only.',
+    'Check the claims of the proposal against the sources before you answer. You may not write, change',
+    'the board or a tracker, start work, or act for the initiator: the initiator decides and implements.',
+  ],
+  review: [
+    'MODE: independent review. You may read the resources granted to you ({resources}), read-only.',
+    'Review the artifact against its acceptance criteria yourself: treat the initiator\'s statements as',
+    'claims to check, not as facts. Report each finding with its evidence. You may not write, change the',
+    'board or a tracker, start work, or act for the initiator.',
+  ],
+};
 
 const PEER_REVIEW_SYSTEM_PROMPT = [
   'You are a senior software architect participating in a peer review session.',
@@ -56,6 +87,8 @@ const PEER_REVIEW_SYSTEM_PROMPT = [
   '',
   '## Final Assessment',
   '[1-2 sentence summary of your position]',
+  '',
+  ...EVIDENCE_SECTION,
   '',
   'RULES:',
   '- Be concise but thorough',
@@ -156,13 +189,24 @@ function initiatorLimits(args) {
 }
 
 /**
+ * @param {string} response
+ * @returns {string|null} the peer's evidence section
+ */
+export function evidenceOf(response) {
+  let match = /##\s*Evidence\s*\n([\s\S]*?)(?=\n##\s|$)/i.exec(response);
+  let text = match?.[1]?.trim() ?? '';
+  return text || null;
+}
+
+/**
  * The peer's answer for its initiator once the peer has settled.
  *
  * @param {string} taskId
  * @param {string|null} parentId
+ * @param {import('../runner/consultation-modes.js').ConsultationGrant|null} [grant]
  * @returns {{content: Array<{type: string, text: string}>, structuredContent: object, isError?: boolean}}
  */
-export function consultationAnswer(taskId, parentId) {
+export function consultationAnswer(taskId, parentId, grant = null) {
   let task = getTask(taskId);
   let status = task?.status ?? 'unknown';
   let response = String(task?.result?.response ?? '');
@@ -174,13 +218,17 @@ export function consultationAnswer(taskId, parentId) {
     parentTaskId: parentId,
     status,
     verdict,
+    mode: grant?.mode ?? null,
+    resources: grant?.resources ?? null,
+    evidence: evidenceOf(response),
+    guardRefusals: stats?.guard?.refused ?? null,
     response,
     error: task?.error ?? null,
     tokens: Number.isFinite(tokens) ? tokens : null,
     costUsd: stats?.cost ?? null,
   };
   let texts = {
-    done: `Consultation ${taskId} finished. Verdict: ${verdict ?? 'not stated'}. The decision stays with the initiator.\n\n${response}`,
+    done: `Consultation ${taskId}${grant ? ` (${grant.mode})` : ''} finished. Verdict: ${verdict ?? 'not stated'}. The decision stays with the initiator.\n\n${response}`,
     running: `Consultation ${taskId} is still running past its time limit. Read its verdict later with get_task_result.`,
   };
   let text = texts[status] ?? `Consultation ${taskId} ended with status ${status}: ${task?.error ?? 'no result'}. The decision stays with the initiator.`;
@@ -200,9 +248,10 @@ export function consultationAnswer(taskId, parentId) {
  * @param {string} taskId
  * @param {string|null} parentId
  * @param {number} hardSeconds
+ * @param {import('../runner/consultation-modes.js').ConsultationGrant|null} [grant]
  * @returns {Promise<object>}
  */
-export function awaitVerdict(settled, admitted, taskId, parentId, hardSeconds) {
+export function awaitVerdict(settled, admitted, taskId, parentId, hardSeconds, grant = null) {
   let timer;
   let deadline = admitted.then(() => new Promise((resolve) => {
     timer = setTimeout(resolve, (hardSeconds + WAIT_MARGIN_SECONDS) * 1000);
@@ -210,24 +259,30 @@ export function awaitVerdict(settled, admitted, taskId, parentId, hardSeconds) {
   }));
   return Promise.race([settled, deadline]).then(() => {
     clearTimeout(timer);
-    return consultationAnswer(taskId, parentId);
+    return consultationAnswer(taskId, parentId, grant);
   });
 }
 
 /**
- * @param {{context: string, proposal: string, previous_rounds?: string}} args
+ * @param {{context: string, proposal: string, previous_rounds?: string, acceptance?: string, artifacts?: string}} args
+ * @param {import('../runner/consultation-modes.js').ConsultationGrant} grant
  * @returns {string} the peer's prompt
  */
-function peerPrompt(args) {
+export function peerPrompt(args, grant) {
+  const review = grant.mode === 'review';
   const parts = [
     PEER_REVIEW_SYSTEM_PROMPT,
+    '',
+    MODE_INSTRUCTIONS[grant.mode].join('\n').replace('{resources}', grant.resources.join(', ') || 'none'),
     '',
     '--- CONTEXT ---',
     args.context,
     '',
-    '--- PROPOSAL ---',
+    review ? '--- ARTIFACT UNDER REVIEW (the initiator\'s description) ---' : '--- PROPOSAL ---',
     args.proposal,
   ];
+  if (isNonEmptyString(args.acceptance)) parts.push('', '--- ACCEPTANCE CRITERIA ---', args.acceptance);
+  if (isNonEmptyString(args.artifacts)) parts.push('', '--- ARTIFACT REVISIONS ---', args.artifacts);
 
   if (args.previous_rounds) {
     parts.push(
@@ -283,6 +338,10 @@ function initiatorOf(args) {
  *   is added to that task's record
  * @param {string} [args.project_id] - The initiator's project, for its delegation limits
  * @param {{maxConsultations?: number, maxSpendUsd?: number}} [args.limits] - Lower limits from the caller
+ * @param {string} [args.mode] - advisory | investigative | review; default: the resource policy's
+ * @param {string[]} [args.resources] - Resources to read, within the granted ones; default: every granted one
+ * @param {string} [args.acceptance] - Acceptance criteria of the artifact (review)
+ * @param {string} [args.artifacts] - Artifact paths and revisions (review)
  * @param {boolean} [args.wait] - Return the verdict when the peer settles, instead of the task id now
  * @param {string} defaultCwd - Default working directory
  * @returns {object|Promise<object>} the MCP result; a promise with `wait`
@@ -295,23 +354,43 @@ export async function consultPeer(args, defaultCwd) {
     };
   }
 
-  const route = resolveExecutionRoute({
+  const resolveRoute = (approvalMode) => resolveExecutionRoute({
     source: 'consult_peer',
     route: args.route && typeof args.route === 'object' ? { ...args.route, stage: 'consult' } : null,
     provider: args.provider,
     stage: 'consult',
     model: args.model,
-    approvalMode: 'plan',
+    approvalMode,
     authorization: args.model_authorization ?? null,
   });
+  let route = resolveRoute('plan');
   if (!route.ok) return routeRefusalResult(route.refusal);
 
-  const taskId = randomUUID();
   const parentId = initiatorOf(args);
-  const refusal = consultationRefusal(parentId ? getTask(parentId) : null, parentId, initiatorLimits(args));
+  const parent = parentId ? getTask(parentId) : null;
+  const initiatorScope = parent?.accessScope ?? null;
+  const grant = resolveConsultation(readModelRouting(), {
+    projectId: initiatorScope?.projectId ?? args.project_id ?? null,
+    role: initiatorScope?.role ?? parent?.agentSlug ?? null,
+    stage: initiatorScope?.stage ?? null,
+    task: initiatorScope?.consultation ?? null,
+    mode: args.mode ?? null,
+    resources: Array.isArray(args.resources) ? args.resources.map(String) : null,
+  });
+  if (!grant.ok) return refusalResult(grant, parentId);
+  // Shell reads run only outside plan mode, so a reading mode needs the stage's tool ceiling to allow it;
+  // the run guard keeps the run read-only.
+  const approvalMode = grant.resources.length ? 'yolo' : 'plan';
+  if (approvalMode !== 'plan') {
+    route = resolveRoute(approvalMode);
+    if (!route.ok) return routeRefusalResult(route.refusal);
+  }
+
+  const taskId = randomUUID();
+  const refusal = consultationRefusal(parent, parentId, initiatorLimits(args));
   if (refusal) return refusalResult(refusal, parentId);
 
-  const prompt = peerPrompt(args);
+  const prompt = peerPrompt(args, grant);
 
   // The same admission queue as delegate_task: a peer run takes a slot of the shared ledger or waits
   // for one in order instead of starting on a constrained host (or failing). It waits with its
@@ -330,7 +409,7 @@ export async function consultPeer(args, defaultCwd) {
     timeout: limits.softSeconds,
     hardTimeoutMax: limits.hardSeconds,
   });
-  createTask(taskId, `[peer-review] ${preview(args.proposal, 100)}`, 'Peer is reviewing your proposal. Continue with other work while waiting.', 'plan', cwd, PEER_SLUG, parentId, null, null, null, null, {
+  createTask(taskId, `[peer-${grant.mode}] ${preview(args.proposal, 100)}`, 'Peer is reviewing your proposal. Continue with other work while waiting.', approvalMode, cwd, PEER_SLUG, parentId, null, null, null, null, {
     provider: route.provider,
     model: route.model,
     routing: route.routing,
@@ -343,7 +422,7 @@ export async function consultPeer(args, defaultCwd) {
       if (!started) return;
       const preflight = preflightAttempt({
         route: route.routing,
-        approvalMode: 'plan',
+        approvalMode,
         authorization: args.model_authorization ?? null,
         source: 'consult_peer',
       });
@@ -356,6 +435,11 @@ export async function consultPeer(args, defaultCwd) {
         stage: 'consult',
         provider: route.provider,
         access: accessOfTaskScope(scope),
+        consultation: {
+          mode: grant.mode,
+          resources: grant.resources,
+          root: cwd,
+        },
       });
       const taskSecret = consultationSecret(taskId, scope);
       const result = await selectStreamingRunner(route.provider, taskId)({
@@ -365,7 +449,7 @@ export async function consultPeer(args, defaultCwd) {
         model: route.model,
         stage: 'consult',
         runGuard,
-        approvalMode: 'plan',
+        approvalMode,
         timeout,
         hardTimeoutSeconds: limits.hardSeconds,
         route: route.routing,
@@ -381,18 +465,20 @@ export async function consultPeer(args, defaultCwd) {
     })
     .catch((err) => failTask(taskId, err.message));
 
-  if (args.wait === true) return awaitVerdict(settled, admitted.catch(() => false), taskId, parentId, limits.hardSeconds);
+  if (args.wait === true) return awaitVerdict(settled, admitted.catch(() => false), taskId, parentId, limits.hardSeconds, grant);
 
   const waitInfo = admission.admitted ? '' : `\n\nWaiting for capacity, starts automatically: ${admission.message}`;
   return {
     content: [{
       type: 'text',
-      text: `🤝 Peer consultation ${admission.admitted ? 'started' : 'accepted'}.\n\n- **Task ID**: \`${taskId}\`\n- **Peer**: ${route.provider}/${route.model}\n- **Time limit**: ${timeout}s${parentId ? `\n- **Initiator task**: \`${parentId}\`` : ''}\n- **Proposal**: ${preview(args.proposal, 120)}...${waitInfo}\n\nUse \`get_task_result\` with this task_id to check the verdict.`,
+      text: `🤝 Peer consultation ${admission.admitted ? 'started' : 'accepted'}.\n\n- **Task ID**: \`${taskId}\`\n- **Peer**: ${route.provider}/${route.model}\n- **Mode**: ${grant.mode}${grant.resources.length ? ` (${grant.resources.join(', ')})` : ''}\n- **Time limit**: ${timeout}s${parentId ? `\n- **Initiator task**: \`${parentId}\`` : ''}\n- **Proposal**: ${preview(args.proposal, 120)}...${waitInfo}\n\nUse \`get_task_result\` with this task_id to check the verdict.`,
     }],
     structuredContent: {
       taskId,
       parentTaskId: parentId,
       timeoutSeconds: timeout,
+      mode: grant.mode,
+      resources: grant.resources,
       routing: route.routing,
     },
   };

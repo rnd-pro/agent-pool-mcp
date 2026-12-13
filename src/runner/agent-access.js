@@ -16,6 +16,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { readPortalConfig } from '../runtime/paths.js';
+import { consultationLayerOf } from './consultation-modes.js';
 
 /**
  * @typedef {object} AgentAccess
@@ -161,6 +162,8 @@ export function accessEnv(access, runDir) {
  * @property {boolean} revisionGuard
  * @property {string} fingerprint
  * @property {string|null} [parentFingerprint] the initiator's scope of a consultation
+ * @property {import('./consultation-modes.js').ConsultationLayer|null} [consultation] the task layer of its
+ *   consultations' modes and resources (consultation-modes.js)
  */
 
 export const TASK_SCOPE_SCHEMA = 'task-scope/v1';
@@ -196,6 +199,7 @@ export function taskScopeOf(value) {
     revisionGuard: scope.revisionGuard !== false,
     fingerprint: scope.fingerprint,
     parentFingerprint: typeof scope.parentFingerprint === 'string' ? scope.parentFingerprint : null,
+    consultation: consultationLayerOf(scope.consultation),
   };
 }
 

@@ -28,6 +28,10 @@
  * still write through the code it runs, so the Portal compares the worktree before and after the run and
  * does not accept a run that changed it.
  *
+ * Consultation runs (consult_peer) are read-only too, and the mode and resources the resource policy granted
+ * narrow them further (consultation-guard.js): an advisory consultation runs no tool; an investigative or
+ * review one reads only the granted resources, in its checkout, and never the board or a tracker.
+ *
  * Google access (agent-access.js): with the Portal's agent scope on, every run refuses shell commands that
  * reach Google directly and any call that names a denied file, and starts without the profile's Google
  * credentials.
@@ -50,6 +54,7 @@ import { readModelRouting } from './model-routing.js';
 import { evaluateHostAdmission } from './host-admission.js';
 import { isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall } from './read-only-calls.js';
 import { claimSubagentSlot, managedChildReason, MANAGED_CHILD_HINT, routeSubagentCall } from './subagent-routing.js';
+import { consultationBuiltInTools, decideConsultationTool } from './consultation-guard.js';
 
 export { isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall };
 
@@ -87,6 +92,7 @@ export const SUSPEND_REACHED_SUFFIX = '.reached';
  * @property {boolean} [readOnly] edit tools, MCP writes and writing shell commands refused; reads and checks run
  * @property {SubagentPolicy|null} subagents null when the provider has no model for the sub-agent tier
  * @property {import('./agent-access.js').AgentAccess} [access] Google access outside the Portal hub
+ * @property {import('./consultation-guard.js').ConsultationGuard|null} [consultation] a consultation run's grant
  * @property {string|null} [slotDir] the run's sub-agent slot directory (claudeRunControls)
  * @property {string|null} [controlFile] the run's suspension file (claudeRunControls)
  */
@@ -99,18 +105,20 @@ export const SUSPEND_REACHED_SUFFIX = '.reached';
  * @param {string} [run.provider]
  * @param {boolean} [run.readOnly] a read-only run whatever its stage (an independent audit)
  * @param {import('./agent-access.js').AgentAccess} [run.access]
+ * @param {import('./consultation-guard.js').ConsultationGuard|null} [run.consultation] a consultation run: always read-only
  * @param {ReturnType<typeof readModelRouting>} [policy]
  * @returns {RunGuard}
  */
-export function claudeRunGuard({ stage = null, provider = 'claude', readOnly = false, access = readAgentAccess() } = {}, policy = readModelRouting()) {
+export function claudeRunGuard({ stage = null, provider = 'claude', readOnly = false, access = readAgentAccess(), consultation = null } = {}, policy = readModelRouting()) {
   let native = policy.nativeSubagents;
   let model = policy.models[provider]?.[native.tier] ?? null;
   let orchestrateOnly = Boolean(stage) && policy.orchestrateOnlyStages.includes(stage);
   return {
     stage,
     orchestrateOnly,
-    readOnly: !orchestrateOnly && (readOnly === true || (Boolean(stage) && (policy.readOnlyStages ?? []).includes(stage))),
+    readOnly: Boolean(consultation) || (!orchestrateOnly && (readOnly === true || (Boolean(stage) && (policy.readOnlyStages ?? []).includes(stage)))),
     access,
+    consultation,
     subagents: model ? {
       model,
       tier: native.tier,
@@ -164,7 +172,7 @@ export function claudeRunControls(guard, { hookCommand = runGuardHookCommand(), 
     env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS = String(guard.subagents.maxConcurrent);
     env.ANTHROPIC_SMALL_FAST_MODEL = guard.subagents.model;
   }
-  let matchers = controlFile ? [ALL_TOOLS_MATCHER] : [...new Set([
+  let matchers = controlFile || guard.consultation ? [ALL_TOOLS_MATCHER] : [...new Set([
     ...AGENT_TOOLS,
     ...(guard.orchestrateOnly || guard.readOnly ? [...WRITE_TOOLS, 'Bash', MCP_TOOL_MATCHER] : []),
     ...(guard.access?.enforced ? ['Bash', MCP_TOOL_MATCHER] : []),
@@ -189,6 +197,7 @@ export function claudeRunControls(guard, { hookCommand = runGuardHookCommand(), 
     args.push('--settings', JSON.stringify(settings));
   }
   if (guard.orchestrateOnly || guard.readOnly) args.push('--disallowedTools', ...WRITE_TOOLS);
+  if (guard.consultation) args.push('--tools', consultationBuiltInTools(guard.consultation));
   return {
     env,
     args,
@@ -208,6 +217,9 @@ export function decideToolUse(event, guard, { admit = () => evaluateHostAdmissio
   let tool = String(event?.tool_name ?? '');
   let accessRefusal = decideAccess(tool, event?.tool_input, guard);
   if (accessRefusal) return accessRefusal;
+  if (guard.consultation) {
+    return decideReadOnly(tool, event?.tool_input, guard) ?? decideConsultationTool(tool, event?.tool_input, guard.consultation, RUN_GUARD_MARK);
+  }
   if (AGENT_TOOLS.has(tool)) {
     let refusal = decideSubagent(event?.tool_input, guard, admit);
     if (refusal) return refusal;

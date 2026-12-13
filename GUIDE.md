@@ -49,7 +49,7 @@ list_skills({ cwd: "/project" })
 delegate_task({ resource_group: "review", prompt: "Review PR", skill: "code-reviewer", cwd: "/project" })
 
 ## Peer-Review
-`consult_peer` runs a peer on an enabled provider (the default one unless `provider` names another enabled one) at the routing policy's `consult` tier and returns a structured verdict. For a group-based review, use `delegate_task_readonly` with `resource_group: "review"`.
+`consult_peer` runs a peer on an enabled provider (the default one unless `provider` names another enabled one) at the routing policy's `consult` tier and returns a structured verdict. Its `mode` is `advisory` (default: no tools, answers from the context), `investigative` (reads the granted resources and returns an Evidence section) or `review` (an independent review against `acceptance` and `artifacts`). `modelRouting.consultations` sets the default `mode`, the allowed `modes` and `resources` (`teamMemory`, `projectFiles`, `projectGraph`, `git`) and `enabled`, with `roles` and `stages` layers, the same fields in `projects[id].consultations`, and a task layer in the task scope (`consultation`); each layer only narrows the lists before it (`src/runner/consultation-modes.js`). Every mode runs read-only in its own session: the run guard refuses writes, checks, the board, sub-agents, web access, paths outside the checkout and resources the grant leaves out (`src/runner/consultation-guard.js`). For a group-based review, use `delegate_task_readonly` with `resource_group: "review"`.
 
 **Example:**
 delegate_task_readonly({

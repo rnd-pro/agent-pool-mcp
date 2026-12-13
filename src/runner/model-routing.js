@@ -20,6 +20,7 @@
  */
 
 import { readPortalConfig } from '../runtime/paths.js';
+import { builtInConsultations, mergeConsultations, projectConsultations } from './consultation-modes.js';
 import {
   builtInDelegationLimits,
   builtInNativeSubagents,
@@ -58,6 +59,7 @@ export const OBSERVED_MODEL_DEVIATIONS = Object.freeze(['lower_tier', 'none']);
  * @property {LayerOverrides} overrides
  * @property {{default: RunLimit|null, stages: Record<string, RunLimit>}} limits
  * @property {object} delegation delegation limits, each only lowering the global one (delegation-limits.js)
+ * @property {ReturnType<typeof projectConsultations>} consultations consultation modes, only narrowing the global ones
  *
  * @typedef {object} ModelRoutingPolicy
  * @property {ModelTier} maxTier highest tier allowed without an authorization record
@@ -78,7 +80,8 @@ export const OBSERVED_MODEL_DEVIATIONS = Object.freeze(['lower_tier', 'none']);
  * @property {{default: ApprovalMode, stages: Record<string, ApprovalMode>}} toolCeilings
  * @property {{default: RunLimit, stages: Record<string, RunLimit>}} limits run time limits
  * @property {{maxSteps: number}} escalation tier steps a rework may add, never above maxTier
- * @property {{enabled: boolean}} consultations whether consult_peer may run (its tier is stages.consult)
+ * @property {import('./consultation-modes.js').ConsultationPolicy} consultations whether consult_peer may run
+ *   (its tier is stages.consult), its modes and the resources they read (consultation-modes.js)
  * @property {import('./delegation-limits.js').DelegationLimits} delegation limits of delegated work
  * @property {{onMismatch: 'alert'|'fail', deviations: 'lower_tier'|'none', allowedModels: string[]}} observedModel
  *   a run on another model than its route: an unauthorized model (above the route's tier, premium, unknown)
@@ -176,9 +179,7 @@ export function builtInModelRouting() {
     escalation: {
       maxSteps: 1,
     },
-    consultations: {
-      enabled: true,
-    },
+    consultations: builtInConsultations(),
     delegation: builtInDelegationLimits(),
     observedModel: {
       onMismatch: 'alert',
@@ -324,6 +325,7 @@ function projectLayer(value) {
       stages: runLimitMap(limits.stages),
     },
     delegation: delegationLayer(next.delegation),
+    consultations: projectConsultations(next.consultations),
   };
 }
 
@@ -357,7 +359,6 @@ export function mergeModelRouting(base, override = {}) {
   let toolCeilings = objectOrEmpty(next.toolCeilings);
   let limits = objectOrEmpty(next.limits);
   let escalationSteps = Number(objectOrEmpty(next.escalation).maxSteps);
-  let consultations = objectOrEmpty(next.consultations);
   let observed = objectOrEmpty(next.observedModel);
   let onMismatch = observed.onMismatch;
   let auth = {
@@ -419,9 +420,7 @@ export function mergeModelRouting(base, override = {}) {
     escalation: {
       maxSteps: Number.isInteger(escalationSteps) && escalationSteps >= 0 ? escalationSteps : base.escalation.maxSteps,
     },
-    consultations: {
-      enabled: typeof consultations.enabled === 'boolean' ? consultations.enabled : base.consultations.enabled,
-    },
+    consultations: mergeConsultations(base.consultations, next.consultations),
     delegation: mergeDelegationLimits(base.delegation, next.delegation),
     observedModel: {
       onMismatch: OBSERVED_MODEL_ACTIONS.includes(onMismatch) ? onMismatch : base.observedModel.onMismatch,

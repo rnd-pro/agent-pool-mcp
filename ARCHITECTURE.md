@@ -16,7 +16,7 @@ src/
 ├── server.js               ← MCP server setup + tool routing
 ├── tool-definitions.js     ← Tool schemas (JSON Schema)
 ├── tools/
-│   ├── consult.js          ← Peer review via Antigravity CLI
+│   ├── consult.js          ← Peer consultation: advisory, investigative or review (read-only)
 │   ├── results.js          ← Task store + result formatting (TTL cleanup, ring buffer)
 │   └── skills.js           ← 3-tier skill management (project/global/built-in)
 ├── runner/

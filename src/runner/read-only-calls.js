@@ -127,11 +127,11 @@ function gitSubcommand(words) {
 }
 
 /**
- * The piped or chained parts of a command as [unquoted, original] pairs, or null when the command
- * substitutes commands or writes through a redirection.
+ * The piped or chained parts of a command as [unquoted, original, separator before it] entries, or null
+ * when the command substitutes commands or writes through a redirection.
  *
  * @param {string} command
- * @returns {Array<[string, string]>|null}
+ * @returns {Array<[string, string, string]>|null}
  */
 function commandParts(command) {
   let text = String(command ?? '').trim();
@@ -140,11 +140,13 @@ function commandParts(command) {
   if (!bare || />/.test(bare)) return null;
   let parts = [];
   let start = 0;
+  let separator = '';
   for (let match of bare.matchAll(/&&|\|\||[;|&\n]/g)) {
-    parts.push([bare.slice(start, match.index), text.slice(start, match.index)]);
+    parts.push([bare.slice(start, match.index), text.slice(start, match.index), separator]);
     start = match.index + match[0].length;
+    separator = match[0];
   }
-  parts.push([bare.slice(start), text.slice(start)]);
+  parts.push([bare.slice(start), text.slice(start), separator]);
   return parts;
 }
 
@@ -234,3 +236,116 @@ export function isReadOnlyMcpCall(tool, input = {}) {
   if (name === BOARD_TOOL) return BOARD_READ_OR_DELEGATE_ACTIONS.has(String(args.action ?? ''));
   return READ_ONLY_MCP_TOOL.test(name.replace(WORKSPACE_TOOL_PREFIX, ''));
 }
+
+// Reads that touch no file: they use no consultation resource.
+const FILE_FREE_COMMANDS = new Set([
+  'cd',
+  'pwd',
+  'which',
+  'basename',
+  'date',
+  'dirname',
+  'echo',
+  'false',
+  'printf',
+  'true',
+]);
+
+// Filters that read only the pipe when they name no file: the number of operands they take besides files.
+const STDIN_FILTERS = {
+  head: 0,
+  tail: 0,
+  sort: 0,
+  uniq: 0,
+  wc: 0,
+  nl: 0,
+  cut: 0,
+  tr: 2,
+  grep: 1,
+  rg: 1,
+  jq: 1,
+};
+
+/**
+ * @param {string[]} words a filter's words, unquoted
+ * @param {number} operands
+ * @returns {boolean} the filter names no file
+ */
+function pipeOnly(words, operands) {
+  let named = words.slice(1).filter((word, index, list) => !word.startsWith('-') && !/^\d+$/.test(word) && !/^-[nc]$/.test(list[index - 1] ?? ''));
+  return named.length <= operands;
+}
+
+/**
+ * The resources a read-only shell command uses (consultation-modes.js): `git` for git reads,
+ * `projectGraph` for Project Graph reads, `projectFiles` for file reads. Null when a part is not a plain
+ * read: a check, a write, the board CLI, a redirection or a command substitution.
+ *
+ * @param {string} command
+ * @returns {string[]|null}
+ */
+export function readCommandResources(command) {
+  let parts = commandParts(command);
+  if (!parts) return null;
+  let used = new Set();
+  for (let [part, original, separator] of parts) {
+    let words = part.trim().split(/\s+/).filter(Boolean);
+    if (!words.length) continue;
+    let [name, first] = words;
+    if (separator === '|' && name in STDIN_FILTERS && pipeOnly(words, STDIN_FILTERS[name])) continue;
+    if (name === 'git') {
+      if (!READ_ONLY_GIT.has(gitSubcommand(words.slice(1)))) return null;
+      used.add('git');
+      continue;
+    }
+    let graphCli = (name === 'npx' && first === 'project-graph-mcp') || (name === 'node' && /project-graph/.test(first ?? ''));
+    if (graphCli) {
+      if (!PROJECT_GRAPH_READS.test(original)) return null;
+      used.add('projectGraph');
+      continue;
+    }
+    if (FILE_FREE_COMMANDS.has(name)) continue;
+    let fileRead = name === 'find'
+      ? !FIND_ACTIONS.test(part)
+      : name === 'sed'
+        ? !words.some(word => /^-[a-zA-Z]*i/.test(word) || word.startsWith('--in-place'))
+        : READ_ONLY_COMMANDS.has(name) || READ_ONLY_TEXT_COMMANDS.has(name);
+    if (!fileRead) return null;
+    used.add('projectFiles');
+  }
+  return [...used];
+}
+
+/**
+ * The tool an MCP call reaches: `mcp__<server>__<tool>`, the hub's `call_tool` by the tool it forwards.
+ *
+ * @param {string} tool
+ * @param {object} [input]
+ * @returns {{server: string, name: string, forwarded: boolean, args: object}}
+ */
+export function mcpCallTarget(tool, input = {}) {
+  let [, server = '', ...rest] = String(tool).split('__');
+  let name = rest.join('__');
+  let args = input && typeof input === 'object' ? input : {};
+  let forwarded = name === HUB_CALL_TOOL;
+  if (forwarded) {
+    name = String(args.name ?? '');
+    args = args.arguments && typeof args.arguments === 'object' ? args.arguments : {};
+  }
+  return {
+    server,
+    name,
+    forwarded,
+    args,
+  };
+}
+
+/**
+ * @param {string} name a tool name as the hub forwards it
+ * @returns {boolean} a Google Workspace tool of the hub
+ */
+export function isWorkspaceToolName(name) {
+  return WORKSPACE_TOOL_PREFIX.test(name);
+}
+
+export { BOARD_TOOL };

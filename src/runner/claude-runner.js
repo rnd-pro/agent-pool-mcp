@@ -399,6 +399,7 @@ function runStats(events, resumed, runGuard, previousSession, started) {
     guard: {
       stage: runGuard.stage,
       orchestrateOnly: runGuard.orchestrateOnly,
+      consultation: runGuard.consultation?.mode ?? null,
       refused: countGuardRefusals(events),
     },
   };

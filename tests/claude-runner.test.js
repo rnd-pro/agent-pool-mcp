@@ -390,7 +390,7 @@ for (const event of events) console.log(JSON.stringify(event));
     assert.deepEqual(args.slice(disallowed + 1, disallowed + 5), ['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
     assert.equal(result.stats.subagents.model, 'claude-haiku-5-5');
     assert.equal(result.stats.subagents.maxConcurrent, 2);
-    assert.deepEqual(result.stats.guard, { stage: 'orchestrate', orchestrateOnly: true, refused: 0 });
+    assert.deepEqual(result.stats.guard, { stage: 'orchestrate', orchestrateOnly: true, consultation: null, refused: 0 });
   });
 
   it('leaves no process between turns: each turn exits, the next resumes the session', async () => {
