@@ -5,7 +5,8 @@
   "description": "MCP Server for multi-agent task delegation and orchestration via Codex CLI",
   "main": "index.js",
   "bin": {
-    "agent-pool-mcp": "index.js"
+    "agent-pool-mcp": "index.js",
+    "agent-pool": "src/operations/cli.js"
   },
   "files": [
     "index.js",

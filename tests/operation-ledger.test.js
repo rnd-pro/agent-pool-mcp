@@ -1,0 +1,244 @@
+// Durable operation leases in the slot ledger with an injected clock, process table and metrics: idempotency,
+// adoption after a restart, PID reuse, heartbeat expiry, orphaned trees, cancel and the bounded history
+// (audit acceptance A4 and parts of A7). No real process is signalled.
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { SlotLedger } from '../src/runner/slot-ledger.js';
+import { injectedSignals } from '../src/operations/host-signals.js';
+import { OperationLedger, ADOPTION_WINDOW_MS, sanitizeLabel } from '../src/operations/operation-ledger.js';
+import { resolveHostResourcesPolicy, resolveVector } from '../src/operations/profiles.js';
+
+const SIGNALS = injectedSignals({
+  cpuCount: 14,
+  load1m: 0,
+  totalMb: 24576,
+  availableMb: 20000,
+  pressureLevel: 1,
+  swapTotalMb: 7168,
+  swapUsedMb: 100,
+  gpuUtilizationPct: 0,
+  diskFreeMb: 100_000,
+});
+
+function fixture({ historyLimit = 200 } = {}) {
+  let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'op-ledger-'));
+  let clock = { now: 1_000_000 };
+  let processes = new Map();
+  let policy = resolveHostResourcesPolicy({ rampMs: 0, historyLimit });
+  let make = () => new OperationLedger({
+    ledger: new SlotLedger({ dir, now: () => clock.now }),
+    readSignals: () => SIGNALS,
+    readPolicy: () => policy,
+    readTable: () => ({ readAt: clock.now, rows: new Map(processes) }),
+    pidExists: pid => processes.has(pid),
+    now: () => clock.now,
+    host: 'test-host',
+  });
+  let spawnProcess = (pid, name = 'node', { pgid = pid, startedAt = clock.now - 1000 } = {}) => {
+    let row = { pid, ppid: 1, pgid, startedAt, rssKb: 1000, cpuPct: 0, cpuSeconds: 0, name };
+    processes.set(pid, row);
+    return { pid, startedAt, name };
+  };
+  return { dir, clock, processes, policy, make, spawnProcess };
+}
+
+function request(policy, holder, profile = 'build', extra = {}) {
+  let { vector, light } = resolveVector(policy, profile);
+  return {
+    key: extra.key ?? `auto:${Math.random()}`,
+    explicitKey: Boolean(extra.key),
+    profile,
+    vector,
+    light,
+    holder,
+    project: extra.project ?? 'P',
+    taskId: extra.taskId ?? 'T-1',
+    label: extra.label ?? 'fixture',
+    command: 'npm',
+  };
+}
+
+describe('operation leases in the slot ledger', () => {
+  let ctx;
+  beforeEach(() => {
+    ctx = fixture();
+  });
+  afterEach(() => {
+    fs.rmSync(ctx.dir, { recursive: true, force: true });
+  });
+
+  it('grants at once when the vector fits and keeps the slots untouched', async () => {
+    let ops = ctx.make();
+    let holder = ctx.spawnProcess(500);
+    let { lease } = await ops.request(request(ctx.policy, holder));
+    assert.equal(lease.state, 'granted');
+    assert.equal(lease.lane, 'main');
+    let stored = JSON.parse(fs.readFileSync(path.join(ctx.dir, 'slots.json'), 'utf8'));
+    assert.deepEqual(stored.slots, {});
+    assert.ok(stored.operations[lease.leaseId]);
+  });
+
+  it('is idempotent on the key: the same holder gets its lease, another holder is a duplicate', async () => {
+    let ops = ctx.make();
+    let holder = ctx.spawnProcess(500);
+    let first = await ops.request(request(ctx.policy, holder, 'build', { key: 'T-1:build' }));
+    let again = await ops.request(request(ctx.policy, holder, 'build', { key: 'T-1:build' }));
+    assert.equal(again.lease.leaseId, first.lease.leaseId);
+    let other = await ops.request(request(ctx.policy, ctx.spawnProcess(501), 'build', { key: 'T-1:build' }));
+    assert.equal(other.lease, null);
+    assert.equal(other.duplicate.active.leaseId, first.lease.leaseId);
+    assert.equal(Object.keys(ops.read().operations).length, 1);
+  });
+
+  it('returns the recorded result of a finished request with the same explicit key (no second run)', async () => {
+    let ops = ctx.make();
+    let holder = ctx.spawnProcess(500);
+    let { lease } = await ops.request(request(ctx.policy, holder, 'build', { key: 'T-1:build' }));
+    await ops.release(lease.leaseId, { exitReason: 'success', exitCode: 0 });
+    let repeat = await ops.request(request(ctx.policy, ctx.spawnProcess(502), 'build', { key: 'T-1:build' }));
+    assert.equal(repeat.lease, null);
+    assert.equal(repeat.duplicate.finished.leaseId, lease.leaseId);
+    assert.equal(repeat.duplicate.finished.exitCode, 0);
+  });
+
+  it('A4: a SIGKILLed holder releases its lease at the next sweep and the waiter behind it is granted once', async () => {
+    let ops = ctx.make();
+    let holderA = ctx.spawnProcess(600);
+    let holderB = ctx.spawnProcess(601);
+    let a = await ops.request(request(ctx.policy, holderA, 'browser', { taskId: 'A' }));
+    let b = await ops.request(request(ctx.policy, holderB, 'browser', { taskId: 'B' }));
+    assert.equal(a.lease.state, 'granted');
+    assert.equal(b.lease.state, 'waiting');
+    assert.equal(b.lease.wait.reason, 'exclusive_held');
+    ctx.processes.delete(600);
+    ctx.clock.now += 1000;
+    let after = await ops.heartbeat(b.lease.leaseId);
+    assert.equal(after.state, 'granted');
+    assert.equal(ops.read().operations[a.lease.leaseId], undefined);
+    let history = ops.history();
+    assert.equal(history.at(-1).exitReason, 'abandoned_granted');
+    ctx.clock.now += 1000;
+    let again = await ops.heartbeat(b.lease.leaseId);
+    assert.equal(again.grantedAt, after.grantedAt, 'granted exactly once');
+  });
+
+  it('A4: a live PID with a different start time is PID reuse: the lease is released without any signal', async () => {
+    let ops = ctx.make();
+    let holder = ctx.spawnProcess(700);
+    let { lease } = await ops.request(request(ctx.policy, holder, 'build'));
+    await ops.markRunning(lease.leaseId, {
+      rootPid: 701,
+      pgid: 701,
+      startedAt: ctx.clock.now,
+      name: 'npm',
+      identity: ctx.spawnProcess(701, 'npm', { startedAt: ctx.clock.now }),
+    });
+    // Both the holder and the tree root end, and unrelated processes get the same PIDs later.
+    ctx.processes.delete(700);
+    ctx.processes.delete(701);
+    ctx.clock.now += 60_000;
+    ctx.spawnProcess(700, 'node', { startedAt: ctx.clock.now - 10 });
+    ctx.spawnProcess(701, 'npm', { startedAt: ctx.clock.now - 10, pgid: 999 });
+    let ledger = ctx.make();
+    await ledger.transact(() => {});
+    assert.equal(ledger.read().operations[lease.leaseId], undefined);
+    assert.equal(ledger.history().at(-1).exitReason, 'holder_lost');
+  });
+
+  it('keeps an orphaned tree counted until it ends, then releases it', async () => {
+    let ops = ctx.make();
+    let holder = ctx.spawnProcess(800);
+    let { lease } = await ops.request(request(ctx.policy, holder, 'build'));
+    let root = ctx.spawnProcess(801, 'npm', { startedAt: ctx.clock.now });
+    await ops.markRunning(lease.leaseId, { rootPid: 801, pgid: 801, startedAt: root.startedAt, name: 'npm', identity: root });
+    ctx.processes.delete(800);
+    ctx.clock.now += 1000;
+    await ops.transact(() => {});
+    assert.equal(ops.read().operations[lease.leaseId].state, 'orphaned');
+    ctx.processes.delete(801);
+    ctx.clock.now += 1000;
+    await ops.transact(() => {});
+    assert.equal(ops.read().operations[lease.leaseId], undefined);
+    assert.equal(ops.history().at(-1).exitReason, 'orphan_ended');
+  });
+
+  it('expires a lease after three missed heartbeats', async () => {
+    let ops = ctx.make();
+    let holder = ctx.spawnProcess(900);
+    let { lease } = await ops.request(request(ctx.policy, holder, 'build'));
+    ctx.clock.now += ctx.policy.heartbeatMs * 3 + 1;
+    await ops.transact(() => {});
+    assert.equal(ops.read().operations[lease.leaseId], undefined);
+  });
+
+  it('A4: a waiter whose holder died keeps its place for adoption by the same key, and runs once', async () => {
+    let ops = ctx.make();
+    let blocker = await ops.request(request(ctx.policy, ctx.spawnProcess(1000), 'browser', { taskId: 'blocker' }));
+    let original = await ops.request(request(ctx.policy, ctx.spawnProcess(1001), 'browser', { key: 'T-9:e2e', taskId: 'T-9' }));
+    assert.equal(original.lease.state, 'waiting');
+    ctx.processes.delete(1001);
+    ctx.clock.now += 1000;
+    await ops.transact(() => {});
+    assert.ok(ops.read().operations[original.lease.leaseId].holderLost);
+    // A restarted caller asks again with the same key and adopts the waiter (same lease, same place).
+    let restarted = ctx.make();
+    let adopted = await restarted.request(request(ctx.policy, ctx.spawnProcess(1002), 'browser', { key: 'T-9:e2e', taskId: 'T-9' }));
+    assert.equal(adopted.adopted, true);
+    assert.equal(adopted.lease.leaseId, original.lease.leaseId);
+    assert.equal(adopted.lease.requestedAt, original.lease.requestedAt);
+    await restarted.release(blocker.lease.leaseId, { exitReason: 'success', exitCode: 0 });
+    let granted = await restarted.heartbeat(original.lease.leaseId);
+    assert.equal(granted.state, 'granted');
+    let leases = Object.values(restarted.read().operations).filter(item => item.keyHash === granted.keyHash);
+    assert.equal(leases.length, 1);
+  });
+
+  it('drops an unadopted waiter after the adoption window', async () => {
+    let ops = ctx.make();
+    await ops.request(request(ctx.policy, ctx.spawnProcess(1100), 'browser'));
+    let waiting = await ops.request(request(ctx.policy, ctx.spawnProcess(1101), 'browser'));
+    ctx.processes.delete(1101);
+    ctx.clock.now += 1000;
+    await ops.transact(() => {});
+    ctx.clock.now += ADOPTION_WINDOW_MS + 1;
+    ctx.spawnProcess(1100, 'node', { startedAt: ops.read().operations[Object.keys(ops.read().operations)[0]].holder.startedAt });
+    await ops.transact(() => {});
+    assert.equal(ops.read().operations[waiting.lease.leaseId], undefined);
+    assert.equal(ops.history().at(-1).exitReason, 'abandoned_waiting');
+  });
+
+  it('A7: cancel of a waiting lease marks it; the holder withdraws it and it never starts', async () => {
+    let ops = ctx.make();
+    await ops.request(request(ctx.policy, ctx.spawnProcess(1200), 'browser'));
+    let waiting = await ops.request(request(ctx.policy, ctx.spawnProcess(1201), 'browser'));
+    let cancel = await ops.cancel(waiting.lease.leaseId);
+    assert.equal(cancel.found, true);
+    assert.equal(cancel.state, 'waiting');
+    let lease = await ops.get(waiting.lease.leaseId);
+    assert.ok(lease.cancelRequestedAt);
+    assert.equal(lease.grantedAt, undefined);
+  });
+
+  it('keeps the history bounded and sanitized', async () => {
+    ctx = fixture({ historyLimit: 3 });
+    let ops = ctx.make();
+    for (let index = 0; index < 5; index++) {
+      let { lease } = await ops.request(request(ctx.policy, ctx.spawnProcess(1300 + index), 'light-test', {
+        label: `run TOKEN=abc123 with ${'x'.repeat(30)} ${index}`,
+      }));
+      await ops.release(lease.leaseId, { exitReason: 'success', exitCode: 0 });
+    }
+    let history = ops.history();
+    assert.equal(history.length, 3);
+    for (let entry of history) {
+      assert.doesNotMatch(JSON.stringify(entry), /abc123|xxxxxxxxxxxxxxxxxxxxxxxx/);
+      assert.equal(entry.command, 'npm');
+      assert.ok(Number.isFinite(entry.queueMs));
+    }
+    assert.equal(sanitizeLabel('npm test --token=secret'), 'npm test [redacted]');
+  });
+});

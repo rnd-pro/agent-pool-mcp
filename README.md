@@ -104,6 +104,10 @@ Restrict tool usage for specific tasks using YAML policies:
 
 One configuration names the enabled providers (built in: Claude Code only) and the default; a disabled provider is refused on every launch path and never used as a fallback. One layered resource policy (global, project, role, stage, task within ceilings) names the exact model, tool ceiling and run limits of every run; the Portal resolves it, and Agent Pool enforces the resolved route on every launch, retry and resume, refuses API-key logins and paid overage, and checks the models a run actually used. Inside Claude Code runs it also pins native sub-agents to the routine model with a concurrency limit and host admission, and keeps orchestrate-only stages from executing. See [GUIDE.md](GUIDE.md#providers-and-models).
 
+### Host operations
+
+`agent-pool op run --profile <profile> -- <command>` queues a test suite, build, install, browser run, render or dev server for host capacity across projects and agents, runs it in its own process group and releases on exit. Waiting needs no model: an agent starts it in the background and is woken when it exits. Profiles and the host budget are policy data in the Portal's resource editor. See [ARCHITECTURE.md](ARCHITECTURE.md#operation-leases).
+
 ### Security
 
 - **Path Traversal Protection** — all skill and policy operations are sanitized to prevent access outside designated directories
@@ -178,6 +182,8 @@ npx agent-pool-mcp --check      # Doctor mode: diagnose prerequisites
 npx agent-pool-mcp --init       # Create template config (for SSH runners)
 npx agent-pool-mcp --version    # Show version
 npx agent-pool-mcp --help       # Full help
+npx agent-pool-mcp op run --profile heavy-test -- npm test   # Queue an operation for host capacity
+npx agent-pool-mcp op status    # Host signals, leases, waiters and history
 ```
 
 ### Shturman Benchmark

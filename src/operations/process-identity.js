@@ -1,0 +1,238 @@
+/**
+ * Process start identity and owned process trees. A recorded process is "the same process" only while its
+ * PID, start time (within START_TOLERANCE_MS) and program name all match: a PID alone never proves
+ * ownership, because the system reuses PIDs. The start time comes from `ps -o etime=` (the rule of the
+ * Portal's MCP server registry), so it works on macOS and Linux without root.
+ *
+ * Only names, sizes and times are read from the process table, never command lines or environments.
+ *
+ * @module agent-pool/operations/process-identity
+ */
+import { execFileSync } from 'node:child_process';
+import path from 'node:path';
+
+/** Start times from `etime` have a 1 s resolution and drift with the read time. */
+export const START_TOLERANCE_MS = 3000;
+
+/**
+ * @typedef {object} ProcessRow
+ * @property {number} pid
+ * @property {number} ppid
+ * @property {number} pgid
+ * @property {number} startedAt epoch ms (from etime)
+ * @property {number} rssKb
+ * @property {number} cpuPct
+ * @property {number} cpuSeconds
+ * @property {string} name program basename
+ */
+
+/**
+ * @typedef {object} ProcessIdentity
+ * @property {number} pid
+ * @property {number} startedAt
+ * @property {string} name
+ */
+
+/**
+ * @typedef {object} ProcessTable
+ * @property {number} readAt
+ * @property {Map<number, ProcessRow>} rows
+ */
+
+/**
+ * `[[dd-]hh:]mm:ss` to seconds.
+ * @param {string} text
+ * @returns {number}
+ */
+export function parseElapsed(text) {
+  let [days, clock] = text.includes('-') ? text.split('-') : ['0', text];
+  let seconds = clock.split(':').map(Number).reduce((total, part) => total * 60 + part, 0);
+  return seconds + Number(days) * 86400;
+}
+
+/**
+ * `[[dd-]hh:]mm:ss.cc` cumulative CPU time to seconds.
+ * @param {string} text
+ * @returns {number}
+ */
+function parseCpuTime(text) {
+  let [days, clock] = text.includes('-') ? text.split('-') : ['0', text];
+  let seconds = clock.split(':').map(Number).reduce((total, part) => total * 60 + part, 0);
+  return seconds + Number(days) * 86400;
+}
+
+/**
+ * Parse `ps -axo pid=,ppid=,pgid=,etime=,rss=,pcpu=,time=,comm=`.
+ * @param {string} text
+ * @param {number} readAt
+ * @returns {ProcessTable}
+ */
+export function parseProcessTable(text, readAt) {
+  let rows = new Map();
+  for (let line of String(text).split('\n')) {
+    let match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\d+)\s+([\d.]+)\s+(\S+)\s+(.+?)\s*$/.exec(line);
+    if (!match) continue;
+    let pid = Number(match[1]);
+    rows.set(pid, {
+      pid,
+      ppid: Number(match[2]),
+      pgid: Number(match[3]),
+      startedAt: readAt - parseElapsed(match[4]) * 1000,
+      rssKb: Number(match[5]),
+      cpuPct: Number(match[6]),
+      cpuSeconds: parseCpuTime(match[7]),
+      name: path.basename(match[8]),
+    });
+  }
+  return {
+    readAt,
+    rows,
+  };
+}
+
+/**
+ * Read the host process table once (names only).
+ * @param {{now?: () => number, run?: (command: string, args: string[]) => string}} [options]
+ * @returns {ProcessTable}
+ */
+export function readProcessTable({
+  now = Date.now,
+  run = (command, args) => execFileSync(command, args, {
+    encoding: 'utf8',
+    timeout: 5000,
+    maxBuffer: 16 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  }),
+} = {}) {
+  let readAt = now();
+  return parseProcessTable(run('ps', ['-axo', 'pid=,ppid=,pgid=,etime=,rss=,pcpu=,time=,comm=']), readAt);
+}
+
+/**
+ * Does a process with this PID exist (any owner)? Used only to confirm that a PID missing from a process
+ * table read a moment ago is really gone; never as proof of identity.
+ * @param {number} pid
+ * @returns {boolean}
+ */
+export function processExists(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+/**
+ * @param {ProcessRow} row
+ * @returns {ProcessIdentity}
+ */
+export function identityOf(row) {
+  return {
+    pid: row.pid,
+    startedAt: row.startedAt,
+    name: row.name,
+  };
+}
+
+/**
+ * Is the recorded identity the process now in the table?
+ * - `alive`: same PID, start time and name;
+ * - `gone`: no process with that PID;
+ * - `reused`: a different process holds the PID now (never signal it).
+ *
+ * @param {ProcessIdentity|null|undefined} identity
+ * @param {ProcessTable} table
+ * @returns {'alive'|'gone'|'reused'|'unknown'}
+ */
+export function identityState(identity, table) {
+  if (!identity || !Number.isInteger(identity.pid)) return 'unknown';
+  let row = table.rows.get(identity.pid);
+  if (!row) return 'gone';
+  if (Math.abs(row.startedAt - identity.startedAt) > START_TOLERANCE_MS || row.name !== identity.name) return 'reused';
+  return 'alive';
+}
+
+/**
+ * The live members of an operation's tree: the root's process group and every descendant of the root
+ * (descendants may move to their own group, as a browser launcher does). A row counts only when it started
+ * after the root (minus the tolerance), so an unrelated older process is never included.
+ *
+ * @param {{rootPid: number, pgid: number, startedAt: number}} tree
+ * @param {ProcessTable} table
+ * @returns {ProcessRow[]}
+ */
+export function treeMembers(tree, table) {
+  let earliest = tree.startedAt - START_TOLERANCE_MS;
+  let members = new Map();
+  for (let row of table.rows.values()) {
+    if (row.pgid === tree.pgid && row.startedAt >= earliest) members.set(row.pid, row);
+  }
+  let children = new Map();
+  for (let row of table.rows.values()) {
+    if (!children.has(row.ppid)) children.set(row.ppid, []);
+    children.get(row.ppid).push(row);
+  }
+  let queue = [tree.rootPid, ...members.keys()];
+  while (queue.length) {
+    let pid = queue.shift();
+    for (let child of children.get(pid) ?? []) {
+      if (members.has(child.pid) || child.startedAt < earliest) continue;
+      members.set(child.pid, child);
+      queue.push(child.pid);
+    }
+  }
+  return [...members.values()];
+}
+
+/**
+ * Usage of a tree at one sample: summed RSS, CPU percent and CPU seconds of its live members.
+ * @param {ProcessRow[]} members
+ * @returns {{processes: number, rssMb: number, cpuPct: number, cpuSeconds: number}}
+ */
+export function treeUsage(members) {
+  return {
+    processes: members.length,
+    rssMb: members.reduce((sum, row) => sum + row.rssKb, 0) / 1024,
+    cpuPct: members.reduce((sum, row) => sum + row.cpuPct, 0),
+    cpuSeconds: members.reduce((sum, row) => sum + row.cpuSeconds, 0),
+  };
+}
+
+/**
+ * Signal an owned tree: its process group, then each recorded descendant that is still the same process
+ * (identity check) and left the group. Returns what was signalled; never throws.
+ *
+ * @param {{pgid: number, startedAt: number, descendants?: ProcessIdentity[]}} tree
+ * @param {NodeJS.Signals} signal
+ * @param {ProcessTable} table
+ * @param {{kill?: (pid: number, signal: NodeJS.Signals) => void}} [options]
+ * @returns {{group: boolean, descendants: number[]}}
+ */
+export function signalOwnedTree(tree, signal, table, { kill = (pid, sig) => process.kill(pid, sig) } = {}) {
+  let result = {
+    group: false,
+    descendants: [],
+  };
+  let earliest = tree.startedAt - START_TOLERANCE_MS;
+  let groupAlive = [...table.rows.values()].some(row => row.pgid === tree.pgid && row.startedAt >= earliest);
+  if (groupAlive) {
+    try {
+      kill(-tree.pgid, signal);
+      result.group = true;
+    } catch {
+      // the group ended between the read and the signal
+    }
+  }
+  for (let identity of tree.descendants ?? []) {
+    let row = table.rows.get(identity.pid);
+    if (!row || row.pgid === tree.pgid || identityState(identity, table) !== 'alive') continue;
+    try {
+      kill(row.pgid === row.pid ? -row.pid : row.pid, signal);
+      result.descendants.push(identity.pid);
+    } catch {
+      // gone already
+    }
+  }
+  return result;
+}

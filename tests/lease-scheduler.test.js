@@ -1,0 +1,236 @@
+// Operation admission decided with injected metrics (audit acceptance A1, A2, A8, A9, A10): no host load is
+// produced; a discrete-event simulation drives planGrants() over fixture minutes.
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { injectedSignals } from '../src/operations/host-signals.js';
+import { planGrants, computeCapacity } from '../src/operations/lease-scheduler.js';
+import { SHARED_BROWSER_KEY, resolveHostResourcesPolicy, resolveVector } from '../src/operations/profiles.js';
+
+const AMPLE = {
+  cpuCount: 14,
+  load1m: 0,
+  totalMb: 24576,
+  availableMb: 20000,
+  pressureLevel: 1,
+  swapTotalMb: 7168,
+  swapUsedMb: 1000,
+  gpuUtilizationPct: 0,
+  diskFreeMb: 100_000,
+};
+
+function policyWith(overrides = {}) {
+  return resolveHostResourcesPolicy({
+    rampMs: 0,
+    ...overrides,
+  });
+}
+
+let seq = 0;
+function lease(policy, profile, { project = 'P', taskId = null, priority = 1, requestedAt = 0, overrides = {} } = {}) {
+  let { vector, light } = resolveVector(policy, profile, overrides);
+  seq += 1;
+  return {
+    leaseId: `op-${String(seq).padStart(4, '0')}`,
+    profile,
+    vector,
+    light,
+    state: 'waiting',
+    project,
+    taskId: taskId ?? `${project}-${profile}-${seq}`,
+    priority,
+    requestedAt,
+  };
+}
+
+/**
+ * Run leases with fixed durations: grant with planGrants at every event, release at the end of each run.
+ * @returns {{leases: object[], trace: Array<{at: number, granted: string[]}>}}
+ */
+function simulate({ leases, durations, policy, signals = injectedSignals(AMPLE), until = 3_600_000, arrivals = [] }) {
+  let all = [...leases];
+  let pendingArrivals = [...arrivals].sort((a, b) => a.requestedAt - b.requestedAt);
+  let now = 0;
+  let trace = [];
+  let ends = new Map();
+  for (;;) {
+    while (pendingArrivals.length && pendingArrivals[0].requestedAt <= now) all.push(pendingArrivals.shift());
+    let plan = planGrants(all, signals, policy, now);
+    for (let { leaseId, lane } of plan.grants) {
+      let item = all.find(entry => entry.leaseId === leaseId);
+      item.state = 'running';
+      item.lane = lane;
+      item.grantedAt = now;
+      item.startedAt = now;
+      ends.set(leaseId, now + durations(item));
+    }
+    for (let [leaseId, wait] of Object.entries(plan.waits)) all.find(entry => entry.leaseId === leaseId).wait = wait;
+    if (plan.grants.length) trace.push({ at: now, granted: plan.grants.map(item => item.leaseId) });
+    let nextEnd = Math.min(...ends.values());
+    let nextArrival = pendingArrivals.length ? pendingArrivals[0].requestedAt : Infinity;
+    let next = Math.min(nextEnd, nextArrival);
+    if (!Number.isFinite(next) || next > until) break;
+    now = next;
+    for (let [leaseId, end] of [...ends]) {
+      if (end > now) continue;
+      ends.delete(leaseId);
+      let item = all.find(entry => entry.leaseId === leaseId);
+      item.state = 'done';
+      item.endedAt = now;
+    }
+  }
+  return {
+    leases: all,
+    trace,
+  };
+}
+
+const mean = values => values.reduce((sum, value) => sum + value, 0) / values.length;
+const median = (values) => {
+  let sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor((sorted.length - 1) / 2)];
+};
+
+describe('operation admission with injected metrics', () => {
+  it('A1: competing projects progress fairly and light tests keep moving while builds queue', (t) => {
+    let policy = policyWith();
+    let leases = [];
+    for (let project of ['P', 'Q']) {
+      for (let index = 0; index < 3; index++) leases.push(lease(policy, 'build', { project, requestedAt: 0 }));
+      for (let index = 0; index < 5; index++) leases.push(lease(policy, 'light-test', { project, requestedAt: 0 }));
+    }
+    let { leases: done, trace } = simulate({
+      leases,
+      policy,
+      durations: item => (item.profile === 'build' ? 60_000 : 3_000),
+    });
+    let wait = item => item.grantedAt - item.requestedAt;
+    let firstRelease = Math.min(...done.filter(item => item.endedAt !== undefined).map(item => item.endedAt));
+    for (let project of ['P', 'Q']) {
+      let firstGrant = Math.min(...done.filter(item => item.project === project).map(item => item.grantedAt));
+      assert.ok(firstGrant <= firstRelease, `${project} gets an operation within one release cycle`);
+    }
+    let buildWait = project => mean(done.filter(item => item.project === project && item.profile === 'build').map(wait));
+    let [waitP, waitQ] = [buildWait('P'), buildWait('Q')];
+    assert.ok(Math.max(waitP, waitQ) <= 2 * Math.max(1, Math.min(waitP, waitQ)), `build waits P ${waitP} Q ${waitQ}`);
+    let lightWaits = done.filter(item => item.profile === 'light-test').map(wait);
+    t.diagnostic(`A1 mean build wait P ${waitP} ms, Q ${waitQ} ms; median light-test wait ${median(lightWaits)} ms; first release at ${firstRelease} ms`);
+    assert.ok(median(lightWaits) < 5_000, `median light wait ${median(lightWaits)} ms`);
+    assert.ok(done.some(item => item.profile === 'build' && wait(item) > 0), 'builds did queue');
+    assert.ok(trace.length > 0);
+  });
+
+  it('A2: the shared browser has one holder; the others wait on exclusive_held with the holder task', () => {
+    let policy = policyWith();
+    let leases = [1, 2, 3].map(index => lease(policy, 'browser', { project: `B${index}`, requestedAt: index }));
+    let plan = planGrants(leases, injectedSignals(AMPLE), policy, 10);
+    assert.equal(plan.grants.length, 1);
+    let holder = leases.find(item => item.leaseId === plan.grants[0].leaseId);
+    for (let item of leases.filter(entry => entry !== holder)) {
+      let wait = plan.waits[item.leaseId];
+      assert.equal(wait.reason, 'exclusive_held');
+      assert.equal(wait.dimension, SHARED_BROWSER_KEY);
+      assert.equal(wait.blockedBy[0].taskId, holder.taskId);
+    }
+    let { trace, leases: done } = simulate({
+      leases: leases.map(item => ({ ...item, state: 'waiting' })),
+      policy,
+      durations: () => 10_000,
+    });
+    // No two holders at once: grants are one at a time, each at the previous release.
+    assert.deepEqual(trace.map(step => step.granted.length), [1, 1, 1]);
+    let intervals = done.map(item => [item.grantedAt, item.endedAt]).sort((a, b) => a[0] - b[0]);
+    for (let index = 1; index < intervals.length; index++) assert.ok(intervals[index][0] >= intervals[index - 1][1]);
+  });
+
+  it('A8: without a GPU metric, renders are granted by reservation accounting and wait on metric_unknown:gpu', () => {
+    let policy = policyWith();
+    let signals = injectedSignals({
+      ...AMPLE,
+      gpuUtilizationPct: null,
+    });
+    let renders = [lease(policy, 'render', { requestedAt: 0 }), lease(policy, 'render', { project: 'Q', requestedAt: 1 })];
+    let plan = planGrants(renders, signals, policy, 5);
+    assert.equal(plan.grants.length, 1);
+    let wait = plan.waits[renders[1].leaseId];
+    assert.equal(wait.reason, 'metric_unknown');
+    assert.equal(wait.dimension, 'gpu');
+    let { leases: done } = simulate({
+      leases: renders.map(item => ({ ...item, state: 'waiting' })),
+      policy,
+      signals,
+      durations: () => 20_000,
+    });
+    assert.ok(done.every(item => item.state === 'done'), 'nothing blocks permanently');
+  });
+
+  it('A8: a measured busy GPU holds GPU leases with host_gpu', () => {
+    let policy = policyWith();
+    let plan = planGrants([lease(policy, 'render')], injectedSignals({ ...AMPLE, gpuUtilizationPct: 95 }), policy, 0);
+    assert.equal(plan.grants.length, 0);
+    assert.equal(Object.values(plan.waits)[0].reason, 'host_gpu');
+  });
+
+  it('A9: aging grants a normal build within the aging limit under a stream of high-priority light tests', (t) => {
+    let run = (agingMs) => {
+      let policy = policyWith({ agingMs });
+      let build = lease(policy, 'build', { project: 'B', priority: 1, requestedAt: 10_000 });
+      let arrivals = [];
+      // 30 fixture minutes of high-priority light tests, 3.5 per second for 3 s each: about 10.5 cores of
+      // the 12 the main budget and the light lane hold together, so freed cores keep going to them.
+      for (let at = 0; at < 30 * 60_000; at += 286) {
+        arrivals.push(lease(policy, 'light-test', { project: 'L', priority: 2, requestedAt: at }));
+      }
+      let { leases: done } = simulate({
+        leases: [],
+        arrivals: [build, ...arrivals],
+        policy,
+        durations: item => (item.profile === 'build' ? 60_000 : 3_000),
+        until: 30 * 60_000,
+      });
+      return done.find(item => item.leaseId === build.leaseId);
+    };
+    let aged = run(5 * 60_000);
+    assert.ok(Number.isFinite(aged.grantedAt), 'the build was granted');
+    let waited = aged.grantedAt - aged.requestedAt;
+    assert.ok(waited <= 5 * 60_000 + 3_000, `granted after ${waited} ms (aging limit 300000 ms plus one light test)`);
+    t.diagnostic(`A9 build granted after ${waited} ms with agingMs 300000`);
+    let notAged = run(24 * 3_600_000);
+    assert.ok(!Number.isFinite(notAged.grantedAt), 'without aging the same stream starves the build for 30 minutes');
+  });
+
+  it('A10: no fixed cap; with ample headroom 12 light operations run at once', () => {
+    let policy = policyWith();
+    let leases = Array.from({ length: 12 }, (_, index) => lease(policy, 'light-test', { project: `A${index}` }));
+    let plan = planGrants(leases, injectedSignals({ ...AMPLE, cpuCount: 32, totalMb: 65536, availableMb: 60000 }), policy, 0);
+    assert.equal(plan.grants.length, 12);
+    let heavy = Array.from({ length: 6 }, (_, index) => lease(policy, 'heavy-test', { project: `H${index}` }));
+    let heavyPlan = planGrants(heavy, injectedSignals({ ...AMPLE, cpuCount: 32, totalMb: 65536, availableMb: 60000 }), policy, 0);
+    assert.equal(heavyPlan.grants.length, 6, 'heavy operations follow the budget, not a fixed count');
+  });
+
+  it('memory pressure or high swap holds memory-heavy leases with host_memory; light lane is bounded', () => {
+    let policy = policyWith();
+    let swapped = injectedSignals({ ...AMPLE, swapUsedMb: 7000 });
+    let plan = planGrants([lease(policy, 'build')], swapped, policy, 0);
+    assert.equal(Object.values(plan.waits)[0].reason, 'host_memory');
+    assert.match(Object.values(plan.waits)[0].detail, /swap 98% used/);
+    let capacity = computeCapacity(injectedSignals(AMPLE), policy, [], 0);
+    assert.equal(capacity.laneFree.cpu, 2);
+  });
+
+  it('measured external load reduces the CPU budget and the reason names it', () => {
+    let policy = policyWith();
+    let plan = planGrants([lease(policy, 'build')], injectedSignals({ ...AMPLE, load1m: 9 }), policy, 0);
+    let wait = Object.values(plan.waits)[0];
+    assert.equal(wait.reason, 'host_cpu');
+    assert.match(wait.detail, /4 cores needed, 1 cores free/);
+  });
+
+  it('clamps a request larger than the budget, so it runs alone instead of never', () => {
+    let policy = policyWith();
+    let big = lease(policy, 'build', { overrides: { parallel: 64 } });
+    let plan = planGrants([big], injectedSignals(AMPLE), policy, 0);
+    assert.equal(plan.grants.length, 1);
+  });
+});

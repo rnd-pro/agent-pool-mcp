@@ -1,0 +1,229 @@
+/**
+ * Run one command under an operation lease: wait in the host queue, start the command in its own process
+ * group, heartbeat and sample its tree, stop it on cancel or execution timeout, clean up what is left of
+ * the tree, release the lease and record the history entry. No model is involved: the wait is a
+ * deterministic loop woken by the ledger's wake file, with a periodic re-check for host recovery.
+ *
+ * Three clocks are kept apart:
+ * - queue: request to grant (no limit; a notice every queueNoticeMs says it is still waiting);
+ * - execution: process start to root exit, limited by timeoutMs, counted from the start only;
+ * - cleanup: root exit (or stop) to the moment no member of the tree is left, bounded by cleanupGraceMs,
+ *   then SIGKILL of the owned tree.
+ *
+ * Only the tree this process started is ever signalled: its process group and the descendants seen while
+ * it ran, each re-checked by start identity before a signal.
+ *
+ * @module agent-pool/operations/operation-runner
+ */
+import crypto from 'node:crypto';
+import path from 'node:path';
+
+import { OperationLedger } from './operation-ledger.js';
+import { resolveVector } from './profiles.js';
+import { readProcessTable } from './process-identity.js';
+import { EXIT_NOT_STARTED, emptyResult, execute, identityFor, resultOf, waitForWake } from './operation-execution.js';
+
+export { EXIT_CANCELLED, EXIT_NOT_STARTED, EXIT_TIMEOUT, cleanupTree } from './operation-execution.js';
+
+const DEFAULT_RECHECK_MS = 5000;
+const DEFAULT_SAMPLE_MS = 2000;
+const DEFAULT_CLEANUP_GRACE_MS = 10_000;
+const DEFAULT_QUEUE_NOTICE_MS = 5 * 60_000;
+
+/**
+ * @param {object} options
+ * @param {string[]} options.argv command and arguments (run without a shell)
+ * @param {string} [options.cwd]
+ * @param {NodeJS.ProcessEnv} [options.env] the command's environment
+ * @param {string} options.profile
+ * @param {{cpu?: number, ramMb?: number, gpu?: number, diskMb?: number, exclusive?: string[], parallel?: number}} [options.overrides]
+ * @param {string|null} [options.project]
+ * @param {string|null} [options.taskId]
+ * @param {string|null} [options.agentId]
+ * @param {string|null} [options.runId]
+ * @param {string|null} [options.label]
+ * @param {number} [options.priority]
+ * @param {boolean} [options.nested]
+ * @param {string|null} [options.key] explicit idempotency key
+ * @param {number[]} [options.ports]
+ * @param {string|null} [options.share] share key: other tasks attach to this service (shared-services.js)
+ * @param {'task'|'manual'} [options.lifetime] a `manual` service is never stopped automatically
+ * @param {number|null} [options.idleTimeoutMs] a `task` service stops after this long without consumers
+ * @param {number|null} [options.timeoutMs] execution limit, from the process start
+ * @param {number} [options.cleanupGraceMs]
+ * @param {number} [options.queueNoticeMs]
+ * @param {number} [options.recheckMs]
+ * @param {number} [options.sampleMs]
+ * @param {'inherit'|'ignore'|'pipe'} [options.stdio]
+ * @param {AbortSignal} [options.abort] cancel from this process (a signal to the wrapper)
+ * @param {(event: {type: string, [key: string]: unknown}) => void} [options.onEvent]
+ * @param {OperationLedger} [options.operations]
+ * @param {() => import('./process-identity.js').ProcessTable} [options.readTable]
+ * @returns {Promise<OperationResult>}
+ */
+export async function runOperation(options) {
+  let {
+    argv,
+    cwd = process.cwd(),
+    env = process.env,
+    profile,
+    overrides = {},
+    timeoutMs = null,
+    cleanupGraceMs = DEFAULT_CLEANUP_GRACE_MS,
+    queueNoticeMs = DEFAULT_QUEUE_NOTICE_MS,
+    recheckMs = DEFAULT_RECHECK_MS,
+    sampleMs = DEFAULT_SAMPLE_MS,
+    stdio = 'inherit',
+    abort,
+    onEvent = () => {},
+    readTable = () => readProcessTable(),
+    operations = new OperationLedger({ readTable }),
+  } = options;
+  if (!Array.isArray(argv) || !argv.length) throw new Error('runOperation: a command is required');
+  let policy = operations.policy();
+  let { vector, light } = resolveVector(policy, profile, overrides);
+  let identity = await identityFor(process.pid, readTable);
+  if (!identity) throw new Error('runOperation: cannot read this process identity');
+  // The token tells two requests of one process apart (one process, one same-key request at a time).
+  let holder = {
+    ...identity,
+    token: crypto.randomUUID(),
+  };
+  let explicitKey = Boolean(options.key);
+  let key = options.key ? String(options.key) : `auto:${crypto.randomUUID()}`;
+  let heartbeatMs = Math.min(policy.heartbeatMs, recheckMs);
+  let requested = await operations.request({
+    key,
+    explicitKey,
+    profile,
+    vector,
+    light,
+    holder,
+    project: options.project ?? null,
+    taskId: options.taskId ?? null,
+    agentId: options.agentId ?? null,
+    runId: options.runId ?? null,
+    label: options.label ?? null,
+    command: path.basename(argv[0]),
+    priority: options.priority,
+    nested: options.nested,
+    ports: options.ports,
+    share: options.share ?? null,
+    lifetime: options.lifetime,
+    idleTimeoutMs: options.idleTimeoutMs ?? null,
+  });
+  if (requested.duplicate) return waitForDuplicate(requested.duplicate, operations, { onEvent, recheckMs, abort });
+  let lease = requested.lease;
+  let leaseId = lease.leaseId;
+  onEvent({
+    type: 'requested',
+    leaseId,
+    adopted: requested.adopted,
+    vector,
+    light,
+  });
+
+  // Queue clock: wait for the grant without model calls.
+  let lastReason = null;
+  let lastNotice = lease.requestedAt;
+  while (lease && lease.state === 'waiting') {
+    if (abort?.aborted || lease.cancelRequestedAt) {
+      let entry = await operations.release(leaseId, { exitReason: 'cancelled_waiting' });
+      onEvent({
+        type: 'cancelled_waiting',
+        leaseId,
+      });
+      return resultOf(entry, EXIT_NOT_STARTED, {
+        adopted: requested.adopted,
+      });
+    }
+    let reason = lease.wait ? `${lease.wait.reason}:${lease.wait.dimension ?? ''}` : null;
+    if (reason && reason !== lastReason) {
+      lastReason = reason;
+      onEvent({
+        type: 'waiting',
+        leaseId,
+        wait: lease.wait,
+      });
+    }
+    if (Date.now() - lastNotice >= queueNoticeMs) {
+      lastNotice = Date.now();
+      onEvent({
+        type: 'still_waiting',
+        leaseId,
+        waitedMs: Date.now() - lease.requestedAt,
+        wait: lease.wait,
+      });
+    }
+    await waitForWake(operations.dir, heartbeatMs, abort);
+    operations.invalidate();
+    lease = await operations.heartbeat(leaseId);
+  }
+  if (!lease) {
+    return {
+      ...emptyResult(leaseId, 'lease_lost'),
+      exitCode: EXIT_NOT_STARTED,
+    };
+  }
+  onEvent({
+    type: 'granted',
+    leaseId,
+    lane: lease.lane,
+    queueMs: lease.grantedAt - lease.requestedAt,
+  });
+  return execute({
+    argv,
+    cwd,
+    env,
+    stdio,
+    leaseId,
+    operations,
+    readTable,
+    timeoutMs,
+    cleanupGraceMs,
+    heartbeatMs,
+    sampleMs,
+    abort,
+    onEvent,
+    adopted: requested.adopted,
+  });
+}
+
+/**
+ * Another request with the same key runs or ran: wait for its result instead of running twice.
+ * @param {{active?: object, finished?: object}} duplicate
+ * @param {OperationLedger} operations
+ * @param {{onEvent: Function, recheckMs: number, abort?: AbortSignal}} options
+ * @returns {Promise<OperationResult>}
+ */
+async function waitForDuplicate(duplicate, operations, { onEvent, recheckMs, abort }) {
+  let finished = duplicate.finished ?? null;
+  let leaseId = duplicate.active?.leaseId ?? finished?.leaseId;
+  onEvent({
+    type: 'duplicate',
+    leaseId,
+    state: duplicate.active?.state ?? 'finished',
+    shared: Boolean(duplicate.shared),
+  });
+  if (duplicate.shared) {
+    return {
+      ...emptyResult(leaseId, 'shared_running'),
+      exitCode: 0,
+      duplicate: true,
+    };
+  }
+  while (!finished) {
+    if (abort?.aborted) return emptyResult(leaseId, 'cancelled_waiting');
+    await waitForWake(operations.dir, recheckMs, abort);
+    finished = operations.history().find(entry => entry.leaseId === leaseId) ?? null;
+    if (!finished && !operations.read().operations[leaseId]) {
+      finished = operations.history().find(entry => entry.leaseId === leaseId) ?? null;
+      if (!finished) return emptyResult(leaseId, 'lease_lost');
+    }
+  }
+  return {
+    ...resultOf(finished, finished.exitCode, { duplicate: true }),
+    exitReason: 'duplicate_finished',
+    exitCode: finished.exitCode,
+  };
+}

@@ -12,6 +12,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 
 import { getPortalStatePath } from '../runtime/paths.js';
+import { parseDarwinVmStatAvailableBytes, readHostSignals } from '../operations/host-signals.js';
+import { memoryConstraint } from '../operations/lease-scheduler.js';
+import { agentAdmissionMode, readHostResourcesPolicy } from '../operations/profiles.js';
+
+export { parseDarwinVmStatAvailableBytes };
 
 /** @type {Map<number, {taskId: string, startTime: number, label: string}>} */
 const children = new Map();
@@ -174,8 +179,10 @@ export function countAgentProcesses(table, agentPath, { exclude = [] } = {}) {
 /**
  * Get system-wide Antigravity process load.
  * Counts all `agy` processes on the system, separating ours from external.
+ * The agent limit follows the agent admission mode (profiles.js agentAdmissionMode): `cpu` (default,
+ * unchanged) or `memory`, enabled only by the policy flag or AGENT_POOL_AGENT_ADMISSION=memory.
  *
- * @param {{runningTaskCount?: number, scanAgents?: boolean}} [options]
+ * @param {{runningTaskCount?: number, scanAgents?: boolean, agentAdmission?: 'cpu'|'memory', readSignals?: () => ReturnType<typeof readHostSignals>}} [options]
  * @returns {{total: number, ours: number, external: number, warning: string|null, cpu: object, memory: object, capacity: object}}
  */
 export function getSystemLoad(options = {}) {
@@ -215,7 +222,13 @@ export function getSystemLoad(options = {}) {
     positiveIntegerEnv('AGENT_POOL_MEMORY_RESERVE_MB', DEFAULT_MEMORY_RESERVE_BYTES / MIB) * MIB,
   );
   const runningTaskCount = nonNegativeInteger(options.runningTaskCount, ours);
+  const mode = options.agentAdmission ?? agentAdmissionMode();
+  const memoryConstrained = mode === 'memory'
+    ? memoryConstraint((options.readSignals ?? (() => readHostSignals()))(), readHostResourcesPolicy())
+    : null;
   const capacity = calculateCapacity({
+    mode,
+    memoryConstrained,
     cpuCount,
     loadRatio1m,
     availableMemoryBytes,
@@ -263,6 +276,7 @@ export function getSystemLoad(options = {}) {
       reason: capacity.reason,
       recommendedMaxParallelTasks: capacity.recommendedMaxParallelTasks,
       estimatedAdditionalTaskSlots: capacity.estimatedAdditionalTaskSlots,
+      mode,
     },
   };
 }
@@ -274,8 +288,13 @@ export function getSystemLoad(options = {}) {
  * It is half the CPUs on an idle host and shrinks linearly to 1 while the load per
  * CPU rises from BUSY_LOAD_RATIO to CONSTRAINED_LOAD_RATIO, so a host held busy by
  * other work admits fewer agents instead of any number.
+ * In `memory` mode (behind the agent admission flag) an idle host has no CPU-derived cap: the limit is
+ * the memory headroom (running agents plus the new ones that fit), scaled down the same way under load,
+ * and a pressure or swap constraint refuses new agents.
  *
  * @param {object} input
+ * @param {'cpu'|'memory'} [input.mode]
+ * @param {string|null} [input.memoryConstrained] memory mode: why memory is constrained (pressure, swap)
  * @param {number} input.cpuCount
  * @param {number} input.loadRatio1m
  * @param {number} input.availableMemoryBytes
@@ -305,11 +324,17 @@ export function calculateCapacity(input) {
     nonNegativeInteger(input.runningTaskCount, 0),
   );
   const memoryParallelLimit = currentTaskSlots + estimatedAdditionalTaskSlots;
-  const recommendedMaxParallelTasks = Math.min(cpuParallelLimit, memoryParallelLimit);
+  const memoryMode = input.mode === 'memory';
+  const memoryModeLimit = loadRatio < BUSY_LOAD_RATIO
+    ? memoryParallelLimit
+    : Math.max(1, Math.floor(memoryParallelLimit * Math.min(1, Math.max(0, loadHeadroom))));
+  const recommendedMaxParallelTasks = memoryMode
+    ? Math.max(1, memoryModeLimit)
+    : Math.min(cpuParallelLimit, memoryParallelLimit);
 
   let state = 'available';
   let reason = null;
-  if (estimatedAdditionalTaskSlots < 1) {
+  if (estimatedAdditionalTaskSlots < 1 || (memoryMode && input.memoryConstrained)) {
     state = 'constrained';
     reason = 'memory';
   } else if (loadRatio >= CONSTRAINED_LOAD_RATIO) {
@@ -359,17 +384,6 @@ function readDarwinAvailableMemoryBytes() {
   } catch {
     return null;
   }
-}
-
-export function parseDarwinVmStatAvailableBytes(text) {
-  const pageSizeMatch = String(text).match(/page size of\s+(\d+)\s+bytes/i);
-  const pageSize = pageSizeMatch ? Number.parseInt(pageSizeMatch[1], 10) : 4096;
-  const pageCount = (name) => {
-    const match = String(text).match(new RegExp(`Pages ${name}:\\s+(\\d+)\\.`, 'i'));
-    return match ? Number.parseInt(match[1], 10) : 0;
-  };
-  const pages = pageCount('free') + pageCount('speculative') + pageCount('inactive');
-  return pages > 0 ? pages * pageSize : null;
 }
 
 function positiveIntegerEnv(name, fallback) {

@@ -20,31 +20,16 @@ import path from 'node:path';
 
 import { ADMISSION_WAIT_CLASSES, admissionRefusal, evaluateHostAdmission } from './host-admission.js';
 import { getSlotLedger } from './slot-ledger.js';
+import { priorityOrdinal } from './priority.js';
+
+export { priorityOrdinal };
 
 /** A board waiter that was not refreshed for this long has left the queue. */
 export const WAITER_TTL_MS = 5 * 60_000;
 
-const PRIORITY_ORDINALS = {
-  low: 0,
-  normal: 1,
-  medium: 1,
-  high: 2,
-  urgent: 3,
-  critical: 3,
-};
-
 /** Wakes in-process waiters when a slot is released, so they do not sleep until the next re-check. */
 export const admissionEvents = new EventEmitter();
 admissionEvents.setMaxListeners(0);
-
-/**
- * @param {unknown} value a label (low, normal, high, critical) or a number
- * @returns {number}
- */
-export function priorityOrdinal(value) {
-  if (Number.isFinite(Number(value)) && String(value).trim() !== '') return Number(value);
-  return PRIORITY_ORDINALS[String(value ?? 'normal').trim().toLowerCase()] ?? 1;
-}
 
 /**
  * @typedef {object} AdmissionRequest

@@ -253,6 +253,16 @@ function findConfigPath() {
 export function handleCli(argv) {
   const args = argv.slice(2);
 
+  // Operation leases: `agent-pool-mcp op run|status|cancel` (src/operations/cli.js).
+  if (args[0] === 'op') {
+    import('./operations/cli.js')
+      .then(({ runOpCli }) => runOpCli(args.slice(1)))
+      .then((code) => {
+        process.exitCode = code;
+      });
+    return true;
+  }
+
   if (args.includes('--version') || args.includes('-v')) {
     printVersion();
     return true;
@@ -288,6 +298,7 @@ ${color.cyan('Usage:')}
   agent-pool-mcp --init       Create template config file
   agent-pool-mcp --version    Show version
   agent-pool-mcp --help       Show this help
+  agent-pool-mcp op run|status|cancel   Queue a shell operation for host capacity (agent-pool op --help)
 
 ${color.cyan('MCP config (paste into your IDE):')}
   {
