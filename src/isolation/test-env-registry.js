@@ -5,7 +5,7 @@
  * preserves everything shared, external or uncertain, recording why for review.
  *
  * Reuses the Agent Pool primitives: the slot ledger's cross-process lock and durable file for the registry
- * (slot-ledger.js), process start identities (operations/process-identity.js; a PID alone never proves a
+ * (slot-ledger.js, slot-ledger-sync.js), process start identities (operations/process-identity.js; a PID alone never proves a
  * consumer is alive or gone) and operation leases (operations/operation-ledger.js; a consumer may be a
  * lease that is still active).
  *
@@ -20,6 +20,7 @@ import { ACTIVE_STATES } from '../operations/lease-scheduler.js';
 import { readLedgerFile } from '../operations/operation-records.js';
 import { identityOf, identityState, readProcessTable } from '../operations/process-identity.js';
 import { SlotLedger } from '../runner/slot-ledger.js';
+import { transactionSync } from '../runner/slot-ledger-sync.js';
 import { ISOLATION_ENV, canonicalPath, isInside, protectedHit, validateIsolationRoot } from './path-guard.js';
 
 export const ROOT_MARKER = '.test-isolation.json';
@@ -170,7 +171,7 @@ export class TestEnvironmentRegistry {
    */
   releaseSync(id, pid = process.pid) {
     let table = this._readTable();
-    let entry = this.ledger.transactionSync((data) => {
+    let entry = transactionSync(this.ledger, (data) => {
       let current = data.testEnvironments?.[id];
       if (!current) return null;
       current.consumers = current.consumers.filter(consumer => consumer.identity?.pid !== pid);
@@ -281,7 +282,7 @@ export class TestEnvironmentRegistry {
       });
       removed.push(item.path);
     }
-    this.ledger.transactionSync((data) => {
+    transactionSync(this.ledger, (data) => {
       let current = data.testEnvironments?.[entry.id];
       if (!current) return;
       if (preserved.some(item => !['shared', 'external'].includes(item.reason))) {
