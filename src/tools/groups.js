@@ -7,6 +7,7 @@
  */
 
 import fs from 'node:fs';
+import { createSafeJsonFile } from '../isolation/safe-json-file.js';
 import { ensureDirFor, getGlobalConfigPath, getPortalStatePath } from '../runtime/paths.js';
 import { defaultProvider, isProviderEnabled } from '../runner/provider-policy.js';
 
@@ -62,19 +63,27 @@ function getGroupsPath(cwd) {
 }
 
 /**
+ * The groups settings file with safe writes (isolation/safe-json-file.js): a file that does not parse is
+ * reported, never replaced by an empty set of groups.
+ *
+ * @param {string} cwd - Project directory
+ */
+function groupsFile(cwd) {
+  return createSafeJsonFile({
+    file: getGroupsPath(cwd),
+    validate: value => (value && typeof value === 'object' && !Array.isArray(value) ? [] : ['groups must be an object']),
+  });
+}
+
+/**
  * Load all groups from disk.
  *
  * @param {string} cwd - Project directory
  * @returns {Object<string, object>}
  */
 function loadGroups(cwd) {
-  const filePath = getGroupsPath(cwd);
-  if (!fs.existsSync(filePath)) return {};
-  try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-  } catch {
-    return {};
-  }
+  let { exists, value } = groupsFile(cwd).read();
+  return exists ? value : {};
 }
 
 /**
@@ -84,9 +93,7 @@ function loadGroups(cwd) {
  * @param {Object<string, object>} groups
  */
 function saveGroups(cwd, groups) {
-  const filePath = getGroupsPath(cwd);
-  ensureDirFor(filePath);
-  fs.writeFileSync(filePath, JSON.stringify(groups, null, 2));
+  groupsFile(cwd).write(groups, { reason: 'groups' });
 }
 
 function normalizeStringList(value) {

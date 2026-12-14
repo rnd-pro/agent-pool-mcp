@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { getPortalStatePath } from '../src/runtime/paths.js';
 import { createOpenRouterClient } from './openrouter-client.js';
 import { runBenchmarkSuite } from './harness.js';
 
@@ -11,7 +11,7 @@ function usage() {
     '',
     'Options:',
     '  --config <path>       Benchmark config JSON.',
-    '  --out <dir>           Output dir. Defaults to ~/.agent-portal/bench/shturman/<timestamp>.',
+    '  --out <dir>           Output dir. Defaults to <Portal state dir>/bench/shturman/<timestamp>.',
     '  --repetitions <n>     Override config repetitions.',
     '  --help                Show help.',
   ].join('\n');
@@ -35,7 +35,7 @@ function timestampSlug() {
 }
 
 function defaultOutDir() {
-  return path.join(os.homedir(), '.agent-portal', 'bench', 'shturman', timestampSlug());
+  return getPortalStatePath('bench', 'shturman', timestampSlug());
 }
 
 function readConfig(configPath) {
