@@ -1,5 +1,5 @@
 // `agent-pool op` as separate processes, the way a shell or an agent uses it, with injected metrics
-// (AGENT_POOL_INJECTED_SIGNALS) and fixture policy in the test home: a SIGKILLed holder (A4) and a stub
+// (AGENT_POOL_INJECTED_SIGNALS) and fixture policy in a temporary config file: a SIGKILLed holder (A4) and a stub
 // agent that waits in the background without turns (A5). Every process here is started by the test and
 // tagged `op-cli-fixture`; only those are signalled, by recorded PID.
 import { after, before, describe, it } from 'node:test';
@@ -54,11 +54,13 @@ describe('agent-pool op as separate processes', () => {
   let operations;
   before(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'op-cli-'));
-    let config = path.join(os.homedir(), '.agent-portal', 'agent-portal.json');
-    fs.mkdirSync(path.dirname(config), { recursive: true });
+    // The fixture policy is a file in the test's own directory, passed by path: the test never writes a
+    // config under any home, even when it runs without the suite's temporary-home preload.
+    let config = path.join(dir, 'agent-portal.json');
     fs.writeFileSync(config, JSON.stringify({ agentPortal: { hostResources: { heartbeatMs: 500, rampMs: 0 } } }));
     env = {
       ...process.env,
+      PORTAL_CONFIG_PATH: config,
       AGENT_POOL_LEDGER_DIR: dir,
       AGENT_POOL_INJECTED_SIGNALS: SIGNALS,
     };
