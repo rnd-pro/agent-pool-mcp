@@ -38,6 +38,13 @@ function addSoundscape(raw, descriptor) {
       timeoutS: 60,
     },
   };
+  raw.roleGrants = {
+    'sound-designer': {
+      grant: [
+        CAPABILITY,
+      ],
+    },
+  };
   raw.workflows['scene-sound'] = {
     steps: {
       render: {

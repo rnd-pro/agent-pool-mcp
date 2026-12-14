@@ -1,7 +1,7 @@
-// Capability grants (universal resources M3): resolution at intake beside the task's role, carriage in the
-// task scope through the per-task secret, and the server-side check before every dispatch. A grant only
-// narrows: no layer, run setting, delegated task, consultation or claimed argument widens it, and every
-// refusal is recorded with its reason before anything is dispatched.
+// Capability grants: resolution at intake from explicit role grants, narrowed by the workflow and the task
+// request, carriage in the task scope through the per-task secret, and the server-side check before every
+// dispatch. Naming a capability never authorizes it; no layer, run setting, delegated task, consultation or
+// claimed argument widens a grant, and every refusal is recorded with its reason before anything is dispatched.
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -13,6 +13,29 @@ import { listRecords, recordsDir } from '../src/capabilities/records.js';
 import { consultationScope, taskScopeOf } from '../src/runner/agent-access.js';
 import { TaskSecretStore } from '../src/runner/task-secret-store.js';
 import { capabilityFixture, deps, withPolicy } from './_capability-fixtures.js';
+
+const ROLE_GRANTS = {
+  illustrator: {
+    grant: [
+      'image.edit',
+      'image.generate',
+      'image.inspect',
+      'vision.analyze',
+      'speech.transcribe',
+    ],
+  },
+  writer: {
+    grant: [
+      'speech.synthesize',
+    ],
+  },
+};
+
+const PROJECT_ONLY = {
+  projectId: 'robla',
+  workflowId: null,
+  stepId: null,
+};
 
 const AVATAR_STEP = {
   projectId: 'robla',
@@ -50,7 +73,11 @@ describe('capability grants', () => {
   let ctx;
 
   beforeEach(() => {
-    ctx = capabilityFixture();
+    ctx = capabilityFixture({
+      mutate: (raw) => {
+        raw.roleGrants = structuredClone(ROLE_GRANTS);
+      },
+    });
     adapterDispatches.clear();
     clearAvailabilityCache();
   });
@@ -58,64 +85,104 @@ describe('capability grants', () => {
     ctx.cleanup();
   });
 
-  it('grants what the layers of the task name and the intake asks for, never the bare catalog', () => {
-    let grant = grantFor(ctx, {
-      requested: [
-        'image.inspect',
-      ],
-    });
-    assert.deepEqual(Object.keys(grant.capabilities).sort(), [
+  it('grants only the role grant, narrowed by the workflow and the request; naming a capability never authorizes it', () => {
+    let free = grantFor(ctx, PROJECT_ONLY);
+    assert.deepEqual(Object.keys(free.capabilities).sort(), [
       'image.edit',
       'image.generate',
       'image.inspect',
-      'speech.synthesize',
       'speech.transcribe',
       'vision.analyze',
     ]);
-    assert.equal(grant.capabilities['image.edit'].source, 'step');
-    assert.deepEqual(grant.capabilities['image.edit'].pin, {
+    assert.equal(free.capabilities['speech.synthesize'], undefined, 'the project layer names it, the role does not hold it');
+    assert.equal(free.capabilities['image.generate'].source, 'role');
+    assert.equal(free.capabilities['image.generate'].resource, 'codex-image-luna');
+    assert.deepEqual(free.requested, []);
+
+    let atStep = grantFor(ctx);
+    assert.deepEqual(Object.keys(atStep.capabilities), [
+      'image.edit',
+    ], 'the step names image.edit, so the role grant narrows to it');
+    assert.deepEqual(atStep.capabilities['image.edit'].pin, {
       resource: 'codex-image-luna',
       model: 'gpt-6-luna',
       layer: 'step',
     });
-    assert.deepEqual(grant.capabilities['image.edit'].resources, [
-      'codex-image-luna',
+
+    let writer = grantFor(ctx, {
+      role: 'writer',
+    });
+    assert.deepEqual(writer.capabilities, {});
+    assert.deepEqual(writer.denied.map(item => [
+      item.capability,
+      item.code,
+      item.source,
+    ]), [
+      [
+        'image.edit',
+        'not_role_granted',
+        'step',
+      ],
     ]);
-    assert.equal(grant.capabilities['image.inspect'].source, 'request');
-    assert.equal(grantFor(ctx).capabilities['image.inspect'], undefined, 'a capability no layer names stays out');
-    assert.equal(grantFor(ctx, { projectId: 'other' }).capabilities['speech.synthesize'], undefined);
+
+    let asked = grantFor(ctx, {
+      ...PROJECT_ONLY,
+      requested: [
+        'image.inspect',
+        'speech.synthesize',
+      ],
+    });
+    assert.deepEqual(Object.keys(asked.capabilities), [
+      'image.inspect',
+    ], 'a task request narrows the role grant');
+    assert.deepEqual(asked.requested, [
+      'image.inspect',
+      'speech.synthesize',
+    ]);
+    assert.equal(asked.denied.find(item => item.capability === 'speech.synthesize').source, 'request');
+    assert.deepEqual(grantFor(ctx, {
+      ...PROJECT_ONLY,
+      role: null,
+    }).capabilities, {}, 'no role, no grant');
   });
 
-  it('applies role ceilings, read-only tasks and the delegating task as narrowing only', () => {
+  it('applies global and project limits, read-only tasks and the delegating task as narrowing only', () => {
     withPolicy(ctx, (raw) => {
       raw.global['image.generate'].roles = [
-        'illustrator',
+        'art-director',
       ];
     });
-    let writer = grantFor(ctx, { role: 'writer' });
-    assert.equal(writer.capabilities['image.generate'], undefined);
-    assert.equal(writer.denied.find(item => item.capability === 'image.generate').code, 'permission_denied');
+    let limited = grantFor(ctx, PROJECT_ONLY);
+    assert.equal(limited.capabilities['image.generate'], undefined, 'a role grant does not pass a global role limit');
+    assert.equal(limited.denied.find(item => item.capability === 'image.generate').code, 'permission_denied');
 
-    let readOnly = grantFor(ctx, { readOnly: true });
+    let readOnly = grantFor(ctx, {
+      ...PROJECT_ONLY,
+      readOnly: true,
+    });
     assert.deepEqual(Object.keys(readOnly.capabilities).sort(), [
+      'image.inspect',
       'speech.transcribe',
       'vision.analyze',
     ]);
 
-    let parent = grantFor(ctx);
-    parent.capabilities['image.generate'].resources = [
+    let parent = grantFor(ctx, PROJECT_ONLY);
+    parent.capabilities['image.edit'].resources = [
       'mock-image-b',
     ];
-    delete parent.capabilities['speech.synthesize'];
-    let child = grantFor(ctx, { parent });
-    assert.equal(child.capabilities['speech.synthesize'], undefined, 'not held by the delegating task');
-    assert.equal(child.capabilities['image.generate'], undefined, 'no resource left in common');
+    delete parent.capabilities['vision.analyze'];
+    let child = grantFor(ctx, {
+      ...PROJECT_ONLY,
+      parent,
+    });
+    assert.equal(child.capabilities['vision.analyze'], undefined, 'not held by the delegating task');
+    assert.equal(child.capabilities['image.edit'], undefined, 'no resource left in common');
     assert.equal(child.parentFingerprint, parent.fingerprint);
   });
 
   it('travels in the task scope through the secret store and keeps read capabilities only for a consultation', () => {
     let store = new TaskSecretStore({ dir: path.join(ctx.dir, 'secrets') });
-    let grant = grantFor(ctx);
+    let grant = grantFor(ctx, PROJECT_ONLY);
     let scope = {
       schema: 'task-scope/v1',
       role: 'illustrator',
@@ -134,6 +201,7 @@ describe('capability grants', () => {
 
     let consult = taskScopeOf(consultationScope(carried, 'peer-reviewer'));
     assert.deepEqual(Object.keys(consult.capabilities.capabilities).sort(), [
+      'image.inspect',
       'speech.transcribe',
       'vision.analyze',
     ]);
@@ -153,9 +221,9 @@ describe('capability grants', () => {
       [
         'not_granted',
         await invokeWith(ctx, grant, {
-          capability: 'image.inspect',
+          capability: 'image.generate',
           input: {
-            image: `art:sha256:${'a'.repeat(64)}`,
+            prompt: 'plate',
           },
         }),
       ],
@@ -198,13 +266,13 @@ describe('capability grants', () => {
   });
 
   it('keeps the grant as a ceiling: a resource outside it is refused, a later policy cannot widen it', async () => {
-    let grant = grantFor(ctx);
+    let grant = grantFor(ctx, PROJECT_ONLY);
     let outside = await invokeCapability({
       capability: 'image.generate',
       input: {
         prompt: 'plate',
       },
-      ...AVATAR_STEP,
+      ...PROJECT_ONLY,
       taskId: 'T-grant',
       run: {
         resource: 'mock-image-b',
@@ -246,7 +314,7 @@ describe('capability grants', () => {
       input: {
         prompt: 'plate',
       },
-      ...AVATAR_STEP,
+      ...PROJECT_ONLY,
       taskId: 'T-grant',
       grant: narrowedGrant,
     }, deps(ctx));
@@ -258,9 +326,9 @@ describe('capability grants', () => {
       input: {
         prompt: 'plate',
       },
-      ...AVATAR_STEP,
+      ...PROJECT_ONLY,
       taskId: 'T-grant',
-      grant: grantFor(ctx),
+      grant: grantFor(ctx, PROJECT_ONLY),
     }, deps(ctx));
     assert.equal(granted.state, 'succeeded');
     assert.equal(granted.route.resource, 'mock-image-b');

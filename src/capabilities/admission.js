@@ -85,9 +85,11 @@ export function activeResourceLeases(operations, resourceId) {
  * @param {number} [options.recheckMs]
  * @param {(event: object) => void} [options.onEvent]
  * @param {() => import('../operations/process-identity.js').ProcessTable} [options.readTable]
+ * @param {import('../isolation/isolation-modes.js').IsolationDecision|null} [options.isolation] the mode the
+ *   in-process run gets, kept on the lease and its history entry
  * @returns {Promise<{lease: object|null, cancelled: boolean, queueMs: number|null}>}
  */
-export async function admitInline({ operations, resource, key, labels, abort, recheckMs = 1000, onEvent = () => {}, readTable = () => readProcessTable() }) {
+export async function admitInline({ operations, resource, key, labels, abort, recheckMs = 1000, onEvent = () => {}, readTable = () => readProcessTable(), isolation = null }) {
   let policy = operations.policy();
   let identity = await identityFor(process.pid, readTable);
   if (!identity) throw new Error('Cannot read this process identity for the lease.');
@@ -113,6 +115,7 @@ export async function admitInline({ operations, resource, key, labels, abort, re
     label: labels.label ?? null,
     command: null,
     priority: labels.priority,
+    isolation,
   }).finally(slot.done);
   if (!requested.lease) throw new Error('The lease request returned no lease.');
   let lease = requested.lease;

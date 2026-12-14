@@ -24,7 +24,7 @@ export function recordsDir(ledgerDir = getSlotLedger().dir) {
   return path.join(ledgerDir, RECORDS_DIR);
 }
 
-function writeAtomic(file, value) {
+export function writeAtomic(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   let temporary = `${file}.tmp-${process.pid}-${Date.now()}`;
   fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`);

@@ -188,7 +188,7 @@ export async function invokeCapability(request, deps = {}) {
       role: request.consumer?.role ?? null,
       consultation: Boolean(request.consumer?.consultation),
     },
-    grant: grantSummary(request.grant ?? null),
+    grant: grantSummary(request.grant ?? null, capability),
     keyHash: null,
     requestIdGiven: Boolean(request.requestId),
     route: null,
@@ -206,6 +206,7 @@ export async function invokeCapability(request, deps = {}) {
     holder: await holderOf(),
     lease: null,
     wait: null,
+    isolation: null,
     timing: {
       requestedAt: Date.now(),
       endedAt: null,
@@ -366,7 +367,9 @@ async function dispatchOnce({ request, record, route, policy, adapters, artifact
         queueMs: outcome.queueMs ?? null,
         execMs: outcome.execMs ?? null,
         error: outcome.error ?? null,
+        isolation: outcome.isolation ?? null,
       });
+      record.isolation = outcome.isolation ?? record.isolation;
       record.timing.queueMs = (record.timing.queueMs ?? 0) + (outcome.queueMs ?? 0);
       record.timing.execMs = (record.timing.execMs ?? 0) + (outcome.execMs ?? 0);
       if (outcome.status === 'success') {
@@ -388,6 +391,11 @@ async function dispatchOnce({ request, record, route, policy, adapters, artifact
         }));
         record.result = boundedResult(outcome.result);
         return finish('succeeded');
+      }
+      if (outcome.status === 'refused') {
+        return finish('refused', capabilityError('isolation_blocked', outcome.error ?? 'Isolation blocked the run.', {
+          reason: outcome.isolation?.blocked ?? null,
+        }));
       }
       if (outcome.status === 'cancelled') return finish('cancelled', capabilityError('cancelled', 'The invocation was cancelled; no artifact was published.'));
       if (outcome.status === 'timeout') return finish('failed', capabilityError('timeout', `${resource.id} exceeded ${resource.limits.timeoutS} s of execution.`));
