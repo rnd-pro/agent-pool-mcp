@@ -397,10 +397,14 @@ export function createSafeJsonFile({
         errors = [`backup does not parse: ${error.message}`];
       }
       let currentValue = current && !current.parseError ? current.value : undefined;
+      let keysOf = value => (value !== null && typeof value === 'object' && !Array.isArray(value) ? Object.keys(value).sort() : null);
       let changes = errors.length ? [] : changedPaths(currentValue, backupValue).map(item => ({
         ...item,
+        secret: SECRET_KEY.test(item.path),
         current: redactedValue(item.path, valueAt(currentValue, item.path)),
         restored: redactedValue(item.path, valueAt(backupValue, item.path)),
+        currentKeys: keysOf(valueAt(currentValue, item.path)),
+        restoredKeys: keysOf(valueAt(backupValue, item.path)),
       }));
       let currentRevision = current?.revision ?? null;
       return {
