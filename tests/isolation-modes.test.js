@@ -113,6 +113,23 @@ describe('isolation admission before launch', () => {
     assert.equal(decision.required, 'sandbox');
   });
 
+  it('probes the sandbox backend only for a run that requires Sandbox', () => {
+    let probes = 0;
+    let backend = {
+      ...NO_BACKEND,
+      probe: () => {
+        probes += 1;
+        return NO_BACKEND.probe();
+      },
+    };
+    let modes = availableModes({ backend });
+    assert.equal(admit({ mode: 'standard', why: [] }, process.env, { modes }).blocked, null);
+    assert.equal(probes, 0);
+    assert.equal(admit({ mode: 'sandbox', why: ['risky'] }, process.env, { modes }).blocked, 'sandbox_unavailable');
+    assert.equal(modes.sandbox.reason.includes('platform-unsupported'), true);
+    assert.equal(probes, 1);
+  });
+
   it('refuses ambiguous paths, a real-profile HOME and a child without the Keychain shim', () => {
     let root = fs.realpathSync(dir);
     let home = path.join(root, 'home');
