@@ -6,14 +6,19 @@
  *
  * Isolated operations get their own registered root (isolation/isolated-run.js) unless the caller already
  * runs inside one (a test preload, a review script); the root is released when the operation has ended.
+ * Sandbox operations always get their own root, which the OS sandbox backend confines the command to
+ * (isolation/sandbox/sandbox-admission.js); the launch is the backend's wrapped command.
  *
  * @module agent-pool/operations/isolation-admission
  */
 import crypto from 'node:crypto';
 
 import { prepareIsolatedChild } from '../isolation/isolated-run.js';
-import { admitIsolation, requiredMode } from '../isolation/isolation-modes.js';
+import { admitIsolation, availableModes, requiredMode } from '../isolation/isolation-modes.js';
 import { ISOLATION_ENV, isIsolationMode } from '../isolation/path-guard.js';
+import { ISOLATION_NAMES, admitSandboxRun } from '../isolation/sandbox/sandbox-admission.js';
+import { sandboxBackend } from '../isolation/sandbox/sandbox-backend.js';
+import { resolveSandboxPolicy } from '../isolation/sandbox/sandbox-policy.js';
 import { HARNESS_CLEAR_VARIABLES, HARNESS_PATH_VARIABLES, HARNESS_PROFILES, harnessIsolatedEnv } from '../runtime/harness-isolation.js';
 import { historyEntry, keyHash, sanitizeLabel } from './operation-records.js';
 
@@ -30,19 +35,42 @@ const NO_PROCESS = Object.freeze({
  * @property {string} [mode] a mode asked for by the caller (raises the requirement, never lowers it)
  * @property {boolean} [externalCli] the operation runs a real external CLI
  * @property {boolean} [risky]
+ * @property {string[]} [passEnv] variables of the caller's environment a Sandbox run gets besides the isolated
+ *   ones (secret-like names only when the profile's Sandbox policy allows `explicit` secrets)
  */
+
+/**
+ * @typedef {object} Admission
+ * @property {import('../isolation/isolation-modes.js').IsolationDecision} decision
+ * @property {NodeJS.ProcessEnv} env the command's environment
+ * @property {string[]|null} argv the command to start (wrapped by the sandbox backend), null when unchanged
+ * @property {string|null} cwd its working folder, null when unchanged
+ * @property {number|null} timeoutMs the Sandbox policy's lifetime
+ * @property {() => string|null} verify re-check before spawn (the sandbox profile)
+ * @property {() => void} release
+ */
+
+const NOT_CHANGED = Object.freeze({
+  argv: null,
+  cwd: null,
+  timeoutMs: null,
+  verify: () => null,
+});
 
 /**
  * @param {object} input
  * @param {import('./profiles.js').HostResourcesPolicy} input.policy
  * @param {string} input.profileName
  * @param {NodeJS.ProcessEnv} input.env the environment the caller would give the command
- * @param {string} input.cwd
+ * @param {string|null} [input.cwd] null: the caller's folder, or the run's home in a Sandbox run
+ * @param {string[]} [input.argv] the command (a Sandbox run checks and wraps it)
+ * @param {number[]} [input.ports] leased loopback ports
  * @param {IsolationRequest} [input.isolation]
  * @param {string|null} [input.runId]
- * @returns {Promise<{decision: import('../isolation/isolation-modes.js').IsolationDecision, env: NodeJS.ProcessEnv, release: () => void}>}
+ * @param {import('../isolation/sandbox/sandbox-backend.js').SandboxBackend} [input.backend]
+ * @returns {Promise<Admission>}
  */
-export async function admitOperation({ policy, profileName, env, cwd, isolation = {}, runId = null }) {
+export async function admitOperation({ policy, profileName, env, cwd = null, argv = [], ports = [], isolation = {}, runId = null, backend = sandboxBackend(env) }) {
   let profile = policy.profiles[profileName];
   let required = requiredMode({
     configured: profile?.isolation,
@@ -51,40 +79,88 @@ export async function admitOperation({ policy, profileName, env, cwd, isolation 
     risky: isolation.risky,
     requested: isolation.mode,
   });
+  let modes = availableModes({ backend });
+  let checks = {
+    required,
+    cwd: cwd ?? process.cwd(),
+    profiles: [...HARNESS_PROFILES],
+    pathVariables: [...HARNESS_PATH_VARIABLES],
+    parentEnv: env,
+    modes,
+  };
+  if (!modes[required.mode]?.available) {
+    return {
+      ...NOT_CHANGED,
+      decision: admitIsolation({ ...checks, childEnv: env }),
+      env,
+      release: () => {},
+    };
+  }
+  let sandboxed = required.mode === 'sandbox';
   let childEnv = env;
+  let root = env[ISOLATION_ENV.root] ?? null;
   let release = () => {};
-  if (required.mode === 'isolated' && !env[ISOLATION_ENV.root]) {
+  if (sandboxed || (required.mode === 'isolated' && !root)) {
     let child = await prepareIsolatedChild({
       owner: 'agent-pool-op',
       runId: runId ?? `op-${process.pid}-${crypto.randomBytes(3).toString('hex')}`,
       profiles: [...HARNESS_PROFILES],
-      prefix: 'agent-pool-op',
+      prefix: sandboxed ? 'agent-pool-sandbox' : 'agent-pool-op',
       clearEnv: [...HARNESS_CLEAR_VARIABLES],
       productEnv: harnessIsolatedEnv,
       base: env,
     });
     childEnv = child.env;
+    root = child.root;
     release = child.release;
   }
   let decision = admitIsolation({
-    required,
+    ...checks,
     childEnv,
-    cwd,
-    profiles: [...HARNESS_PROFILES],
-    pathVariables: [...HARNESS_PATH_VARIABLES],
-    parentEnv: env,
+    cwd: sandboxed ? cwd ?? undefined : checks.cwd,
   });
-  if (decision.blocked) {
+  let blocked = (refused) => {
     release();
     return {
-      decision,
+      ...NOT_CHANGED,
+      decision: refused,
       env,
       release: () => {},
     };
+  };
+  if (decision.blocked) return blocked(decision);
+  if (!sandboxed) {
+    return {
+      ...NOT_CHANGED,
+      decision,
+      env: childEnv,
+      release,
+    };
   }
-  return {
+  let sandboxPolicy = resolveSandboxPolicy(profile?.sandbox);
+  let admitted = admitSandboxRun({
     decision,
-    env: childEnv,
+    backend,
+    spec: {
+      root: /** @type {string} */ (root),
+      env: childEnv,
+      isolationNames: [...ISOLATION_NAMES, ...Object.keys(harnessIsolatedEnv(String(childEnv.HOME)))],
+      argv,
+      cwd,
+      policy: sandboxPolicy,
+      ports,
+      passEnv: isolation.passEnv ?? [],
+      profiles: [...HARNESS_PROFILES],
+    },
+  });
+  if (!admitted.launch) return blocked(admitted.decision);
+  return {
+    decision: admitted.decision,
+    env: admitted.launch.env,
+    argv: admitted.launch.argv,
+    cwd: admitted.launch.cwd,
+    timeoutMs: sandboxPolicy.lifetimeMs,
+    verify: admitted.launch.verify,
     release,
   };
 }

@@ -151,7 +151,7 @@ export function historyEntry(lease, result, now) {
     waitReasons: lease.waitReasons ?? [],
     usage: result.usage ?? lease.usage ?? null,
     cleanup: result.cleanup ?? null,
-    isolation: lease.isolation ?? null,
+    isolation: result.isolation ?? lease.isolation ?? null,
     lost: result.lost ? {
       at: result.lost.at,
       reason: result.lost.reason,

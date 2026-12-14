@@ -9,7 +9,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { admitIsolation, requiredMode } from '../src/isolation/isolation-modes.js';
+import { admitIsolation, availableModes, requiredMode } from '../src/isolation/isolation-modes.js';
+import { unavailableBackend } from '../src/isolation/sandbox/sandbox-backend.js';
 import { isFixtureProgram } from '../src/isolation/path-guard.js';
 import { writeKeychainShim } from '../src/isolation/keychain-guard.js';
 import { injectedSignals } from '../src/operations/host-signals.js';
@@ -20,6 +21,8 @@ import { HARNESS_PATH_VARIABLES, HARNESS_PROFILES } from '../src/runtime/harness
 import { SlotLedger } from '../src/runner/slot-ledger.js';
 
 const NODE = process.execPath;
+// A host without an OS sandbox backend (Linux today, or the backend switched off).
+const NO_BACKEND = unavailableBackend('platform-unsupported', 'No OS sandbox backend for this platform yet.');
 const SIGNALS = injectedSignals({
   cpuCount: 14,
   load1m: 0,
@@ -104,7 +107,7 @@ describe('isolation admission before launch', () => {
   });
 
   it('refuses Sandbox while no OS sandbox backend exists', () => {
-    let decision = admit({ mode: 'sandbox', why: ['risky'] }, process.env);
+    let decision = admit({ mode: 'sandbox', why: ['risky'] }, process.env, { modes: availableModes({ backend: NO_BACKEND }) });
     assert.equal(decision.blocked, 'sandbox_unavailable');
     assert.equal(decision.effective, null);
     assert.equal(decision.required, 'sandbox');
@@ -146,6 +149,7 @@ describe('op run isolation', () => {
       label: 'real CLI end-to-end',
       stdio: 'ignore',
       operations,
+      sandboxBackend: NO_BACKEND,
       onEvent: event => events.push(event.type),
     });
     assert.equal(result.exitReason, 'refused_isolation');
@@ -169,6 +173,7 @@ describe('op run isolation', () => {
       isolation: { risky: true },
       stdio: 'ignore',
       operations: makeOperations(),
+      sandboxBackend: NO_BACKEND,
     });
     assert.equal(result.isolation.blocked, 'sandbox_unavailable');
     assert.deepEqual(result.isolation.why, ['risky']);

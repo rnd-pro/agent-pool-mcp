@@ -6,9 +6,10 @@
  * - `isolated`: a private root with HOME, XDG and the isolation variables inside it, the in-process write and
  *   login Keychain guards inherited by every Node.js child, a refusing `security` first on PATH, and real
  *   profile paths refused (path-guard.js, keychain-guard.js). Automatic minimum for tests;
- * - `sandbox`: OS isolation (a sandbox profile, a separate account or a VM) on top of `isolated`, required for
- *   end-to-end runs with real external CLIs and for risky operations. No backend exists yet, so a run that
- *   requires it is refused before launch.
+ * - `sandbox`: OS isolation on top of `isolated` (sandbox/sandbox-backend.js; macOS Seatbelt first), required
+ *   for end-to-end runs with real external CLIs and for risky operations. Available only while the backend's
+ *   host probe passes; each run is then prepared and checked by a canary (sandbox/sandbox-admission.js).
+ *   Without a backend a run that requires it is refused before launch, never downgraded.
  *
  * The admission fails closed: an unavailable required mode, an ambiguous path (relative, `~`, unresolvable)
  * or a child environment that could reach a real profile or the login Keychain blocks the run with a reason
@@ -22,6 +23,7 @@ import path from 'node:path';
 
 import { hasKeychainShim } from './keychain-guard.js';
 import { checkDestination, childEnvProblems, isIsolationMode } from './path-guard.js';
+import { sandboxBackend } from './sandbox/sandbox-backend.js';
 
 export const ISOLATION_MODES = Object.freeze([
   'standard',
@@ -38,7 +40,7 @@ const RANK = Object.freeze({
 /** @typedef {'standard'|'isolated'|'sandbox'} IsolationMode */
 
 /**
- * @typedef {'sandbox_unavailable'|'ambiguous_path'|'real_profile'|'login_keychain'|'child_env'|'unknown_mode'} BlockReason
+ * @typedef {'sandbox_unavailable'|'sandbox_refused'|'ambiguous_path'|'real_profile'|'login_keychain'|'child_env'|'unknown_mode'} BlockReason
  */
 
 /**
@@ -48,6 +50,8 @@ const RANK = Object.freeze({
  * @property {string[]} why what raised the requirement (`profile`, `test`, `external_cli`, `risky`, `requested`)
  * @property {BlockReason|null} blocked
  * @property {string|null} detail
+ * @property {object} [sandbox] the Sandbox backend's record of the run: backend, profile hash, network, canary,
+ *   or the backend's refusal reason (sandbox/sandbox-admission.js)
  */
 
 /**
@@ -67,10 +71,12 @@ export function strictestMode(...modes) {
 }
 
 /**
- * Modes this host can provide now. Sandbox has no backend in this release (OS sandbox research is separate).
- * @returns {Record<IsolationMode, {available: boolean, reason: string|null}>}
+ * Modes this host can provide now. Sandbox follows the OS sandbox backend's host probe (cached).
+ * @param {{backend?: import('./sandbox/sandbox-backend.js').SandboxBackend}} [options]
+ * @returns {Record<IsolationMode, {available: boolean, reason: string|null, probe?: import('./sandbox/sandbox-backend.js').ProbeResult}>}
  */
-export function availableModes() {
+export function availableModes({ backend = sandboxBackend() } = {}) {
+  let probe = backend.probe();
   return {
     standard: {
       available: true,
@@ -81,8 +87,9 @@ export function availableModes() {
       reason: null,
     },
     sandbox: {
-      available: false,
-      reason: 'No OS sandbox backend is installed on this host; runs that require Sandbox are refused before launch.',
+      available: probe.ok,
+      reason: probe.ok ? null : `${probe.detail} (${probe.reason}); runs that require Sandbox are refused before launch.`,
+      probe,
     },
   };
 }
@@ -129,7 +136,8 @@ export function ambiguousPathVariables(env, names) {
 }
 
 /**
- * Decide the isolation of one run before it starts.
+ * Decide the isolation of one run before it starts. For Sandbox this is the isolated part and the backend's
+ * availability; the caller then prepares the run with the backend (sandbox/sandbox-admission.js).
  * @param {object} input
  * @param {{mode: IsolationMode, why: string[]}} input.required
  * @param {NodeJS.ProcessEnv} input.childEnv the environment the run would get
@@ -181,5 +189,5 @@ export function admitIsolation({ required, childEnv, cwd, profiles, pathVariable
   });
   if (problems.length) return decision('child_env', `The child environment would leave isolation: ${problems.join('; ')}.`);
   if (!hasKeychainShim(childEnv)) return decision('login_keychain', 'The child PATH does not start with the refusing security shim, so a child could reach the login Keychain.');
-  return decision(null, null, 'isolated');
+  return decision(null, null, required.mode === 'sandbox' ? 'sandbox' : 'isolated');
 }
