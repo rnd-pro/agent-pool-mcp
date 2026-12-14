@@ -19,6 +19,7 @@ import { parseArgs } from 'node:util';
 
 import { artifactStore } from './artifacts.js';
 import { availabilityFrom, checkAvailability } from './availability.js';
+import { adaptersFor } from './extensions.js';
 import { cancelInvocation, invokeCapability } from './invoke.js';
 import { readCapabilityPolicy } from './policy.js';
 import { listRecords, recordsDir } from './records.js';
@@ -107,6 +108,7 @@ const COMMANDS = {
   async preview(positionals, values) {
     let policy = readCapabilityPolicy();
     let states = await checkAvailability(policy, {
+      adapters: await adaptersFor(policy),
       capability: positionals[0],
     });
     print(resolveCapabilityRoute({
@@ -124,7 +126,9 @@ const COMMANDS = {
     return 0;
   },
   async availability() {
-    print(await checkAvailability(readCapabilityPolicy(), {
+    let policy = readCapabilityPolicy();
+    print(await checkAvailability(policy, {
+      adapters: await adaptersFor(policy),
       fresh: true,
     }));
     return 0;

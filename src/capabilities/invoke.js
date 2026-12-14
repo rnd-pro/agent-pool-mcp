@@ -1,6 +1,8 @@
 /**
  * The capability invocation core: one path for every capability and resource.
  *
+ * 0. Grant: a caller that comes through an agent door (the Portal hub) carries the grant its task was given
+ *    at intake (grant.js); without it, outside it or with a claimed grant the call is refused and recorded.
  * 1. Contract: the capability is known and the input matches its schema; input artifacts exist.
  * 2. Route: the policy is resolved again with the shared resolver (resolve.js); a refusal (pin, paid,
  *    permission, unavailable) is recorded and returned before anything is dispatched.
@@ -22,11 +24,12 @@ import path from 'node:path';
 import { OperationLedger } from '../operations/operation-ledger.js';
 import { identityFor, waitForWake } from '../operations/operation-execution.js';
 import { identityState, readProcessTable } from '../operations/process-identity.js';
-import { ADAPTERS } from './adapters/index.js';
 import { adapterDispatches, inlineAttempt, processAttempt } from './attempts.js';
 import { artifactStore } from './artifacts.js';
 import { availabilityFrom, checkAvailability } from './availability.js';
 import { capabilityError, contractOf, idempotencyKey, inputArtifactRefs, schemaErrors, sha256Of } from './contract.js';
+import { adaptersFor } from './extensions.js';
+import { grantRefusal, grantSummary, grantedRunLayer } from './grant.js';
 import { readCapabilityPolicy } from './policy.js';
 import { claimKey, readRecord, reassignKey, recordsDir, writeRecord } from './records.js';
 import { resolveCapabilityRoute } from './resolve.js';
@@ -59,6 +62,9 @@ const inflight = new Map();
  * @property {string|null} [requestId] the caller's idempotency id
  * @property {object|null} [run] run-layer settings (resource, pin, maxCost, allow, override)
  * @property {{role?: string|null, consultation?: boolean}|null} [consumer]
+ * @property {import('./grant.js').CapabilityGrant|null} [grant] set by an agent door: the server's grant of
+ *   the caller (null when it has none); leave it out for operator doors (CLI, scripts)
+ * @property {string[]} [rejectedArguments] door arguments outside its contract (a claimed grant or task)
  * @property {AbortSignal} [signal]
  * @property {(event: object) => void} [onEvent]
  */
@@ -162,7 +168,7 @@ function ownerDecision(owner, readTable) {
 export async function invokeCapability(request, deps = {}) {
   let operations = deps.operations ?? new OperationLedger();
   let policy = deps.policy ?? readCapabilityPolicy();
-  let adapters = deps.adapters ?? ADAPTERS;
+  let adapters = deps.adapters ?? await adaptersFor(policy);
   let artifacts = deps.artifacts ?? artifactStore();
   let dir = recordsDir(operations.dir);
   let emit = request.onEvent ?? (() => {});
@@ -182,6 +188,7 @@ export async function invokeCapability(request, deps = {}) {
       role: request.consumer?.role ?? null,
       consultation: Boolean(request.consumer?.consultation),
     },
+    grant: grantSummary(request.grant ?? null),
     keyHash: null,
     requestIdGiven: Boolean(request.requestId),
     route: null,
@@ -219,6 +226,17 @@ export async function invokeCapability(request, deps = {}) {
     return outcomeOf(record);
   };
 
+  let granted = Object.hasOwn(request, 'grant');
+  let denied = granted ? grantRefusal({
+    capability,
+    grant: request.grant ?? null,
+    projectId: request.projectId,
+    workflowId: request.workflowId,
+    stepId: request.stepId,
+    run: request.run ?? null,
+    rejectedArguments: request.rejectedArguments ?? [],
+  }) : null;
+  if (denied) return finish('refused', denied);
   let contract = contractOf(capability, policy.contracts);
   if (!contract) return finish('refused', capabilityError('unknown_capability', `No contract names the capability "${capability}".`));
   let problems = schemaErrors(contract.input, input);
@@ -236,7 +254,7 @@ export async function invokeCapability(request, deps = {}) {
     projectId: request.projectId,
     workflowId: request.workflowId,
     stepId: request.stepId,
-    run: request.run ?? null,
+    run: granted ? grantedRunLayer(request.grant, capability, request.run ?? null) : request.run ?? null,
     consumer: request.consumer ?? null,
   }, policy, { availability });
   record.route = routeSummary(route);

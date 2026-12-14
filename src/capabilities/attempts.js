@@ -8,8 +8,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { isFixtureProgram } from '../isolation/path-guard.js';
+import { childEnvProblems, isFixtureProgram, isIsolationMode } from '../isolation/path-guard.js';
 import { runOperation } from '../operations/operation-runner.js';
+import { HARNESS_PROFILES } from '../runtime/paths.js';
 import { admitInline, pickSlotKey, runUnderLease } from './admission.js';
 import { writeRecord } from './records.js';
 
@@ -141,15 +142,24 @@ const PROCESS_STATUS = {
 export async function processAttempt(context, adapter, record, { operations, dir, request, recheckMs, attempt }) {
   let resource = context.resource;
   let command = adapter.command(context);
+  let env = {
+    ...process.env,
+    ...(command.env ?? {}),
+  };
+  // An isolated run (src/isolation) starts no child that would leave its isolation.
+  let isolation = isIsolationMode() ? childEnvProblems(env, { profiles: [...HARNESS_PROFILES] }) : [];
+  if (isolation.length) {
+    return {
+      status: 'failed',
+      error: `Isolation: ${isolation.join('; ')}; the command was not started.`,
+    };
+  }
   let leaseId = null;
   let slot = pickSlotKey(operations, resource);
   let result = await runOperation({
     argv: command.argv,
     cwd: context.workDir,
-    env: {
-      ...process.env,
-      ...(command.env ?? {}),
-    },
+    env,
     profile: resource.operationProfile,
     // A real provider CLI (not a stub of the run) in a test is an end-to-end run: Sandbox is required.
     isolation: {

@@ -1,0 +1,137 @@
+{
+  "schema": "capability-extension/v1",
+  "id": "clay-forest",
+  "description": "Clay Forest living soundscape: an offline render of the scene sound design (forest bed, wind, spatial birds, fern rustle, gesture-synced wing, ducking under speech) from code only.",
+  "contracts": {
+    "custom.clay-forest.soundscape": {
+      "effect": "write",
+      "description": "Render the Clay Forest soundscape offline to a stereo WAV artifact and a cue sheet artifact.",
+      "input": {
+        "type": "object",
+        "required": [
+          "durationS",
+          "seed"
+        ],
+        "properties": {
+          "durationS": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 30
+          },
+          "seed": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "sampleRate": {
+            "type": "integer",
+            "enum": [
+              16000,
+              22050,
+              44100
+            ]
+          },
+          "duckDb": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 24
+          },
+          "birds": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "x",
+                "z"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "maxLength": 40
+                },
+                "x": {
+                  "type": "number",
+                  "minimum": -30,
+                  "maximum": 30
+                },
+                "z": {
+                  "type": "number",
+                  "minimum": 0.5,
+                  "maximum": 60
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "gestures": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "atS"
+              ],
+              "properties": {
+                "atS": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 30
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "wing"
+                  ]
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "speech": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "startS",
+                "endS"
+              ],
+              "properties": {
+                "startS": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 30
+                },
+                "endS": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 30
+                }
+              },
+              "additionalProperties": false
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "required": [
+          "artifacts"
+        ],
+        "properties": {
+          "artifacts": {
+            "type": "array"
+          }
+        }
+      }
+    }
+  },
+  "adapters": {
+    "clay-forest-soundscape": {
+      "module": "adapter.js"
+    }
+  },
+  "files": {
+    "adapter.js": "6df8bb9336d7be269dc1ea2349a9b0f295efe84589dc8c04041c1ed18d98aa7e",
+    "render.js": "2b2f71babba51c50eb917597711ca6ebbb05db80ba0d9bc9719f2dd198361f0a"
+  }
+}
