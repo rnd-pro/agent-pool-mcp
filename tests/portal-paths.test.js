@@ -78,9 +78,9 @@ describe('portal settings and state paths', () => {
     assert.ok(!getPortalStatePath().startsWith(realHome));
 
     process.env.PORTAL_STATE_DIR = realHome;
-    assert.throws(() => getPortalStatePath('projects'), /Test isolation/);
+    assert.throws(() => getPortalStatePath('projects'), { code: 'real-profile' });
     delete process.env.PORTAL_STATE_DIR;
     process.env.PORTAL_CONFIG_PATH = path.join(realHome, 'agent-portal.json');
-    assert.throws(() => getPortalConfigPath(), /Test isolation/);
+    assert.throws(() => getPortalConfigPath(), { code: 'real-profile' });
   });
 });

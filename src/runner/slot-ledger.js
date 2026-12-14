@@ -262,6 +262,27 @@ export class SlotLedger {
     });
   }
 
+  /**
+   * `transaction` for synchronous callers (process exit handlers); waits by blocking the thread.
+   * @template T
+   * @param {Parameters<SlotLedger['transaction']>[0]} fn
+   * @returns {T}
+   */
+  transactionSync(fn) {
+    return this._withLockSync((ledger) => {
+      this._sweepInto(ledger);
+      let result = fn(ledger, {
+        pid: this._selfPid,
+        host: this._host,
+        generation: this._generation,
+        now: this._now(),
+        isAlive: (pid, host) => this._isAlive(pid, host || this._host),
+      });
+      this._writeLedger(ledger);
+      return result;
+    });
+  }
+
   /** The ledger directory (waiting task specs live beside the ledger). */
   get dir() {
     return this._dir;

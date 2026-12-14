@@ -270,4 +270,17 @@ describe('groups.js', () => {
     assert.ok(list.find(g => g.name === 'test-group'));
     assert.ok(list.find(g => g.name === 'profile-group'));
   });
+
+  it('keeps a groups file that does not parse instead of replacing it with an empty set', () => {
+    let file = path.join(TEST_HOME, 'resource-groups.json');
+    let saved = fs.readFileSync(file, 'utf8');
+    fs.writeFileSync(file, '{"test-group": {');
+    assert.throws(() => listGroups(TEST_CWD), { code: 'invalid-file' });
+    assert.throws(() => createGroup(TEST_CWD, {
+      name: 'late-group',
+      profiles: ['claude'],
+    }), { code: 'invalid-file' });
+    assert.equal(fs.readFileSync(file, 'utf8'), '{"test-group": {');
+    fs.writeFileSync(file, saved);
+  });
 });

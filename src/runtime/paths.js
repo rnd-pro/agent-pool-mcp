@@ -3,6 +3,27 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { assertDestination } from '../isolation/path-guard.js';
+import { installWriteGuard } from '../isolation/write-guard.js';
+
+/**
+ * Real-profile folders of the harness on this account: the Portal settings and state, the local gateway and
+ * the provider CLI homes. In isolation mode (tests, see isolation/path-guard.js) nothing may write there.
+ */
+export const HARNESS_PROFILES = Object.freeze([
+  '.agent-portal',
+  '.local-gateway',
+  '.claude',
+  '.claude.json',
+  '.codex',
+  '.kimi-code',
+  '.config/agent-pool',
+  '.config/opencode',
+  '.local/share/opencode',
+]);
+
+installWriteGuard({ profiles: [...HARNESS_PROFILES] });
+
 // Settings (agent-portal.json, resource-groups.json) live in the config home; state (per-project files, the slot
 // ledger, cooldowns, group rotation) lives in the state home. A host running its own installation beside the
 // shared one (the desktop app) sets PORTAL_STATE_DIR and keeps reading the shared settings.
@@ -15,21 +36,18 @@ function stateHome(env = process.env) {
 }
 
 /**
- * Under the Node.js test runner (NODE_TEST_CONTEXT) a settings or state path inside the user's real
- * ~/.agent-portal is an isolation failure: the test would read or rewrite the live installation. The real
- * home comes from the account, not from HOME, which test setups move.
+ * In isolation mode (the test runner, an explicit isolation root or marker) a settings or state path inside
+ * a real profile, outside the isolation root and the system temp folder, or behind a symlink into a profile,
+ * is refused before anything reads or writes it. Normal runs resolve unchanged.
  * @param {string} dir
  * @param {NodeJS.ProcessEnv} env
  * @returns {string}
  */
 function refuseRealHomeUnderTest(dir, env) {
-  if (!env.NODE_TEST_CONTEXT) return dir;
-  let realHome = path.join(os.userInfo().homedir, '.agent-portal');
-  let relative = path.relative(realHome, dir);
-  if (!relative.startsWith('..') && !path.isAbsolute(relative)) {
-    throw new Error(`Test isolation: ${dir} is inside the real ${realHome}; run the tests through npm test (tests/_ledger-setup.js).`);
-  }
-  return dir;
+  return assertDestination(dir, {
+    profiles: [...HARNESS_PROFILES],
+    env,
+  });
 }
 
 /**
@@ -45,8 +63,9 @@ export function getPortalConfigPath(env = process.env) {
  * @returns {object}
  */
 export function readPortalConfig(env = process.env) {
+  let configPath = getPortalConfigPath(env);
   try {
-    return JSON.parse(readFileSync(getPortalConfigPath(env), 'utf8'));
+    return JSON.parse(readFileSync(configPath, 'utf8'));
   } catch {
     return {};
   }

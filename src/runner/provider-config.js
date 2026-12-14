@@ -12,6 +12,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
+import { isIsolationMode, protectedHit } from '../isolation/path-guard.js';
+import { HARNESS_PROFILES } from '../runtime/paths.js';
+
 // Header carrying the per-task secret on the spawned agent's MCP HTTP requests.
 // The portal resolves it to a server-verified slug; a body-supplied agent_slug is
 // never trusted as identity. Must match the portal handler that reads it.
@@ -205,9 +208,11 @@ export function createKimiHomeDir(portalUrl, taskSecret, chatId) {
   // Base the isolated config on the user's own config.toml (provider/oauth
   // references live there), then append the pool's permission rules.
   let userHome = process.env.KIMI_CODE_HOME || path.join(os.homedir(), '.kimi-code');
+  // An isolated run (tests) never copies a real profile's config or login state.
+  let realProfile = isIsolationMode() && Boolean(protectedHit(userHome, [...HARNESS_PROFILES]));
   let baseConfig = '';
   try {
-    baseConfig = fs.readFileSync(path.join(userHome, 'config.toml'), 'utf8').trimEnd();
+    if (!realProfile) baseConfig = fs.readFileSync(path.join(userHome, 'config.toml'), 'utf8').trimEnd();
   } catch { /* no user config — start empty */ }
 
   let permissionBlock = [
@@ -239,7 +244,7 @@ export function createKimiHomeDir(portalUrl, taskSecret, chatId) {
 
   // Carry over OAuth login state so the isolated home stays authenticated.
   let credentialsSrc = path.join(userHome, 'credentials');
-  if (fs.existsSync(credentialsSrc)) {
+  if (!realProfile && fs.existsSync(credentialsSrc)) {
     try {
       fs.cpSync(credentialsSrc, path.join(tmpDir, 'credentials'), { recursive: true });
     } catch { /* non-critical — the run falls back to whatever auth remains */ }
