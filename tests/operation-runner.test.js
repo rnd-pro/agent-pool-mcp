@@ -149,6 +149,45 @@ describe('op run with controlled child processes', () => {
     assert.ok(Number.isFinite(result.cleanupMs));
   });
 
+  it('measures the run time from the spawn to the exit, not from the slower ledger writes around them', async () => {
+    let pause = new Int32Array(new SharedArrayBuffer(4));
+    let slowTable = () => {
+      Atomics.wait(pause, 0, 0, 120);
+      return readProcessTable();
+    };
+    let policy = resolveHostResourcesPolicy({
+      rampMs: 0,
+      heartbeatMs: 500,
+    });
+    let ops = new OperationLedger({
+      ledger: new SlotLedger({ dir }),
+      readSignals: () => SIGNALS,
+      readPolicy: () => policy,
+      readTable: slowTable,
+    });
+    let result = await runOperation({
+      argv: sleeper(300),
+      profile: 'light-test',
+      stdio: 'ignore',
+      operations: ops,
+      readTable: slowTable,
+    });
+    assert.equal(result.exitReason, 'success');
+    assert.ok(result.execMs >= 300, `exec ${result.execMs} ms for a 300 ms sleep`);
+  });
+
+  it('refuses a retryable operation without a stable key before it queues', async () => {
+    let ops = makeOperations(dir);
+    await assert.rejects(runOperation({
+      argv: sleeper(10),
+      profile: 'light-test',
+      retryable: true,
+      stdio: 'ignore',
+      operations: ops,
+    }), { code: 'key_required' });
+    assert.deepEqual(Object.keys(ops.read().operations), []);
+  });
+
   it('A7: a cancelled waiting operation never starts', async () => {
     let ops = makeOperations(dir);
     let holder = { ...identityOf(readProcessTable().rows.get(process.pid)), token: 'blocker' };

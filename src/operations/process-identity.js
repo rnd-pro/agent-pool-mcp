@@ -154,17 +154,33 @@ export function identityState(identity, table) {
 }
 
 /**
+ * Was the root's PID (which is also its group ID) taken by another process after the root ended? The system
+ * frees a group ID only when no member is left, so a different leader under that ID means none of the
+ * group's current rows and none of that PID's children belong to the operation.
+ *
+ * @param {{rootPid: number, pgid: number, startedAt: number, name: string}} tree
+ * @param {ProcessTable} table
+ * @returns {boolean}
+ */
+export function rootReused(tree, table) {
+  let row = table.rows.get(tree.rootPid);
+  return Boolean(row) && (Math.abs(row.startedAt - tree.startedAt) > START_TOLERANCE_MS || row.name !== tree.name);
+}
+
+/**
  * The live members of an operation's tree: the root's process group and every descendant of the root
  * (descendants may move to their own group, as a browser launcher does). A row counts only when it started
- * after the root (minus the tolerance), so an unrelated older process is never included.
+ * after the root (minus the tolerance), so an unrelated older process is never included, and nothing counts
+ * through a root PID that another process reuses.
  *
- * @param {{rootPid: number, pgid: number, startedAt: number}} tree
+ * @param {{rootPid: number, pgid: number, startedAt: number, name: string}} tree
  * @param {ProcessTable} table
  * @returns {ProcessRow[]}
  */
 export function treeMembers(tree, table) {
   let earliest = tree.startedAt - START_TOLERANCE_MS;
   let members = new Map();
+  if (rootReused(tree, table)) return [];
   for (let row of table.rows.values()) {
     if (row.pgid === tree.pgid && row.startedAt >= earliest) members.set(row.pid, row);
   }

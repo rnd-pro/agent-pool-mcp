@@ -166,9 +166,12 @@ export async function execute(context) {
     });
     return resultOf(entry, 127, { adopted });
   }
+  // Run time is measured from the spawn to the exit event, not from the ledger writes around them (each
+  // reads the process table first, which takes tens of milliseconds on a loaded host).
+  let spawnedAt = Date.now();
   let exited = new Promise((resolve) => {
-    child.once('error', error => resolve({ code: null, signal: null, error }));
-    child.once('exit', (code, signal) => resolve({ code, signal, error: null }));
+    child.once('error', error => resolve({ code: null, signal: null, error, at: Date.now() }));
+    child.once('exit', (code, signal) => resolve({ code, signal, error: null, at: Date.now() }));
   });
   if (!Number.isInteger(child.pid)) {
     let outcome = await exited;
@@ -193,7 +196,7 @@ export async function execute(context) {
     identity,
     descendants: [],
   };
-  await operations.markRunning(leaseId, tree);
+  await operations.markRunning(leaseId, tree, spawnedAt);
   onEvent({
     type: 'started',
     leaseId,
@@ -294,8 +297,8 @@ export async function execute(context) {
   clearTimeout(timeoutTimer);
   abort?.removeEventListener('abort', onAbort);
   await sampler;
-  let exitedAt = Date.now();
-  await operations.markCleanup(leaseId);
+  let exitedAt = outcome.at;
+  await operations.markCleanup(leaseId, exitedAt);
 
   // Cleanup clock: whatever of the owned tree outlived the root.
   let cleanup = await cleanupTree(tree, readTable, cleanupGraceMs, stopRequested ? stopRequested.at : exitedAt);

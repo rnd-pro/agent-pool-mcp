@@ -50,6 +50,8 @@ const DEFAULT_QUEUE_NOTICE_MS = 5 * 60_000;
  * @param {number} [options.priority]
  * @param {boolean} [options.nested]
  * @param {string|null} [options.key] explicit idempotency key
+ * @param {boolean} [options.retryable] the caller may run this again after a failure or a crash: it must name
+ *   a stable key, so a retry waits for or reuses the first run instead of running twice
  * @param {number[]} [options.ports]
  * @param {string|null} [options.share] share key: other tasks attach to this service (shared-services.js)
  * @param {'task'|'manual'} [options.lifetime] a `manual` service is never stopped automatically
@@ -68,6 +70,11 @@ const DEFAULT_QUEUE_NOTICE_MS = 5 * 60_000;
  * @returns {Promise<OperationResult>}
  */
 export async function runOperation(options) {
+  if (options.retryable && !options.key) {
+    throw Object.assign(new Error('A retryable operation needs a stable idempotency key (--key), so a retry cannot run it twice.'), {
+      code: 'key_required',
+    });
+  }
   let readTable = options.readTable ?? (() => readProcessTable());
   let operations = options.operations ?? new OperationLedger({ readTable });
   let policy = operations.policy();

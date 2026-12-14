@@ -22,18 +22,17 @@ import path from 'node:path';
 
 import { getSlotLedger } from '../runner/slot-ledger.js';
 import { hostSignalReader } from './host-signals.js';
-import { planGrants, ACTIVE_STATES } from './lease-scheduler.js';
+import { planGrants } from './lease-scheduler.js';
 import { readHostResourcesPolicy } from './profiles.js';
-import { identityState, processExists, readProcessTable, START_TOLERANCE_MS } from './process-identity.js';
+import { processExists, readProcessTable } from './process-identity.js';
+import { sweepLeases } from './lease-reconcile.js';
 import { appendHistory, historyEntry, keyHash, portList, publicLease, readHistory, readLedgerFile, sanitizeLabel } from './operation-records.js';
 
 export { HISTORY_FILE, keyHash, publicLease, sanitizeLabel } from './operation-records.js';
 
+export { ADOPTION_WINDOW_MS, HEARTBEAT_EXPIRY_PERIODS } from './lease-reconcile.js';
+
 export const WAKE_FILE = 'operations.wake';
-/** Missed heartbeats after which a lease expires. */
-export const HEARTBEAT_EXPIRY_PERIODS = 3;
-/** A waiter whose holder is gone stays this long for a request with the same key to adopt it. */
-export const ADOPTION_WINDOW_MS = 10 * 60_000;
 /** A finished request with an explicit key returns its recorded result for this long. */
 export const DEDUPE_WINDOW_MS = 10 * 60_000;
 const CACHE_MS = 2000;
@@ -108,7 +107,14 @@ export class OperationLedger {
       data.operations ??= {};
       let operations = data.operations;
       let history = [];
-      let released = this._sweep(operations, table, policy, now, history);
+      let released = sweepLeases(operations, {
+        table,
+        policy,
+        now,
+        history,
+        host: this.host,
+        pidExists: this._pidExists,
+      });
       let value = fn(operations, {
         now,
         policy,
@@ -144,6 +150,16 @@ export class OperationLedger {
     return outcome;
   }
 
+  /**
+   * Sweep and grant without another change: leases of crashed holders become orphaned or end with their
+   * terminal time and reason (lease-reconcile.js).
+   * @returns {Promise<object[]>} what changed or ended
+   */
+  async reconcile() {
+    let { released } = await this.transact(() => null);
+    return released;
+  }
+
   /** Tell waiting processes that leases changed. */
   wake() {
     try {
@@ -151,84 +167,6 @@ export class OperationLedger {
     } catch {
       // the re-check still finds the change
     }
-  }
-
-  _holderLost(lease, table, policy, now) {
-    let expired = now - (lease.heartbeatAt ?? lease.requestedAt) > policy.heartbeatMs * HEARTBEAT_EXPIRY_PERIODS;
-    if (expired) return 'heartbeat expired';
-    if (lease.host && lease.host !== this.host) return null;
-    return this._identityLost(lease.holder, lease.updatedAt ?? lease.requestedAt, table);
-  }
-
-  // A record written after the table was read cannot be judged by it.
-  _identityLost(holder, writtenAt, table) {
-    if (writtenAt >= table.readAt) return null;
-    let state = identityState(holder, table);
-    if (state === 'reused') return 'holder PID reused by another process';
-    if (state === 'gone' && !this._pidExists(holder.pid)) return 'holder process gone';
-    return null;
-  }
-
-  _treeAlive(lease, table) {
-    let tree = lease.process;
-    if (!tree) return false;
-    if (identityState(tree.identity, table) === 'alive') return true;
-    let earliest = tree.startedAt - START_TOLERANCE_MS;
-    for (let row of table.rows.values()) {
-      if (row.pgid === tree.pgid && row.startedAt >= earliest) return true;
-    }
-    return (tree.descendants ?? []).some(identity => identityState(identity, table) === 'alive');
-  }
-
-  _sweep(operations, table, policy, now, history) {
-    let changed = [];
-    for (let lease of Object.values(operations)) {
-      if (lease.state === 'waiting') {
-        if (lease.holderLost) {
-          if (now - lease.holderLost.at > ADOPTION_WINDOW_MS) {
-            delete operations[lease.leaseId];
-            history.push(historyEntry(lease, { exitReason: 'abandoned_waiting' }, now));
-          }
-          continue;
-        }
-        let lost = this._holderLost(lease, table, policy, now);
-        if (lost) {
-          lease.holderLost = {
-            at: now,
-            reason: lost,
-          };
-          changed.push(lease);
-        }
-        continue;
-      }
-      if (lease.state === 'orphaned') {
-        if (!this._treeAlive(lease, table)) {
-          delete operations[lease.leaseId];
-          history.push(historyEntry(lease, { exitReason: 'orphan_ended' }, now));
-        }
-        continue;
-      }
-      if (!ACTIVE_STATES.includes(lease.state)) continue;
-      if (lease.consumers?.length) {
-        lease.consumers = lease.consumers.filter(consumer => !this._identityLost(consumer.holder, consumer.updatedAt, table));
-      }
-      let lost = this._holderLost(lease, table, policy, now);
-      if (!lost) continue;
-      if (this._treeAlive(lease, table)) {
-        lease.state = 'orphaned';
-        lease.holderLost = {
-          at: now,
-          reason: lost,
-        };
-        changed.push(lease);
-        continue;
-      }
-      delete operations[lease.leaseId];
-      history.push(historyEntry(lease, {
-        exitReason: lease.state === 'granted' ? 'abandoned_granted' : 'holder_lost',
-      }, now));
-    }
-    return changed;
   }
 
   /**
@@ -288,6 +226,7 @@ export class OperationLedger {
         let sameHolder = existing.holder?.pid === request.holder.pid && existing.holder?.startedAt === request.holder.startedAt
           && existing.holder?.token === request.holder.token;
         if (!sameHolder) {
+          existing.duplicates = (existing.duplicates ?? 0) + 1;
           return {
             lease: null,
             duplicate: {
@@ -391,14 +330,15 @@ export class OperationLedger {
    * The holder started the granted operation's process tree.
    * @param {string} leaseId
    * @param {{rootPid: number, pgid: number, startedAt: number, name: string, identity: object}} tree
+   * @param {number} [spawnedAt] when the root was spawned (the run time starts here)
    * @returns {Promise<object|null>}
    */
-  async markRunning(leaseId, tree) {
+  async markRunning(leaseId, tree, spawnedAt) {
     let { value } = await this.transact((operations, { now }) => {
       let lease = operations[leaseId];
       if (!lease) return null;
       lease.state = 'running';
-      lease.startedAt = now;
+      lease.startedAt = spawnedAt ?? now;
       lease.process = {
         ...tree,
         descendants: [],
@@ -413,14 +353,15 @@ export class OperationLedger {
   /**
    * The root process exited; cleanup of what is left of the tree starts.
    * @param {string} leaseId
+   * @param {number} [exitedAt] when the root exited
    * @returns {Promise<void>}
    */
-  async markCleanup(leaseId) {
+  async markCleanup(leaseId, exitedAt) {
     await this.transact((operations, { now }) => {
       let lease = operations[leaseId];
       if (!lease) return;
       lease.state = 'cleanup';
-      lease.exitedAt = now;
+      lease.exitedAt = exitedAt ?? now;
       lease.heartbeatAt = now;
       lease.updatedAt = now;
     });

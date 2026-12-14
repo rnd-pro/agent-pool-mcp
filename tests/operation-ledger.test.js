@@ -166,6 +166,59 @@ describe('operation leases in the slot ledger', () => {
     assert.equal(ops.history().at(-1).exitReason, 'orphan_ended');
   });
 
+  it('ends an orphaned tree whose root PID another process took, with the terminal time and reason', async () => {
+    let ops = ctx.make();
+    let holder = ctx.spawnProcess(820);
+    let { lease } = await ops.request(request(ctx.policy, holder, 'build'));
+    let root = ctx.spawnProcess(821, 'npm', { startedAt: ctx.clock.now });
+    await ops.markRunning(lease.leaseId, { rootPid: 821, pgid: 821, startedAt: root.startedAt, name: 'npm', identity: root });
+    // The holder crashes; the tree still runs, so the lease is kept as orphaned.
+    ctx.processes.delete(820);
+    ctx.clock.now += 1000;
+    await ops.transact(() => {});
+    let orphaned = ops.read().operations[lease.leaseId];
+    assert.equal(orphaned.state, 'orphaned');
+    assert.equal(orphaned.holderLost.reason, 'holder process gone');
+    // The tree ends and the system gives its PID, and so its group ID, to an unrelated new group leader.
+    ctx.processes.delete(821);
+    ctx.clock.now += 5000;
+    ctx.spawnProcess(821, 'Safari', { startedAt: ctx.clock.now - 100 });
+    ctx.clock.now += 1000;
+    await ops.transact(() => {});
+    assert.equal(ops.read().operations[lease.leaseId], undefined, 'the reused PID does not keep the lease');
+    let entry = ops.history().at(-1);
+    assert.equal(entry.exitReason, 'orphan_ended');
+    assert.equal(entry.endedAt, ctx.clock.now);
+    assert.deepEqual(entry.lost, {
+      at: orphaned.holderLost.at,
+      reason: 'holder process gone',
+    });
+  });
+
+  it('reconcile ends the lease of a crashed holder without another change', async () => {
+    let ops = ctx.make();
+    let { lease } = await ops.request(request(ctx.policy, ctx.spawnProcess(825), 'build'));
+    ctx.processes.delete(825);
+    ctx.clock.now += 1000;
+    let ended = await ops.reconcile();
+    assert.deepEqual(ended.map(entry => [entry.leaseId, entry.exitReason, entry.lost?.reason]), [
+      [
+        lease.leaseId,
+        'abandoned_granted',
+        'holder process gone',
+      ],
+    ]);
+  });
+
+  it('counts the requests suppressed as duplicates of a running operation', async () => {
+    let ops = ctx.make();
+    let first = await ops.request(request(ctx.policy, ctx.spawnProcess(830), 'build', { key: 'release:P:abc123' }));
+    let retry = await ops.request(request(ctx.policy, ctx.spawnProcess(831), 'build', { key: 'release:P:abc123' }));
+    assert.equal(retry.lease, null);
+    assert.equal(retry.duplicate.active.leaseId, first.lease.leaseId);
+    assert.equal(ops.read().operations[first.lease.leaseId].duplicates, 1);
+  });
+
   it('expires a lease after three missed heartbeats', async () => {
     let ops = ctx.make();
     let holder = ctx.spawnProcess(900);

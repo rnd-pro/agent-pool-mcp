@@ -72,7 +72,10 @@ export function publicLease(lease) {
       name: lease.holder.name,
       startedAt: lease.holder.startedAt,
     } : null,
-    holderLost: Boolean(lease.holderLost),
+    holderLost: lease.holderLost ? {
+      at: lease.holderLost.at,
+      reason: lease.holderLost.reason,
+    } : null,
     process: lease.process ? {
       rootPid: lease.process.rootPid,
       pgid: lease.process.pgid,
@@ -101,6 +104,7 @@ export function publicLease(lease) {
     cancelRequestedAt: lease.cancelRequestedAt ?? null,
     usage: lease.usage ?? null,
     isolation: lease.isolation ?? null,
+    duplicates: lease.duplicates ?? 0,
   };
 }
 
@@ -148,6 +152,11 @@ export function historyEntry(lease, result, now) {
     usage: result.usage ?? lease.usage ?? null,
     cleanup: result.cleanup ?? null,
     isolation: lease.isolation ?? null,
+    lost: result.lost ? {
+      at: result.lost.at,
+      reason: result.lost.reason,
+    } : null,
+    duplicates: lease.duplicates ?? 0,
   };
 }
 

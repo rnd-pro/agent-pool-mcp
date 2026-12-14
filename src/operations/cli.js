@@ -38,6 +38,7 @@ const USAGE = `Usage:
     --priority <p>          low, normal, high, critical or a number (default normal)
     --nested                an operation of a running parent (ranks above new work)
     --key <key>             idempotency key: a repeat waits for or returns the same operation
+    --retryable             the caller may retry this command; refused without a stable --key
     --parallel <n>          internal parallelism (counts as n cores)
     --cpu <n> --ram-mb <n> --gpu <0|1> --disk-mb <n> --exclusive <k1,k2>   refine the profile's vector
     --ports <p1,p2>         ports the operation listens on (shown in the registry)
@@ -193,6 +194,7 @@ async function runCommand(flags, command) {
     priority: priorityOrdinal(flags.priority),
     nested: flags.nested === true,
     key: typeof flags.key === 'string' ? flags.key : null,
+    retryable: flags.retryable === true,
     ports: listFlag(flags, 'ports')?.map(Number),
     share: typeof flags.share === 'string' ? flags.share : null,
     lifetime: flags.lifetime === 'manual' ? 'manual' : 'task',
