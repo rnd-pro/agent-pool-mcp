@@ -16,17 +16,20 @@ import { getBoardStore } from './board-store.js';
 import { getSlotLedger } from '../runner/slot-ledger.js';
 import { releaseAgent } from '../runner/admission-queue.js';
 import { persistTaskResult, readTaskResult, removeTaskResult } from '../runner/result-store.js';
+import { readProcessIdentity } from '../operations/process-identity.js';
 
 /** @type {Map<string, {cwd: string, status: string, prompt: string, approvalMode: string, result: object|null, error: string|null, startedAt: number, completedAt: number|null, pollCount: number, waitHint: string|null, pid: number|null, liveEvents: object[], lastEventAt: number|null, eventSeq?: number}>} */
 const taskStore = new Map();
 
 // ── Capacity ledger lifecycle (best-effort; the dead-pid sweep is the safety net) ──
 
-// Upgrade a reserved slot to running and record the task's liveness pid.
+// Upgrade a reserved slot to running and record the task's liveness pid with its start identity, so a
+// reader after a restart can tell the same agent process from a later one that reuses the PID.
 function _ledgerRedeem(entry, taskId, pid) {
   if (!entry || !entry.admissionId) return;
   try {
-    getSlotLedger().redeem({ admissionId: entry.admissionId, taskId, pid }).catch(() => {});
+    let identity = readProcessIdentity(pid);
+    getSlotLedger().redeem({ admissionId: entry.admissionId, taskId, pid, identity }).catch(() => {});
   } catch { /* ledger unavailable — sweep will reclaim by liveness */ }
 }
 

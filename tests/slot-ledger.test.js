@@ -93,6 +93,20 @@ describe('SlotLedger (WS-LEDGER)', () => {
     assert.equal((await ledger.lookup({ admissionId: 'a' })).found, false);
   });
 
+  it('keeps the start identity of the agent process a slot runs, so a later reader can tell PID reuse', async () => {
+    let { readProcessIdentity, identityState, readProcessTable } = await import('../src/operations/process-identity.js');
+    let ledger = new SlotLedger({ dir });
+    await ledger.acquire({ admissionId: 'a-id', groupKey: 'g', limit: 1 });
+    let identity = readProcessIdentity(process.pid);
+    assert.equal(identity.pid, process.pid);
+    await ledger.redeem({ admissionId: 'a-id', taskId: 't-id', pid: process.pid, identity });
+    let slot = JSON.parse(fs.readFileSync(path.join(dir, 'slots.json'), 'utf8')).slots['a-id'];
+    assert.deepEqual(slot.identity, identity);
+    assert.equal(identityState(slot.identity, readProcessTable()), 'alive');
+    assert.equal(identityState({ ...slot.identity, startedAt: slot.identity.startedAt - 60_000 }, readProcessTable()), 'reused');
+    assert.equal(readProcessIdentity(DEAD_PID), null);
+  });
+
   it('sweeps an unredeemed reservation after its TTL', async () => {
     let clock = 1000;
     let ledger = new SlotLedger({ dir, now: () => clock, reservationTtlMs: 5000 });

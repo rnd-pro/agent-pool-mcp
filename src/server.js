@@ -62,6 +62,8 @@ import { execFileSync, execFile } from 'node:child_process';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const defaultCwd = process.cwd();
+// The version the MCP server reports is the package's own, so a caller sees which build it runs.
+const PACKAGE_VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).version;
 
 // Canonical provider allow-list (src/runner/provider-registry.js). Anything else
 // is rejected before a slot, board node or child process is created.
@@ -648,7 +650,7 @@ export function createServer() {
   }
 
   const server = new Server(
-    { name: 'agent-pool', version: '1.7.0' },
+    { name: 'agent-pool', version: PACKAGE_VERSION },
     { capabilities: { tools: {}, resources: {} } },
   );
 

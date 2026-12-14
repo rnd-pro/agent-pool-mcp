@@ -109,6 +109,32 @@ export function readProcessTable({
 }
 
 /**
+ * The start identity of one process, read from the process table, or null when no such process runs.
+ * @param {number} pid
+ * @param {{now?: () => number, run?: (command: string, args: string[]) => string}} [options]
+ * @returns {ProcessIdentity|null}
+ */
+export function readProcessIdentity(pid, {
+  now = Date.now,
+  run = (command, args) => execFileSync(command, args, {
+    encoding: 'utf8',
+    timeout: 5000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  }),
+} = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  let readAt = now();
+  let text;
+  try {
+    text = run('ps', ['-o', 'pid=,ppid=,pgid=,etime=,rss=,pcpu=,time=,comm=', '-p', String(pid)]);
+  } catch {
+    return null;
+  }
+  let row = parseProcessTable(text, readAt).rows.get(pid);
+  return row ? identityOf(row) : null;
+}
+
+/**
  * Does a process with this PID exist (any owner)? Used only to confirm that a PID missing from a process
  * table read a moment ago is really gone; never as proof of identity.
  * @param {number} pid

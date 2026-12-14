@@ -144,12 +144,13 @@ export class SlotLedger {
    * @param {string} req.admissionId
    * @param {string} req.taskId
    * @param {number} [req.pid] — the spawned task's liveness pid (local)
+   * @param {{pid: number, startedAt: number, name: string}|null} [req.identity] — that pid's start identity
    * @param {string} [req.host]
    * @param {string} [req.generation]
    * @returns {Promise<{ ok: boolean, slot?: object, reason?: string }>}
    */
   async redeem(req) {
-    let { admissionId, taskId, pid, host, generation } = req || {};
+    let { admissionId, taskId, pid, identity, host, generation } = req || {};
     if (!admissionId) throw new Error('redeem: admissionId is required');
     return this._withLock((ledger) => {
       let slot = ledger.slots[admissionId];
@@ -157,6 +158,7 @@ export class SlotLedger {
       slot.status = 'running';
       slot.taskId = taskId ?? slot.taskId ?? null;
       if (Number.isInteger(pid)) slot.pid = pid;
+      if (identity && identity.pid === slot.pid) slot.identity = identity;
       if (host) slot.host = host;
       if (generation) slot.generation = generation;
       slot.updatedAt = this._now();
