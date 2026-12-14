@@ -107,6 +107,9 @@ for (const event of [
 ]) console.log(JSON.stringify(event));
 `);
     fs.chmodSync(codexPath, 0o755);
+    // The refusal of an unsupported setting for Antigravity is checked after its CLI is found on PATH. A stub
+    // makes the test independent of an installed `agy`; the refusal comes first, so it never runs.
+    fs.writeFileSync(path.join(binDir, 'agy'), '#!/bin/sh\nexit 64\n', { mode: 0o755 });
 
     let server = spawn(process.execPath, [path.join(PACKAGE_ROOT, 'index.js')], {
       cwd: workspace,
