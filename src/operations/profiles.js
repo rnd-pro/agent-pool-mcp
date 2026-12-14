@@ -9,10 +9,13 @@
  * - `gpu` share (0 or 1);
  * - `diskMb` expected disk writes;
  * - `exclusive` keys no other lease may hold at the same time (`browser:shared` for the shared browser);
- * - `light`: eligible for the bounded light lane.
+ * - `light`: eligible for the bounded light lane;
+ * - `isolation`: Standard, Isolated or Sandbox (isolation/isolation-modes.js);
+ * - `test`: a test operation, which runs at least Isolated whatever `isolation` says.
  *
  * @module agent-pool/operations/profiles
  */
+import { ISOLATION_MODES, isIsolationModeName } from '../isolation/isolation-modes.js';
 import { readPortalConfig } from '../runtime/paths.js';
 
 /** Exclusive key of the one shared headless browser on a host. */
@@ -31,7 +34,7 @@ export const AGENT_ADMISSION_MODES = Object.freeze(['cpu', 'memory']);
  */
 
 /**
- * @typedef {ResourceVector & {light: boolean}} OperationProfile
+ * @typedef {ResourceVector & {light: boolean, isolation: import('../isolation/isolation-modes.js').IsolationMode, test: boolean}} OperationProfile
  */
 
 /** @type {Readonly<Record<string, OperationProfile>>} */
@@ -43,6 +46,8 @@ export const BUILT_IN_PROFILES = Object.freeze({
     diskMb: 0,
     exclusive: [],
     light: true,
+    isolation: 'isolated',
+    test: true,
   },
   'heavy-test': {
     cpu: 4,
@@ -51,6 +56,8 @@ export const BUILT_IN_PROFILES = Object.freeze({
     diskMb: 256,
     exclusive: [],
     light: false,
+    isolation: 'isolated',
+    test: true,
   },
   build: {
     cpu: 4,
@@ -59,6 +66,8 @@ export const BUILT_IN_PROFILES = Object.freeze({
     diskMb: 1024,
     exclusive: [],
     light: false,
+    isolation: 'standard',
+    test: false,
   },
   browser: {
     cpu: 2,
@@ -67,6 +76,8 @@ export const BUILT_IN_PROFILES = Object.freeze({
     diskMb: 256,
     exclusive: [SHARED_BROWSER_KEY],
     light: false,
+    isolation: 'standard',
+    test: false,
   },
   install: {
     cpu: 2,
@@ -75,6 +86,8 @@ export const BUILT_IN_PROFILES = Object.freeze({
     diskMb: 2048,
     exclusive: [],
     light: false,
+    isolation: 'standard',
+    test: false,
   },
   render: {
     cpu: 2,
@@ -83,6 +96,8 @@ export const BUILT_IN_PROFILES = Object.freeze({
     diskMb: 512,
     exclusive: [],
     light: false,
+    isolation: 'standard',
+    test: false,
   },
   'dev-server': {
     cpu: 1,
@@ -91,6 +106,18 @@ export const BUILT_IN_PROFILES = Object.freeze({
     diskMb: 0,
     exclusive: [],
     light: false,
+    isolation: 'standard',
+    test: false,
+  },
+  'cli-e2e': {
+    cpu: 2,
+    ramMb: 2048,
+    gpu: 0,
+    diskMb: 512,
+    exclusive: [],
+    light: false,
+    isolation: 'sandbox',
+    test: true,
   },
 });
 
@@ -177,6 +204,8 @@ function profileOf(configured, base = BUILT_IN_PROFILES['light-test']) {
     diskMb: nonNegative(value.diskMb, base.diskMb),
     exclusive: value.exclusive === undefined ? [...base.exclusive] : exclusiveKeys(value.exclusive),
     light: value.light === undefined ? base.light : value.light === true,
+    isolation: isIsolationModeName(value.isolation) ? value.isolation : base.isolation,
+    test: value.test === undefined ? base.test : value.test === true,
   };
 }
 
@@ -263,6 +292,8 @@ export function hostResourcesErrors(configured) {
       if (!/^[a-z0-9][a-z0-9:._-]{0,63}$/i.test(String(key))) errors.push(`profiles.${name}.exclusive: "${key}" is not a valid key`);
     }
     if (profile.light !== undefined && typeof profile.light !== 'boolean') errors.push(`profiles.${name}.light: must be true or false`);
+    if (profile.isolation !== undefined && !isIsolationModeName(profile.isolation)) errors.push(`profiles.${name}.isolation: must be one of ${ISOLATION_MODES.join(', ')}`);
+    if (profile.test !== undefined && typeof profile.test !== 'boolean') errors.push(`profiles.${name}.test: must be true or false`);
   }
   return errors;
 }

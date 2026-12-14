@@ -9,13 +9,16 @@
  * - `file`: a JSON file of name -> value (AGENT_POOL_SECRET_FILE), for other hosts and isolated tests;
  * - `env`: an environment variable.
  * AGENT_POOL_SECRET_STORE=file:<path> routes every reference through that file; `none` refuses every
- * lookup. Under the Node.js test runner the Keychain backend always refuses.
+ * lookup. In an isolated run (tests, the isolation modes) the shared Keychain guard refuses the Keychain
+ * backend before `security` starts (isolation/keychain-guard.js).
  *
  * @module agent-pool/capabilities/secret-store
  */
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+
+import { assertKeychainAllowed, keychainDenied } from '../isolation/keychain-guard.js';
 
 export const SECRET_STORES = Object.freeze([
   'keychain',
@@ -71,7 +74,7 @@ export function describeSecretStore(env = process.env) {
   }
   return {
     mode: 'default',
-    keychainReachable: !env.NODE_TEST_CONTEXT && process.platform === 'darwin',
+    keychainReachable: !keychainDenied(env) && process.platform === 'darwin',
     file: env.AGENT_POOL_SECRET_FILE ? path.resolve(env.AGENT_POOL_SECRET_FILE) : null,
   };
 }
@@ -124,7 +127,8 @@ export function secretStoreFromEnv(env = process.env) {
         return value;
       }
       if (store === 'file') return readFileSecret(description.file, name);
-      if (!description.keychainReachable) throw new Error('The Keychain is not used here (test runner or not macOS).');
+      assertKeychainAllowed(`capability secret ${store}:${name}`, env);
+      if (!description.keychainReachable) throw new Error('The Keychain is not used here (not macOS).');
       return readKeychainSecret(name);
     },
   };

@@ -33,6 +33,7 @@ import { pngInspectAdapter } from './png-inspect.js';
 /**
  * @typedef {object} CapabilityAdapter
  * @property {'inline'|'process'} mode
+ * @property {boolean} [externalCli] a process adapter that runs a real provider CLI (Sandbox in tests)
  * @property {(resource: import('../policy.js').CapabilityResource, options?: object) => import('../resolve.js').Availability|Promise<import('../resolve.js').Availability>} availability
  * @property {(ctx: AdapterContext) => Promise<AdapterOutput>} [run] inline adapters
  * @property {(ctx: AdapterContext) => {argv: string[], env?: NodeJS.ProcessEnv, outputs: Array<{path: string, mime?: string}>}} [command] process adapters

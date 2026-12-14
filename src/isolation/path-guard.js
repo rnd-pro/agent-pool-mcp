@@ -29,7 +29,7 @@ export const ISOLATION_ENV = Object.freeze({
   registry: 'TEST_ISOLATION_REGISTRY_DIR',
 });
 
-/** @typedef {'real-profile'|'symlink-alias'|'path-escape'|'missing-root'|'unsafe-root'|'outside-isolation'} GuardCode */
+/** @typedef {'real-profile'|'symlink-alias'|'path-escape'|'missing-root'|'unsafe-root'|'outside-isolation'|'login-keychain'} GuardCode */
 
 export class PathGuardError extends Error {
   /**
@@ -295,4 +295,38 @@ export function childEnvProblems(childEnv, { profiles, pathVariables = [], paren
     if (value && protectedHit(value, profiles, childEnv)) problems.push(`${name} points into a real profile`);
   }
   return problems;
+}
+
+/**
+ * The executable a launch of `program` would run: the path itself, or the first match on PATH.
+ * @param {string} program
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string|null}
+ */
+export function resolveProgram(program, env = process.env) {
+  let candidates = path.isAbsolute(program) || program.includes(path.sep)
+    ? [path.resolve(program)]
+    : String(env.PATH ?? '').split(path.delimiter).filter(Boolean).map(dir => path.join(dir, program));
+  return candidates.find((candidate) => {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }) ?? null;
+}
+
+/**
+ * Whether a program is a disposable fixture of the current run (a stub CLI in the system temp folder or the
+ * isolation root) rather than a real external CLI installed on the host.
+ * @param {string} program a path or a name looked up on PATH
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {boolean}
+ */
+export function isFixtureProgram(program, env = process.env) {
+  let found = resolveProgram(program, env);
+  if (!found) return false;
+  let real = canonicalPath(found);
+  return [os.tmpdir(), env[ISOLATION_ENV.root]].filter(Boolean).some(dir => isInside(real, canonicalPath(String(dir))));
 }

@@ -18,6 +18,7 @@ import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
+import { installKeychainGuard } from './keychain-guard.js';
 import { ISOLATION_ENV, PathGuardError, isIsolationMode, protectedHit } from './path-guard.js';
 
 const STATE_KEY = Symbol.for('agent-pool.isolation.write-guard');
@@ -127,18 +128,20 @@ function wrap(target, name, operation, positionsOf, promise) {
 }
 
 /**
- * Install the guard for these profile folders (idempotent; later calls add profiles). Returns false outside
- * isolation mode, where nothing is installed.
+ * Install the guard for these profile folders (idempotent; later calls add profiles), together with the
+ * login Keychain guard (keychain-guard.js). Returns false outside isolation mode, where nothing is installed.
  * @param {object} options
  * @param {string[]} options.profiles real-profile folders relative to a home, e.g. `.agent-portal`
+ * @param {string[]} [options.keychainPrograms] installed programs that may read the login Keychain themselves
  * @param {NodeJS.ProcessEnv} [options.env]
  * @returns {boolean}
  */
-export function installWriteGuard({ profiles, env = process.env }) {
+export function installWriteGuard({ profiles, keychainPrograms = [], env = process.env }) {
   if (!isIsolationMode(env)) return false;
   let state = guardState();
   if (state) {
     for (let profile of profiles) state.profiles.add(profile);
+    installKeychainGuard(env, { programs: keychainPrograms });
     return true;
   }
   /** @type {any} */ (globalThis)[STATE_KEY] = {
@@ -156,6 +159,7 @@ export function installWriteGuard({ profiles, env = process.env }) {
   }
   wrap(fs, 'createWriteStream', 'createWriteStream', () => [0], false);
   syncBuiltinESMExports();
+  installKeychainGuard(env, { programs: keychainPrograms });
   return true;
 }
 

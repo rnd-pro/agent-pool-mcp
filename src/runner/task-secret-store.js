@@ -28,6 +28,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
+import { readStateJson } from '../isolation/state-file.js';
 import { getPortalStatePath } from '../runtime/paths.js';
 
 const SECRET_BYTES = 32;
@@ -148,13 +149,13 @@ export class TaskSecretStore {
     return removed;
   }
 
+  // A damaged file throws (CorruptStateError) instead of reading as empty: a write would erase every secret.
   _read() {
-    try {
-      let data = JSON.parse(fs.readFileSync(this._path, 'utf8'));
-      return data && typeof data === 'object' ? data : {};
-    } catch {
-      return {};
-    }
+    return readStateJson(this._path, {
+      empty: () => ({}),
+      valid: data => Boolean(data) && typeof data === 'object' && !Array.isArray(data),
+      label: 'task secrets',
+    });
   }
 
   _write(map) {

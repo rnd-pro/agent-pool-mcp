@@ -8,6 +8,7 @@
 
 import fs from 'node:fs';
 import { createSafeJsonFile } from '../isolation/safe-json-file.js';
+import { readStateJson } from '../isolation/state-file.js';
 import { ensureDirFor, getGlobalConfigPath, getPortalStatePath } from '../runtime/paths.js';
 import { defaultProvider, isProviderEnabled } from '../runner/provider-policy.js';
 
@@ -31,13 +32,11 @@ function getGroupsStatePath(cwd) {
  * @returns {Object<string, object>}
  */
 function loadGroupStates(cwd) {
-  const filePath = getGroupsStatePath(cwd);
-  if (!fs.existsSync(filePath)) return {};
-  try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-  } catch {
-    return {};
-  }
+  return readStateJson(getGroupsStatePath(cwd), {
+    empty: () => ({}),
+    valid: data => Boolean(data) && typeof data === 'object' && !Array.isArray(data),
+    label: 'group states',
+  });
 }
 
 /**

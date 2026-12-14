@@ -9,6 +9,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { readStateJson } from '../isolation/state-file.js';
+
 export const HISTORY_FILE = 'operation-history.json';
 
 /**
@@ -98,6 +100,7 @@ export function publicLease(lease) {
     waitReasons: lease.waitReasons ?? [],
     cancelRequestedAt: lease.cancelRequestedAt ?? null,
     usage: lease.usage ?? null,
+    isolation: lease.isolation ?? null,
   };
 }
 
@@ -144,20 +147,20 @@ export function historyEntry(lease, result, now) {
     waitReasons: lease.waitReasons ?? [],
     usage: result.usage ?? lease.usage ?? null,
     cleanup: result.cleanup ?? null,
+    isolation: lease.isolation ?? null,
   };
 }
 
 /**
  * @param {string} dir ledger directory
- * @returns {object[]} oldest first
+ * @returns {object[]} oldest first; a damaged history throws (CorruptStateError) instead of reading as empty
  */
 export function readHistory(dir) {
-  try {
-    let data = JSON.parse(fs.readFileSync(path.join(dir, HISTORY_FILE), 'utf8'));
-    return Array.isArray(data?.entries) ? data.entries : [];
-  } catch {
-    return [];
-  }
+  return readStateJson(path.join(dir, HISTORY_FILE), {
+    empty: () => ({ entries: [] }),
+    valid: data => Array.isArray(data?.entries),
+    label: 'operation history',
+  }).entries;
 }
 
 /**
@@ -177,23 +180,19 @@ export function appendHistory(dir, entries, limit) {
 }
 
 /**
- * Lock-free read of the ledger file (views only; never written from this read).
+ * Lock-free read of the ledger file (views only; never written from this read). A damaged ledger throws
+ * (CorruptStateError), so a view reports it instead of showing an empty host.
  * @param {string} dir
  * @returns {{operations: Record<string, object>, slots: Record<string, object>, waiters: Record<string, object>}}
  */
 export function readLedgerFile(dir) {
-  try {
-    let data = JSON.parse(fs.readFileSync(path.join(dir, 'slots.json'), 'utf8'));
-    return {
-      operations: data?.operations ?? {},
-      slots: data?.slots ?? {},
-      waiters: data?.waiters ?? {},
-    };
-  } catch {
-    return {
-      operations: {},
-      slots: {},
-      waiters: {},
-    };
-  }
+  let data = readStateJson(path.join(dir, 'slots.json'), {
+    empty: () => ({}),
+    label: 'slot ledger',
+  });
+  return {
+    operations: data.operations ?? {},
+    slots: data.slots ?? {},
+    waiters: data.waiters ?? {},
+  };
 }

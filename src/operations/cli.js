@@ -33,7 +33,7 @@ const PREFIX = '[agent-pool op]';
 
 const USAGE = `Usage:
   agent-pool op run [options] -- <command> [args...]
-    --profile <name>        light-test, heavy-test, build, browser, install, render, dev-server (default light-test)
+    --profile <name>        light-test, heavy-test, cli-e2e, build, browser, install, render, dev-server (default light-test)
     --project <name>        --task <id>   --agent <id>   --run <id>   --label <text>
     --priority <p>          low, normal, high, critical or a number (default normal)
     --nested                an operation of a running parent (ranks above new work)
@@ -47,6 +47,9 @@ const USAGE = `Usage:
     --timeout <s>           execution limit, counted from the process start (queue time excluded)
     --cleanup-grace <s>     time for leftovers of the tree to end before SIGKILL (default 10)
     --queue-notice <s>      report "still waiting" this often (default 300)
+    --isolation <mode>      standard, isolated or sandbox: raises the profile's mode, never lowers it
+    --real-cli              runs a real external CLI (a test with one requires sandbox)
+    --risky                 a risky operation (requires sandbox)
     --ledger-dir <dir>      ledger directory (default AGENT_POOL_LEDGER_DIR or the Portal state home)
     --summary-file <file>   write the result as JSON
   agent-pool op attach <share-key> [--task <id>] [--project <name>] -- <command> [args...]
@@ -79,6 +82,7 @@ const VALUE_FLAGS = new Set([
   'share',
   'lifetime',
   'idle-timeout',
+  'isolation',
 ]);
 
 /**
@@ -196,10 +200,16 @@ async function runCommand(flags, command) {
     timeoutMs: timeout === undefined ? null : timeout * 1000,
     cleanupGraceMs: grace === undefined ? undefined : grace * 1000,
     queueNoticeMs: notice === undefined ? undefined : notice * 1000,
+    isolation: {
+      mode: typeof flags.isolation === 'string' ? flags.isolation : undefined,
+      externalCli: flags['real-cli'] === true,
+      risky: flags.risky === true,
+    },
     abort: controller.signal,
     operations,
     onEvent: (event) => {
-      if (event.type === 'requested') say(`lease ${event.leaseId} requested${event.adopted ? ' (adopted a waiting request with the same key)' : ''}`);
+      if (event.type === 'refused') say(`refused before launch: requires ${event.isolation.required} isolation (${event.isolation.blocked}): ${event.isolation.detail}`);
+      else if (event.type === 'requested') say(`lease ${event.leaseId} requested${event.adopted ? ' (adopted a waiting request with the same key)' : ''}`);
       else if (event.type === 'waiting') say(`waiting: ${describeWait(event.wait)}`);
       else if (event.type === 'still_waiting') say(`still waiting after ${seconds(event.waitedMs)}: ${describeWait(event.wait)}`);
       else if (event.type === 'granted') say(`granted after ${seconds(event.queueMs)} (${event.lane} lane)`);
@@ -212,7 +222,8 @@ async function runCommand(flags, command) {
     },
   });
   for (let signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.removeListener(signal, onSignal);
-  say(`${result.exitReason}: exit ${result.exitCode ?? '-'}, queue ${seconds(result.queueMs)}, run ${seconds(result.execMs)}, cleanup ${seconds(result.cleanupMs)}`);
+  let isolation = result.isolation ? `, isolation ${result.isolation.effective ?? 'none'} (required ${result.isolation.required})` : '';
+  say(`${result.exitReason}: exit ${result.exitCode ?? '-'}, queue ${seconds(result.queueMs)}, run ${seconds(result.execMs)}, cleanup ${seconds(result.cleanupMs)}${isolation}`);
   if (typeof flags['summary-file'] === 'string') {
     fs.writeFileSync(flags['summary-file'], JSON.stringify(result, null, 2));
   }
@@ -248,11 +259,11 @@ function printStatus(flags) {
     `  GPU ${formatSignal(signals.gpu.utilizationPct)}, disk free ${formatSignal(signals.disk.freeMb)}`,
     `  free: ${snapshot.capacity.free.cpu} cores, ${snapshot.capacity.free.ramMb} MB; light lane ${snapshot.capacity.laneFree.cpu} cores`,
     `Leases (${snapshot.leases.length}):`,
-    ...snapshot.leases.map(lease => `  ${lease.leaseId} ${lease.state} ${lease.profile} ${lease.project ?? '-'} ${lease.taskId ?? '-'} ${lease.label ?? ''} pid ${lease.process?.rootPid ?? '-'}`),
+    ...snapshot.leases.map(lease => `  ${lease.leaseId} ${lease.state} ${lease.profile} ${lease.project ?? '-'} ${lease.taskId ?? '-'} ${lease.label ?? ''} pid ${lease.process?.rootPid ?? '-'} isolation ${lease.isolation?.effective ?? '-'}`),
     `Waiting (${snapshot.waiting.length}):`,
     ...snapshot.waiting.map(lease => `  ${lease.leaseId} ${lease.profile} ${lease.project ?? '-'} ${lease.taskId ?? '-'} ${describeWait(lease.wait)}`),
     `History (newest ${snapshot.history.length}):`,
-    ...snapshot.history.map(entry => `  ${entry.leaseId} ${entry.exitReason} ${entry.profile} ${entry.label ?? ''} queue ${seconds(entry.queueMs)} run ${seconds(entry.execMs)} cleanup ${seconds(entry.cleanupMs)} peak ${entry.usage?.peakRssMb ?? '-'} MB`),
+    ...snapshot.history.map(entry => `  ${entry.leaseId} ${entry.exitReason} ${entry.profile} ${entry.label ?? ''} queue ${seconds(entry.queueMs)} run ${seconds(entry.execMs)} cleanup ${seconds(entry.cleanupMs)} peak ${entry.usage?.peakRssMb ?? '-'} MB${entry.isolation?.blocked ? ` refused: ${entry.isolation.blocked}` : ''}`),
   ];
   process.stdout.write(`${lines.join('\n')}\n`);
   return 0;

@@ -47,6 +47,7 @@ export function imagePrompt(ctx) {
 /** @type {import('./index.js').CapabilityAdapter} */
 export const codexImageCliAdapter = {
   mode: 'process',
+  externalCli: true,
   async availability(resource, { exec = runProbe } = {}) {
     let binary = findBinary(String(resource.options.binary ?? 'codex'));
     if (!binary) {

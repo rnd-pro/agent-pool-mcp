@@ -18,6 +18,8 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+
+import { readStateJson } from '../isolation/state-file.js';
 import { getPortalStatePath } from '../runtime/paths.js';
 import { modelTierOf, readModelRouting, tierRank } from './model-routing.js';
 
@@ -52,12 +54,11 @@ function storeFile(env = process.env) {
 }
 
 function readStore(env) {
-  try {
-    let parsed = JSON.parse(fs.readFileSync(storeFile(env), 'utf8'));
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
-  }
+  return readStateJson(storeFile(env), {
+    empty: () => ({}),
+    valid: data => Boolean(data) && typeof data === 'object' && !Array.isArray(data),
+    label: 'provider availability',
+  });
 }
 
 /**
@@ -111,14 +112,15 @@ export function claudeRunObservation(events = []) {
  */
 export function recordProviderObservation(provider, observation, { env = process.env, now = Date.now() } = {}) {
   if (!provider || (!observation?.apiKeySource && !observation?.rateLimit)) return;
-  let store = readStore(env);
-  let previous = store[provider] ?? {};
-  store[provider] = {
-    apiKeySource: observation.apiKeySource ?? previous.apiKeySource ?? null,
-    rateLimit: observation.rateLimit ?? previous.rateLimit ?? null,
-    observedAt: now,
-  };
   try {
+    // A damaged store throws here and is left as it is: this advisory record is skipped, never written over it.
+    let store = readStore(env);
+    let previous = store[provider] ?? {};
+    store[provider] = {
+      apiKeySource: observation.apiKeySource ?? previous.apiKeySource ?? null,
+      rateLimit: observation.rateLimit ?? previous.rateLimit ?? null,
+      observedAt: now,
+    };
     let file = storeFile(env);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     let tmp = `${file}.${process.pid}.tmp`;

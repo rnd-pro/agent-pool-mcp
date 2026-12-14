@@ -13,17 +13,22 @@
  * Only the tree this process started is ever signalled: its process group and the descendants seen while
  * it ran, each re-checked by start identity before a signal.
  *
+ * Before any lease, the isolation admission (isolation-admission.js) decides the required and effective
+ * isolation mode; an operation whose required mode is unavailable is refused, recorded and never started.
+ *
  * @module agent-pool/operations/operation-runner
  */
 import crypto from 'node:crypto';
 import path from 'node:path';
 
+import { EXIT_REFUSED, admitOperation, recordRefusal } from './isolation-admission.js';
 import { OperationLedger } from './operation-ledger.js';
 import { resolveVector } from './profiles.js';
 import { readProcessTable } from './process-identity.js';
 import { EXIT_NOT_STARTED, emptyResult, execute, identityFor, resultOf, waitForWake } from './operation-execution.js';
 
 export { EXIT_CANCELLED, EXIT_NOT_STARTED, EXIT_TIMEOUT, cleanupTree } from './operation-execution.js';
+export { EXIT_REFUSED } from './isolation-admission.js';
 
 const DEFAULT_RECHECK_MS = 5000;
 const DEFAULT_SAMPLE_MS = 2000;
@@ -59,9 +64,61 @@ const DEFAULT_QUEUE_NOTICE_MS = 5 * 60_000;
  * @param {(event: {type: string, [key: string]: unknown}) => void} [options.onEvent]
  * @param {OperationLedger} [options.operations]
  * @param {() => import('./process-identity.js').ProcessTable} [options.readTable]
+ * @param {import('./isolation-admission.js').IsolationRequest} [options.isolation]
  * @returns {Promise<OperationResult>}
  */
 export async function runOperation(options) {
+  let readTable = options.readTable ?? (() => readProcessTable());
+  let operations = options.operations ?? new OperationLedger({ readTable });
+  let policy = operations.policy();
+  let admitted = await admitOperation({
+    policy,
+    profileName: options.profile,
+    env: options.env ?? process.env,
+    cwd: options.cwd ?? process.cwd(),
+    isolation: options.isolation,
+    runId: options.runId,
+  });
+  if (admitted.decision.blocked) {
+    let profile = policy.profiles[options.profile];
+    let entry = await recordRefusal(operations, {
+      ...options,
+      vector: profile ? resolveVector(policy, options.profile, options.overrides).vector : null,
+      command: Array.isArray(options.argv) && options.argv.length ? path.basename(options.argv[0]) : null,
+    }, admitted.decision);
+    options.onEvent?.({
+      type: 'refused',
+      leaseId: entry.leaseId,
+      isolation: admitted.decision,
+    });
+    return {
+      ...resultOf(entry, EXIT_REFUSED),
+      isolation: admitted.decision,
+    };
+  }
+  try {
+    let result = await runLeased({
+      ...options,
+      env: admitted.env,
+      readTable,
+      operations,
+      isolationDecision: admitted.decision,
+    });
+    return {
+      ...result,
+      isolation: admitted.decision,
+    };
+  } finally {
+    admitted.release();
+  }
+}
+
+/**
+ * The lease and run steps of runOperation, after the isolation admission.
+ * @param {Parameters<typeof runOperation>[0] & {isolationDecision: import('../isolation/isolation-modes.js').IsolationDecision}} options
+ * @returns {Promise<OperationResult>}
+ */
+async function runLeased(options) {
   let {
     argv,
     cwd = process.cwd(),
@@ -111,6 +168,7 @@ export async function runOperation(options) {
     share: options.share ?? null,
     lifetime: options.lifetime,
     idleTimeoutMs: options.idleTimeoutMs ?? null,
+    isolation: options.isolationDecision,
   });
   if (requested.duplicate) return waitForDuplicate(requested.duplicate, operations, { onEvent, recheckMs, abort });
   let lease = requested.lease;

@@ -22,7 +22,21 @@ export const HARNESS_PROFILES = Object.freeze([
   '.local/share/opencode',
 ]);
 
-installWriteGuard({ profiles: [...HARNESS_PROFILES] });
+/** Provider CLIs that keep credentials in the login Keychain: an isolated run never starts an installed one. */
+export const HARNESS_KEYCHAIN_PROGRAMS = Object.freeze([
+  'claude',
+  'codex',
+  'kimi',
+  'opencode',
+  'agy',
+  'gemini',
+  'gcloud',
+]);
+
+installWriteGuard({
+  profiles: [...HARNESS_PROFILES],
+  keychainPrograms: [...HARNESS_KEYCHAIN_PROGRAMS],
+});
 
 // Settings (agent-portal.json, resource-groups.json) live in the config home; state (per-project files, the slot
 // ledger, cooldowns, group rotation) lives in the state home. A host running its own installation beside the

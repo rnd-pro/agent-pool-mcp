@@ -25,6 +25,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
+import { readStateJson } from '../isolation/state-file.js';
 import { getPortalStatePath } from '../runtime/paths.js';
 
 const DEFAULT_LOCK_TIMEOUT_MS = 5000;    // give up acquiring → transient (re-enqueue)
@@ -371,18 +372,15 @@ export class SlotLedger {
     return reclaimed;
   }
 
+  // A missing ledger is empty; a damaged one throws (CorruptStateError) and is never written over.
   _readLedger() {
-    try {
-      let raw = fs.readFileSync(this._ledgerPath, 'utf8');
-      let data = JSON.parse(raw);
-      if (!data || typeof data !== 'object' || typeof data.slots !== 'object') {
-        return { slots: {}, waiters: {} };
-      }
-      data.waiters ??= {};
-      return data;
-    } catch {
-      return { slots: {}, waiters: {} };
-    }
+    let data = readStateJson(this._ledgerPath, {
+      empty: () => ({ slots: {}, waiters: {} }),
+      valid: value => Boolean(value) && typeof value === 'object' && Boolean(value.slots) && typeof value.slots === 'object',
+      label: 'slot ledger',
+    });
+    data.waiters ??= {};
+    return data;
   }
 
   // Durable write: tmp + fsync + atomic rename, so the dedup map is on stable

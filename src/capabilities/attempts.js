@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { isFixtureProgram } from '../isolation/path-guard.js';
 import { runOperation } from '../operations/operation-runner.js';
 import { admitInline, pickSlotKey, runUnderLease } from './admission.js';
 import { writeRecord } from './records.js';
@@ -150,6 +151,10 @@ export async function processAttempt(context, adapter, record, { operations, dir
       ...(command.env ?? {}),
     },
     profile: resource.operationProfile,
+    // A real provider CLI (not a stub of the run) in a test is an end-to-end run: Sandbox is required.
+    isolation: {
+      externalCli: Boolean(adapter.externalCli) && !isFixtureProgram(command.argv[0]),
+    },
     overrides: {
       exclusive: [
         slot.key,

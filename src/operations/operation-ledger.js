@@ -253,6 +253,7 @@ export class OperationLedger {
    * @param {string|null} [request.share] share key of a service other tasks attach to
    * @param {'task'|'manual'} [request.lifetime]
    * @param {number|null} [request.idleTimeoutMs]
+   * @param {import('../isolation/isolation-modes.js').IsolationDecision|null} [request.isolation] required and effective mode
    * @returns {Promise<{lease: object|null, duplicate: object|null, adopted: boolean}>}
    */
   async request(request) {
@@ -345,6 +346,7 @@ export class OperationLedger {
         wait: null,
         waitReasons: [],
         cancelRequestedAt: null,
+        isolation: request.isolation ?? null,
       };
       return {
         leaseId,

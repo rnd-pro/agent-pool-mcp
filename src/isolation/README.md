@@ -8,7 +8,18 @@ Product-neutral modules (Node.js built-ins plus the pool's own lease and ledger 
 - `write-guard.js`: the same profile check on every mutating `node:fs` call of the process (sync, callback, promise and named ESM imports). It covers test code that writes with raw `fs`, which no store-level check can see.
 - `safe-json-file.js`: schema check before write, invalid files never replaced silently, atomic replace (temp file, fsync, rename) under a lock with a revision check, private bounded backups, a redacted history (key paths only) and a two-step rollback (preview with a confirmation token, then confirm).
 - `test-env-registry.js`: test environments with owner, run identity, paths and consumers (process start identities and operation leases). Cleanup removes only verified disposable paths after the last consumer, also after a killed run, and preserves shared, external or uncertain paths for review.
-- `isolated-run.js`: one call for a preload or script: private root, HOME and XDG inside it, isolation variables for children, write guard, registration and cleanup.
+- `isolated-run.js`: one call for a preload or script (`startIsolatedRun`), or for one child command (`prepareIsolatedChild`): private root, HOME and XDG inside it, isolation variables for children, a refusing `security` first on PATH, write and Keychain guards, registration and cleanup.
+- `keychain-guard.js`: no login Keychain access in isolation mode. Product code calls `assertKeychainAllowed` before a Keychain store is used; every `node:child_process` launch of `security` (by path, by name or inside a shell line) is refused before the spawn; isolated children get a refusing `security` shim first on PATH.
+- `isolation-modes.js`: Standard, Isolated and Sandbox, the required mode of a run (configured mode, test minimum Isolated, Sandbox for real external CLIs in tests and for risky runs, an explicit request that can only raise it) and the admission check before launch.
+- `state-file.js`: `readStateJson` reads a missing state file as empty and refuses a damaged one (`CorruptStateError`) without writing, so no writer starts from an empty state over it.
+
+## Isolation modes
+
+- Standard: ordinary work on the real profile.
+- Isolated: everything above. Automatic minimum for test profiles and for any run started inside an isolated run.
+- Sandbox: OS isolation on top of Isolated, required for end-to-end runs with real external CLIs and for risky operations. No backend is installed yet, so such runs are refused before launch with the reason `sandbox_unavailable`.
+
+The admission fails closed. It refuses a run whose required mode is unavailable, whose path variables are ambiguous (relative or `~`), point into a real profile or lose the isolation markers, or whose PATH lacks the refusing `security` shim (`ambiguous_path`, `real_profile`, `child_env`, `login_keychain`). Agent Pool's `op run` records the required and effective mode on the lease and in the history, including refusals (`refused_isolation`).
 
 ## Isolation mode
 
@@ -28,6 +39,7 @@ The guard is in-process prevention. It does not cover:
 
 - processes that never load these modules: other runtimes and CLIs (git, a provider CLI, a shell script), native addons, and direct system calls;
 - a child started with a scrubbed environment: it loses the markers, and with HOME unset Node.js falls back to the account home (`childEnvProblems` reports this before a spawn);
+- a non-Node child that runs `/usr/bin/security` by absolute path or calls the Security framework directly (the shim only catches lookups on PATH);
 - worker threads that do not import a module that installs the guard;
 - a test that imports nothing from the product before writing (it is still caught when run through a suite preload, or by its file name only if it loads the guard itself).
 
