@@ -20,6 +20,8 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 
+import { isIsolationMode } from '../isolation/path-guard.js';
+
 const MIB = 1024 * 1024;
 const COMMAND_TIMEOUT_MS = 3000;
 
@@ -468,7 +470,9 @@ export function injectedSignals(values) {
  * @returns {() => import('./host-signals.js').HostSignals}
  */
 export function hostSignalReader(diskPath) {
-  let injected = process.env.NODE_TEST_CONTEXT ? process.env.AGENT_POOL_INJECTED_SIGNALS : null;
+  // Tests and synthetic isolated runs (a demo or review on a synthetic profile) may inject the host metrics;
+  // the signals then say `platform: 'injected'`. A run on the real profile always measures.
+  let injected = isIsolationMode() ? process.env.AGENT_POOL_INJECTED_SIGNALS : null;
   if (injected) return () => injectedSignals(JSON.parse(injected));
   return () => readHostSignals({ diskPath });
 }

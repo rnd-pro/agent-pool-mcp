@@ -43,6 +43,8 @@ export function hostResourcesSnapshot({ operations = new OperationLedger(), hist
       cpuLoadTarget: policy.cpuLoadTarget,
       agingMs: policy.agingMs,
       heartbeatMs: policy.heartbeatMs,
+      pressureHighLevel: policy.pressureHighLevel,
+      swapHighRatio: policy.swapHighRatio,
       agentAdmission: policy.agentAdmission,
       profiles: policy.profiles,
     },
