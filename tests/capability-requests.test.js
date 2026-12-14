@@ -240,6 +240,8 @@ describe('capability requests', () => {
     assert.equal(record.grant.capability.source, 'role');
     assert.equal(record.isolation.effective, 'isolated', 'the test preload runs in an isolated run');
     assert.equal(record.attempts[0].isolation.required, 'isolated');
+    let entry = ctx.operations.history().find(item => item.leaseId === record.attempts[0].lease);
+    assert.equal(entry.isolation?.effective, 'isolated', 'the lease history entry carries the isolation too');
   });
 
   it('refuses an in-process adapter whose operation profile requires more isolation than its process has', async () => {

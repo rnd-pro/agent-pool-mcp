@@ -107,6 +107,7 @@ export async function inlineAttempt(context, adapter, record, { operations, dir,
     abort: request.signal,
     recheckMs,
     onEvent: event => onLeaseEvent(record, dir, event),
+    isolation,
   });
   if (admitted.cancelled) {
     return {
