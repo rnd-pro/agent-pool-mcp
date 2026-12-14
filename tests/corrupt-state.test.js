@@ -125,4 +125,42 @@ describe('corrupt group states', () => {
     assert.throws(() => getGroupNextProfile(dir, 'pair'), { code: 'corrupt-state' });
     assertUnchanged(file);
   });
+  it('the Portal settings are refused, not read as empty settings', async () => {
+    let { readPortalConfig } = await import('../src/runtime/paths.js');
+    let file = damaged('portal/agent-portal.json', '{"agentPortal": {"hostResources": ');
+    let env = {
+      ...process.env,
+      PORTAL_CONFIG_PATH: file,
+    };
+    assert.throws(() => readPortalConfig(env), { code: 'corrupt-state' });
+    let { readHostResourcesPolicy } = await import('../src/operations/profiles.js');
+    assert.throws(() => readHostResourcesPolicy(env), { code: 'corrupt-state' }, 'no built-in profiles in place of the saved ones');
+    assertUnchanged(file, '{"agentPortal": {"hostResources": ');
+    assert.deepEqual(readPortalConfig({
+      ...process.env,
+      PORTAL_CONFIG_PATH: path.join(dir, 'portal', 'missing.json'),
+    }), {});
+  });
+
+  it('the test environment registry refuses a damaged ledger instead of listing nothing', async () => {
+    let { TestEnvironmentRegistry } = await import('../src/isolation/test-env-registry.js');
+    let file = damaged('registry/slots.json');
+    let registry = new TestEnvironmentRegistry({
+      profiles: [],
+      dir: path.dirname(file),
+    });
+    assert.throws(() => registry.list(), { code: 'corrupt-state' });
+    assertUnchanged(file);
+  });
+
+  it('schedules are refused instead of reading as none, and a change writes nothing', async () => {
+    let { readSchedules, removeSchedule } = await import('../src/scheduler/scheduler.js');
+    let { getProjectStatePath } = await import('../src/runtime/paths.js');
+    let file = getProjectStatePath(dir, 'schedule.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '[{"id": "nightly", "cron": "0 3 * * *"}');
+    assert.throws(() => readSchedules(dir), { code: 'corrupt-state' });
+    assert.throws(() => removeSchedule(dir, 'other'), { code: 'corrupt-state' });
+    assert.equal(fs.readFileSync(file, 'utf8'), '[{"id": "nightly", "cron": "0 3 * * *"}');
+  });
 });

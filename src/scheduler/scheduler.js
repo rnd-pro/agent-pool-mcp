@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { nextCronRun } from './cron.js';
 import { getProjectStatePath } from '../runtime/paths.js';
+import { readStateJson } from '../isolation/state-file.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DAEMON_SCRIPT = join(__dirname, 'daemon.js');
@@ -48,13 +49,12 @@ function normalizeOptionalSetting(value, name) {
  * @returns {Array<object>}
  */
 export function readSchedules(cwd) {
-  const filePath = schedulePath(cwd);
-  if (!existsSync(filePath)) return [];
-  try {
-    return JSON.parse(readFileSync(filePath, 'utf-8'));
-  } catch {
-    return [];
-  }
+  // A damaged file throws instead of reading as no schedules, so the next add or remove cannot erase them.
+  return readStateJson(schedulePath(cwd), {
+    empty: () => [],
+    valid: Array.isArray,
+    label: 'schedules',
+  });
 }
 
 /**

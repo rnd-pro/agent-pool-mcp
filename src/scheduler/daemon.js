@@ -25,6 +25,7 @@ import { providerBinary } from '../runner/provider-registry.js';
 import { boundedProcessError } from '../runner/process-error.js';
 import { getProjectStatePath, getTeamMemoryPath } from '../runtime/paths.js';
 import { getSlotLedger } from '../runner/slot-ledger.js';
+import { readStateJson } from '../isolation/state-file.js';
 import { admitStep, redeemStepSlot, releaseStepSlot } from './step-capacity.js';
 import { evaluateHostAdmission } from '../runner/host-admission.js';
 import { resolveExecutionRoute } from '../runner/execution-route.js';
@@ -239,12 +240,42 @@ function releaseLock() {
  * @returns {Array<{id: string, prompt: string, cron: string, cwd: string, skill?: string, approvalMode?: string, catchup?: boolean, lastRun?: string, createdAt: string}>}
  */
 function readSchedules() {
-  const filePath = schedulePath();
-  if (!existsSync(filePath)) return [];
+  return readStateJson(schedulePath(), {
+    empty: () => [],
+    valid: Array.isArray,
+    label: 'schedules',
+  });
+}
+
+// Damaged schedule and run files are reported once per file and never read as empty or written over.
+const reportedCorrupt = new Set();
+
+/**
+ * @param {Error & {path?: string}} error
+ */
+function reportCorrupt(error) {
+  let key = error.path ?? error.message;
+  if (reportedCorrupt.has(key)) return;
+  reportedCorrupt.add(key);
+  console.error(`[scheduler] ${error.message}`);
+}
+
+/**
+ * A run state file, or null when it is damaged (reported, left in place and never persisted over: only runs
+ * in the cache are written).
+ * @param {string} file
+ * @returns {object|null}
+ */
+function readRunFile(file) {
   try {
-    return JSON.parse(readFileSync(filePath, 'utf-8'));
-  } catch {
-    return [];
+    return readStateJson(file, {
+      empty: () => null,
+      valid: value => value !== null && typeof value === 'object' && !Array.isArray(value),
+      label: 'pipeline run',
+    });
+  } catch (error) {
+    reportCorrupt(error);
+    return null;
   }
 }
 
@@ -254,7 +285,13 @@ function readSchedules() {
  * @param {object} updates
  */
 function updateSchedule(scheduleId, updates) {
-  const schedules = readSchedules();
+  let schedules;
+  try {
+    schedules = readSchedules();
+  } catch (error) {
+    reportCorrupt(error);
+    return;
+  }
   const idx = schedules.findIndex((s) => s.id === scheduleId);
   if (idx === -1) return;
   Object.assign(schedules[idx], updates);
@@ -404,11 +441,8 @@ function loadRunCache() {
   const dir = runsDir();
   if (!existsSync(dir)) return;
   for (const f of readdirSync(dir).filter(f => f.endsWith('.json') && !f.includes('.signal-'))) {
-    try {
-      const run = JSON.parse(readFileSync(join(dir, f), 'utf-8'));
-      const runId = f.replace('.json', '');
-      runCache.set(runId, run);
-    } catch { /* skip corrupted */ }
+    const run = readRunFile(join(dir, f));
+    if (run) runCache.set(f.replace('.json', ''), run);
   }
   console.error(`[pipeline] Loaded ${runCache.size} runs into memory cache`);
 }
@@ -775,11 +809,11 @@ function tickPipelines() {
     for (const f of readdirSync(runStateDir).filter(f => f.endsWith('.json') && !f.includes('.signal-') && !f.endsWith('.tmp'))) {
       const runId = f.replace('.json', '');
       if (!runCache.has(runId)) {
-        try {
-          const run = JSON.parse(readFileSync(join(runStateDir, f), 'utf-8'));
+        const run = readRunFile(join(runStateDir, f));
+        if (run) {
           runCache.set(runId, run);
           console.error(`[pipeline] Picked up new run: ${runId}`);
-        } catch { /* skip corrupted */ }
+        }
       }
     }
   }
@@ -1050,10 +1084,17 @@ function tick() {
   // so a crashed daemon-spawned step never permanently holds a group's capacity.
   try { getSlotLedger().sweepSync(); }
   catch (err) { console.error(`[pipeline] ledger sweep failed: ${err.message}`); }
-  const schedules = readSchedules();
+  let schedules = [];
+  let schedulesDamaged = false;
+  try {
+    schedules = readSchedules();
+  } catch (error) {
+    reportCorrupt(error);
+    schedulesDamaged = true;
+  }
   const hasActivePipeline = tickPipelines();
 
-  if (schedules.length === 0 && !hasActivePipeline) {
+  if (schedules.length === 0 && !schedulesDamaged && !hasActivePipeline) {
     // No work — check for pipeline definitions before exiting
     const pipelinesDir = getPipelinesDir();
     const runStateDir = runsDir();

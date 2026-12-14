@@ -19,6 +19,7 @@ import path from 'node:path';
 import { ACTIVE_STATES } from '../operations/lease-scheduler.js';
 import { readLedgerFile } from '../operations/operation-records.js';
 import { identityOf, identityState, readProcessTable } from '../operations/process-identity.js';
+import { readStateJson } from './state-file.js';
 import { SlotLedger } from '../runner/slot-ledger.js';
 import { transactionSync } from '../runner/slot-ledger-sync.js';
 import { ISOLATION_ENV, canonicalPath, isInside, protectedHit, validateIsolationRoot } from './path-guard.js';
@@ -135,11 +136,12 @@ export class TestEnvironmentRegistry {
 
   /** @returns {Record<string, any>} */
   list() {
-    try {
-      return JSON.parse(fs.readFileSync(path.join(this.dir, 'slots.json'), 'utf8')).testEnvironments ?? {};
-    } catch {
-      return {};
-    }
+    let ledger = readStateJson(path.join(this.dir, 'slots.json'), {
+      empty: () => ({}),
+      valid: value => value !== null && typeof value === 'object' && !Array.isArray(value),
+      label: 'test environment registry',
+    });
+    return ledger.testEnvironments ?? {};
   }
 
   /**

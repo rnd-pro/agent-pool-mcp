@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { assertDestination } from '../isolation/path-guard.js';
+import { readStateJson } from '../isolation/state-file.js';
 import { installWriteGuard } from '../isolation/write-guard.js';
 
 /**
@@ -73,16 +74,17 @@ export function getPortalConfigPath(env = process.env) {
 }
 
 /**
+ * The Portal settings file, or `{}` when there is none. A damaged file throws a CorruptStateError: its
+ * settings (policies, profiles, routing) are never replaced by the defaults of an empty one.
  * @param {NodeJS.ProcessEnv} [env]
  * @returns {object}
  */
 export function readPortalConfig(env = process.env) {
-  let configPath = getPortalConfigPath(env);
-  try {
-    return JSON.parse(readFileSync(configPath, 'utf8'));
-  } catch {
-    return {};
-  }
+  return readStateJson(getPortalConfigPath(env), {
+    empty: () => ({}),
+    valid: value => value !== null && typeof value === 'object' && !Array.isArray(value),
+    label: 'Portal settings',
+  });
 }
 
 /**
