@@ -11,11 +11,13 @@
  * - `exclusive` keys no other lease may hold at the same time (`browser:shared` for the shared browser);
  * - `light`: eligible for the bounded light lane;
  * - `isolation`: Standard, Isolated or Sandbox (isolation/isolation-modes.js);
- * - `test`: a test operation, which runs at least Isolated whatever `isolation` says.
+ * - `test`: a test operation, which runs at least Isolated whatever `isolation` says;
+ * - `sandbox`: what a Sandbox run may read, write and reach (isolation/sandbox/sandbox-policy.js).
  *
  * @module agent-pool/operations/profiles
  */
 import { ISOLATION_MODES, isIsolationModeName } from '../isolation/isolation-modes.js';
+import { resolveSandboxPolicy, sandboxPolicyErrors } from '../isolation/sandbox/sandbox-policy.js';
 import { readPortalConfig } from '../runtime/paths.js';
 
 /** Exclusive key of the one shared headless browser on a host. */
@@ -34,7 +36,7 @@ export const AGENT_ADMISSION_MODES = Object.freeze(['cpu', 'memory']);
  */
 
 /**
- * @typedef {ResourceVector & {light: boolean, isolation: import('../isolation/isolation-modes.js').IsolationMode, test: boolean}} OperationProfile
+ * @typedef {ResourceVector & {light: boolean, isolation: import('../isolation/isolation-modes.js').IsolationMode, test: boolean, sandbox?: import('../isolation/sandbox/sandbox-policy.js').SandboxPolicy}} OperationProfile
  */
 
 /** @type {Readonly<Record<string, OperationProfile>>} */
@@ -206,6 +208,7 @@ function profileOf(configured, base = BUILT_IN_PROFILES['light-test']) {
     light: value.light === undefined ? base.light : value.light === true,
     isolation: isIsolationModeName(value.isolation) ? value.isolation : base.isolation,
     test: value.test === undefined ? base.test : value.test === true,
+    sandbox: resolveSandboxPolicy(value.sandbox, base.sandbox),
   };
 }
 
@@ -294,6 +297,7 @@ export function hostResourcesErrors(configured) {
     if (profile.light !== undefined && typeof profile.light !== 'boolean') errors.push(`profiles.${name}.light: must be true or false`);
     if (profile.isolation !== undefined && !isIsolationModeName(profile.isolation)) errors.push(`profiles.${name}.isolation: must be one of ${ISOLATION_MODES.join(', ')}`);
     if (profile.test !== undefined && typeof profile.test !== 'boolean') errors.push(`profiles.${name}.test: must be true or false`);
+    errors.push(...sandboxPolicyErrors(profile.sandbox, `profiles.${name}.sandbox`));
   }
   return errors;
 }

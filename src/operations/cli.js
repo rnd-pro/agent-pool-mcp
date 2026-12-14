@@ -258,12 +258,13 @@ function printStatus(flags) {
     `  swap used ${formatSignal(signals.swap.usedMb)} (${formatSignal(signals.swap.usedRatio)}), swap-outs ${formatSignal(signals.swap.swapOutsPerSec)}, compressor ${formatSignal(signals.memory.compressorMb)}`,
     `  GPU ${formatSignal(signals.gpu.utilizationPct)}, disk free ${formatSignal(signals.disk.freeMb)}`,
     `  free: ${snapshot.capacity.free.cpu} cores, ${snapshot.capacity.free.ramMb} MB; light lane ${snapshot.capacity.laneFree.cpu} cores`,
+    `  sandbox ${snapshot.sandbox.backend}: ${snapshot.sandbox.ok ? 'available' : `unavailable (${snapshot.sandbox.reason})`}`,
     `Leases (${snapshot.leases.length}):`,
     ...snapshot.leases.map(lease => `  ${lease.leaseId} ${lease.state} ${lease.profile} ${lease.project ?? '-'} ${lease.taskId ?? '-'} ${lease.label ?? ''} pid ${lease.process?.rootPid ?? '-'} isolation ${lease.isolation?.effective ?? '-'}`),
     `Waiting (${snapshot.waiting.length}):`,
     ...snapshot.waiting.map(lease => `  ${lease.leaseId} ${lease.profile} ${lease.project ?? '-'} ${lease.taskId ?? '-'} ${describeWait(lease.wait)}`),
     `History (newest ${snapshot.history.length}):`,
-    ...snapshot.history.map(entry => `  ${entry.leaseId} ${entry.exitReason} ${entry.profile} ${entry.label ?? ''} queue ${seconds(entry.queueMs)} run ${seconds(entry.execMs)} cleanup ${seconds(entry.cleanupMs)} peak ${entry.usage?.peakRssMb ?? '-'} MB${entry.isolation?.blocked ? ` refused: ${entry.isolation.blocked}` : ''}`),
+    ...snapshot.history.map(entry => `  ${entry.leaseId} ${entry.exitReason} ${entry.profile} ${entry.label ?? ''} queue ${seconds(entry.queueMs)} run ${seconds(entry.execMs)} cleanup ${seconds(entry.cleanupMs)} peak ${entry.usage?.peakRssMb ?? '-'} MB${entry.isolation?.blocked ? ` refused: ${entry.isolation.blocked}${entry.isolation.sandbox?.reason ? ` (${entry.isolation.sandbox.reason})` : ''}` : ''}`),
   ];
   process.stdout.write(`${lines.join('\n')}\n`);
   return 0;

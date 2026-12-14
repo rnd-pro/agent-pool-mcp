@@ -1,12 +1,15 @@
 /**
  * Read-only view of host resources for `agent-pool op status` and the Portal's Runtime Control: host
  * signals, the budget, active leases with their process ownership, waiters in admission order with their
- * reasons, the bounded history and the agent slots. Reads the ledger without its lock and writes nothing.
+ * reasons, the bounded history, the agent slots and the Sandbox backend's host probe. Reads the ledger without
+ * its lock and writes nothing to it (the probe, cached per process, compiles a probe profile in the system temp
+ * folder once).
  *
  * @module agent-pool/operations/snapshot
  */
 import { OperationLedger, publicLease } from './operation-ledger.js';
 import { ACTIVE_STATES, computeCapacity } from './lease-scheduler.js';
+import { sandboxBackend } from '../isolation/sandbox/sandbox-backend.js';
 
 function round(value, digits = 1) {
   if (!Number.isFinite(value)) return null;
@@ -19,9 +22,10 @@ function round(value, digits = 1) {
  * @param {OperationLedger} [options.operations]
  * @param {number} [options.historyLimit] newest entries returned
  * @param {number} [options.now]
+ * @param {import('../isolation/sandbox/sandbox-backend.js').SandboxBackend} [options.backend]
  * @returns {object}
  */
-export function hostResourcesSnapshot({ operations = new OperationLedger(), historyLimit = 50, now = Date.now() } = {}) {
+export function hostResourcesSnapshot({ operations = new OperationLedger(), historyLimit = 50, now = Date.now(), backend = sandboxBackend() } = {}) {
   let signals = operations.signals();
   let policy = operations.policy();
   let data = operations.read();
@@ -67,6 +71,7 @@ export function hostResourcesSnapshot({ operations = new OperationLedger(), hist
       unknown: [...capacity.unknown],
       exclusiveHeld: Object.fromEntries([...capacity.held].map(([key, lease]) => [key, lease.leaseId])),
     },
+    sandbox: backend.probe(),
     leases: active,
     waiting,
     history,

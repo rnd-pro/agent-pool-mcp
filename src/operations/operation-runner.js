@@ -15,6 +15,7 @@
  *
  * Before any lease, the isolation admission (isolation-admission.js) decides the required and effective
  * isolation mode; an operation whose required mode is unavailable is refused, recorded and never started.
+ * A Sandbox operation starts the backend's wrapped command, after the profile is checked once more.
  *
  * @module agent-pool/operations/operation-runner
  */
@@ -65,6 +66,7 @@ const DEFAULT_QUEUE_NOTICE_MS = 5 * 60_000;
  * @param {OperationLedger} [options.operations]
  * @param {() => import('./process-identity.js').ProcessTable} [options.readTable]
  * @param {import('./isolation-admission.js').IsolationRequest} [options.isolation]
+ * @param {import('../isolation/sandbox/sandbox-backend.js').SandboxBackend} [options.sandboxBackend] (tests)
  * @returns {Promise<OperationResult>}
  */
 export async function runOperation(options) {
@@ -75,9 +77,12 @@ export async function runOperation(options) {
     policy,
     profileName: options.profile,
     env: options.env ?? process.env,
-    cwd: options.cwd ?? process.cwd(),
+    cwd: options.cwd ?? null,
+    argv: Array.isArray(options.argv) ? options.argv : [],
+    ports: options.ports ?? [],
     isolation: options.isolation,
     runId: options.runId,
+    ...(options.sandboxBackend ? { backend: options.sandboxBackend } : {}),
   });
   if (admitted.decision.blocked) {
     let profile = policy.profiles[options.profile];
@@ -99,14 +104,18 @@ export async function runOperation(options) {
   try {
     let result = await runLeased({
       ...options,
+      argv: admitted.argv ?? options.argv,
+      cwd: admitted.cwd ?? options.cwd,
+      timeoutMs: options.timeoutMs ?? admitted.timeoutMs,
       env: admitted.env,
       readTable,
       operations,
       isolationDecision: admitted.decision,
+      verifyLaunch: admitted.verify,
     });
     return {
       ...result,
-      isolation: admitted.decision,
+      isolation: result.isolation ?? admitted.decision,
     };
   } finally {
     admitted.release();
@@ -115,7 +124,7 @@ export async function runOperation(options) {
 
 /**
  * The lease and run steps of runOperation, after the isolation admission.
- * @param {Parameters<typeof runOperation>[0] & {isolationDecision: import('../isolation/isolation-modes.js').IsolationDecision}} options
+ * @param {Parameters<typeof runOperation>[0] & {isolationDecision: import('../isolation/isolation-modes.js').IsolationDecision, verifyLaunch?: () => string|null}} options
  * @returns {Promise<OperationResult>}
  */
 async function runLeased(options) {
@@ -229,6 +238,29 @@ async function runLeased(options) {
     lane: lease.lane,
     queueMs: lease.grantedAt - lease.requestedAt,
   });
+  let problem = options.verifyLaunch?.() ?? null;
+  if (problem) {
+    let isolation = {
+      ...options.isolationDecision,
+      effective: null,
+      blocked: 'sandbox_refused',
+      detail: `Before launch: ${problem} (profile-tampered)`,
+    };
+    let entry = await operations.release(leaseId, {
+      exitReason: 'refused_isolation',
+      exitCode: EXIT_REFUSED,
+      isolation,
+    });
+    onEvent({
+      type: 'refused',
+      leaseId,
+      isolation,
+    });
+    return {
+      ...resultOf(entry, EXIT_REFUSED),
+      isolation,
+    };
+  }
   return execute({
     argv,
     cwd,
