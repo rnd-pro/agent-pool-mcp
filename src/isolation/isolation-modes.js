@@ -76,7 +76,9 @@ export function strictestMode(...modes) {
  * @returns {Record<IsolationMode, {available: boolean, reason: string|null, probe?: import('./sandbox/sandbox-backend.js').ProbeResult}>}
  */
 export function availableModes({ backend = sandboxBackend() } = {}) {
-  let probe = backend.probe();
+  // Probed on first read, so Standard and Isolated admissions never wait for the host probe.
+  let probed = null;
+  let probe = () => (probed ??= backend.probe());
   return {
     standard: {
       available: true,
@@ -87,9 +89,16 @@ export function availableModes({ backend = sandboxBackend() } = {}) {
       reason: null,
     },
     sandbox: {
-      available: probe.ok,
-      reason: probe.ok ? null : `${probe.detail} (${probe.reason}); runs that require Sandbox are refused before launch.`,
-      probe,
+      get available() {
+        return probe().ok;
+      },
+      get reason() {
+        let result = probe();
+        return result.ok ? null : `${result.detail} (${result.reason}); runs that require Sandbox are refused before launch.`;
+      },
+      get probe() {
+        return probe();
+      },
     },
   };
 }
