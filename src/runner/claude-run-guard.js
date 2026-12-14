@@ -40,6 +40,12 @@
  * (`suspend_task`, an owner pause): the hook refuses the next tool call before it starts and ends the turn
  * (`continue: false`), so no tool is cut off and Claude Code keeps the session for a resume.
  *
+ * Operation guard (off by default; `agentPortal.hostResources.shellOperations: "require"` or
+ * AGENT_POOL_OPERATION_GUARD=require): the hook refuses an unwrapped heavy shell command (tests, builds,
+ * installs, browsers; operations/command-classes.js) with the `agent-pool op run` command to use instead,
+ * so the run's heavy work queues for host capacity. It sees only the command text (and the Monitor tool's
+ * command with the Bash matcher), never what a script starts inside itself.
+ *
  * Every control is a per-run flag or environment variable: the user's Claude Code settings stay untouched.
  * Run as a script, this module is the hook: it reads the PreToolUse event on stdin and the run's guard
  * from `AGENT_POOL_RUN_GUARD`.
@@ -55,6 +61,8 @@ import { evaluateHostAdmission } from './host-admission.js';
 import { isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall } from './read-only-calls.js';
 import { claimSubagentSlot, managedChildReason, MANAGED_CHILD_HINT, routeSubagentCall } from './subagent-routing.js';
 import { consultationBuiltInTools, decideConsultationTool } from './consultation-guard.js';
+import { operationGuardRefusal } from '../operations/command-classes.js';
+import { readPortalConfig } from '../runtime/paths.js';
 
 export { isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall };
 
@@ -95,7 +103,26 @@ export const SUSPEND_REACHED_SUFFIX = '.reached';
  * @property {import('./consultation-guard.js').ConsultationGuard|null} [consultation] a consultation run's grant
  * @property {string|null} [slotDir] the run's sub-agent slot directory (claudeRunControls)
  * @property {string|null} [controlFile] the run's suspension file (claudeRunControls)
+ * @property {{mode: 'require', wrapper: string}|null} [operations] heavy shell commands must use `op run`
  */
+
+/** Command a pool-launched run uses to call the operation wrapper. */
+export function operationWrapperCommand() {
+  return `${shellQuote(process.execPath)} ${shellQuote(fileURLToPath(new URL('../operations/cli.js', import.meta.url)))} op run`;
+}
+
+/**
+ * The operation guard of runs: on only when the policy or AGENT_POOL_OPERATION_GUARD says `require`.
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {{mode: 'require', wrapper: string}|null}
+ */
+export function readOperationGuard(env = process.env) {
+  let mode = env.AGENT_POOL_OPERATION_GUARD ?? readPortalConfig(env)?.agentPortal?.hostResources?.shellOperations;
+  return mode === 'require' ? {
+    mode: 'require',
+    wrapper: operationWrapperCommand(),
+  } : null;
+}
 
 /**
  * The guard of one Claude Code run from the routing policy.
@@ -106,10 +133,11 @@ export const SUSPEND_REACHED_SUFFIX = '.reached';
  * @param {boolean} [run.readOnly] a read-only run whatever its stage (an independent audit)
  * @param {import('./agent-access.js').AgentAccess} [run.access]
  * @param {import('./consultation-guard.js').ConsultationGuard|null} [run.consultation] a consultation run: always read-only
+ * @param {{mode: 'require', wrapper: string}|null} [run.operations] the operation guard (readOperationGuard)
  * @param {ReturnType<typeof readModelRouting>} [policy]
  * @returns {RunGuard}
  */
-export function claudeRunGuard({ stage = null, provider = 'claude', readOnly = false, access = readAgentAccess(), consultation = null } = {}, policy = readModelRouting()) {
+export function claudeRunGuard({ stage = null, provider = 'claude', readOnly = false, access = readAgentAccess(), consultation = null, operations = readOperationGuard() } = {}, policy = readModelRouting()) {
   let native = policy.nativeSubagents;
   let model = policy.models[provider]?.[native.tier] ?? null;
   let orchestrateOnly = Boolean(stage) && policy.orchestrateOnlyStages.includes(stage);
@@ -119,6 +147,7 @@ export function claudeRunGuard({ stage = null, provider = 'claude', readOnly = f
     readOnly: Boolean(consultation) || (!orchestrateOnly && (readOnly === true || (Boolean(stage) && (policy.readOnlyStages ?? []).includes(stage)))),
     access,
     consultation,
+    operations,
     subagents: model ? {
       model,
       tier: native.tier,
@@ -176,6 +205,7 @@ export function claudeRunControls(guard, { hookCommand = runGuardHookCommand(), 
     ...AGENT_TOOLS,
     ...(guard.orchestrateOnly || guard.readOnly ? [...WRITE_TOOLS, 'Bash', MCP_TOOL_MATCHER] : []),
     ...(guard.access?.enforced ? ['Bash', MCP_TOOL_MATCHER] : []),
+    ...(guard.operations ? ['Bash', 'Monitor'] : []),
   ])];
   let args = [];
   if (matchers.length) {
@@ -219,6 +249,10 @@ export function decideToolUse(event, guard, { admit = () => evaluateHostAdmissio
   if (accessRefusal) return accessRefusal;
   if (guard.consultation) {
     return decideReadOnly(tool, event?.tool_input, guard) ?? decideConsultationTool(tool, event?.tool_input, guard.consultation, RUN_GUARD_MARK);
+  }
+  if (guard.operations && (tool === 'Bash' || tool === 'Monitor')) {
+    let refusal = operationGuardRefusal(event?.tool_input?.command, RUN_GUARD_MARK, guard.operations.wrapper);
+    if (refusal) return refusal;
   }
   if (AGENT_TOOLS.has(tool)) {
     let refusal = decideSubagent(event?.tool_input, guard, admit);
