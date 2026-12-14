@@ -357,7 +357,10 @@ export function createSafeJsonFile({
         let current = readRaw();
         if (current?.parseError) throw new SafeFileError('invalid-file', `${file} does not parse (${current.parseError}); it is kept as is.`);
         let value = current ? current.value : fallback();
+        let unchanged = current ? JSON.stringify(current.value) : null;
         let result = mutate(value);
+        // A mutation that changes nothing (a refused stale edit, for example) writes nothing and adds no backup.
+        if (unchanged !== null && JSON.stringify(value) === unchanged) return result;
         schemaCheck(value);
         writeLocked(value, {
           expectedRevision: current?.revision ?? null,

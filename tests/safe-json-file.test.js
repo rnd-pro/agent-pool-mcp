@@ -106,6 +106,21 @@ describe('safe JSON settings file', () => {
     assert.equal(fs.readdirSync(dir).filter(name => name.endsWith('.tmp')).length, 0);
   });
 
+  it('an update that changes nothing writes nothing and adds no backup', () => {
+    let file = path.join(dir, 'unchanged.json');
+    let store = createSafeJsonFile({
+      file,
+      validate,
+    });
+    store.write({ count: 1 });
+    fs.writeFileSync(file, '{"count":1}');
+    let backups = store.listBackups().length;
+    let result = store.update(() => 'refused');
+    assert.equal(result, 'refused');
+    assert.equal(fs.readFileSync(file, 'utf8'), '{"count":1}');
+    assert.equal(store.listBackups().length, backups);
+  });
+
   it('refuses a write from a stale revision', () => {
     let file = path.join(dir, 'revision.json');
     let store = createSafeJsonFile({ file });
