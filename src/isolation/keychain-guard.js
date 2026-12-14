@@ -9,10 +9,12 @@
  * - so does a launch of an installed program the caller names as one that may read the login Keychain itself
  *   (provider CLIs keep their credentials there), unless it is a fixture of the run (path-guard.js
  *   isFixtureProgram). Real CLIs in tests are end-to-end runs that need the Sandbox mode;
- * - `writeKeychainShim` puts a refusing `security` first on the PATH of isolated children, so a shell script
+ * - a refusing `security` shim goes first on PATH (`writeKeychainShim`: in the run root for isolated runs and
+ *   children, in a per-account temp folder when the guard activates in a direct test run), so a shell script
  *   or another runtime that looks the tool up by name is refused too.
  *
- * Children inherit the denial with the isolation variables. Limits: a non-Node child that runs
+ * Importing this module installs the guard in isolation mode. Children inherit the denial with the isolation
+ * variables. Limits: a non-Node child that runs
  * `/usr/bin/security` by absolute path, or calls the Security framework directly, is outside any in-process
  * guard; runs that may do that need OS isolation (the Sandbox mode).
  *
@@ -21,6 +23,7 @@
 import childProcess from 'node:child_process';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -181,8 +184,18 @@ export function installKeychainGuard(env = process.env, { programs = [] } = {}) 
   for (let name of ['spawn', 'spawnSync', 'execFile', 'execFileSync']) wrap(name, fileLaunch);
   for (let name of ['exec', 'execSync']) wrap(name, shellLaunch);
   syncBuiltinESMExports();
+  // A direct test run has no run root: children still find the refusing shim first on PATH.
+  if (!hasKeychainShim(env)) {
+    let uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
+    let shim = writeKeychainShim(path.join(os.tmpdir(), `test-isolation-keychain-${uid}`));
+    env.PATH = [shim, env.PATH].filter(Boolean).join(path.delimiter);
+  }
   return true;
 }
+
+// Every module that can reach the Keychain imports this one, so in isolation mode the guard is active before
+// such a module runs, also in a test file run directly without a preload.
+installKeychainGuard();
 
 /**
  * Keychain accesses refused in this process so far (operation names only).
@@ -201,7 +214,16 @@ export function writeKeychainShim(root) {
   let bin = path.join(root, 'bin');
   fs.mkdirSync(bin, { recursive: true, mode: 0o700 });
   let shim = path.join(bin, KEYCHAIN_TOOL);
-  fs.writeFileSync(shim, `#!/bin/sh\necho "[isolation] login Keychain access refused in an isolated run" >&2\nexit ${SHIM_EXIT}\n`, { mode: 0o700 });
+  let content = `#!/bin/sh\necho "[isolation] login Keychain access refused in an isolated run" >&2\nexit ${SHIM_EXIT}\n`;
+  try {
+    if (fs.readFileSync(shim, 'utf8') === content) return bin;
+  } catch {
+    // not written yet
+  }
+  // Several test processes may share the folder: replace atomically, so none runs a half-written shim.
+  let tmp = `${shim}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, content, { mode: 0o700 });
+  fs.renameSync(tmp, shim);
   return bin;
 }
 

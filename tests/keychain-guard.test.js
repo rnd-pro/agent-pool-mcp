@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
-import { SHIM_EXIT, assertKeychainAllowed, isKeychainCommand, keychainDenied, writeKeychainShim } from '../src/isolation/keychain-guard.js';
+import { SHIM_EXIT, assertKeychainAllowed, hasKeychainShim, isKeychainCommand, keychainDenied, writeKeychainShim } from '../src/isolation/keychain-guard.js';
 import { describeSecretStore, secretStoreFromEnv } from '../src/capabilities/secret-store.js';
 import '../src/runtime/paths.js';
 
@@ -46,6 +46,7 @@ describe('login Keychain guard', () => {
 
   it('is active in this isolated test process and refuses product Keychain use', () => {
     assert.equal(keychainDenied(), true);
+    assert.equal(hasKeychainShim(process.env), true, 'children find the refusing shim first on PATH');
     assert.throws(() => assertKeychainAllowed('test secret write'), { code: 'login-keychain' });
   });
 
