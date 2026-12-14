@@ -7,6 +7,7 @@
  * - `resources`: the ways to perform capabilities (kind, adapter, provider, model, cost class, limits,
  *   operation profile; a paid resource carries its own authorization record).
  * - `contracts`: custom capabilities (`custom.<ns>.<name>`) with their schemas.
+ * - `extensions`: descriptor files of capabilities that plug in with their own adapter (extensions.js).
  * - layers `global`, `projects[id]`, `workflows[id].defaults`, `workflows[id].steps[step]`: per capability
  *   (or `*` for all) a selection (resource, pin, fallback, quality, priority) and ceilings (allow, maxCost,
  *   roles, effects). Resolution is in resolve.js.
@@ -15,6 +16,7 @@
  */
 import { readPortalConfig } from '../runtime/paths.js';
 import { COST_CLASSES, CUSTOM_CAPABILITY_RE, EFFECTS, RESOURCE_KINDS, contractOf } from './contract.js';
+import { readExtensions } from './extensions.js';
 import { isSecretRef } from './secret-store.js';
 
 export const DEFAULT_COST_CEILING = 'subscription';
@@ -75,6 +77,7 @@ export const QUALITY_LEVELS = Object.freeze([
  * @property {Record<string, string>} credentials
  * @property {Record<string, CapabilityResource>} resources
  * @property {Record<string, import('./contract.js').CapabilityContract>} contracts
+ * @property {import('./extensions.js').ExtensionSet} extensions
  * @property {Record<string, object>} global
  * @property {Record<string, Record<string, object>>} projects
  * @property {Record<string, {defaults: Record<string, object>, steps: Record<string, Record<string, object>>}>} workflows
@@ -163,10 +166,13 @@ export function resolveCapabilityPolicy(configured) {
   for (let [provider, ref] of Object.entries(isObject(value.credentials) ? value.credentials : {})) {
     if (isSecretRef(ref)) credentials[provider] = ref;
   }
+  let extensions = readExtensions(value.extensions);
   /** @type {Record<string, any>} */
-  let contracts = {};
+  let contracts = {
+    ...extensions.contracts,
+  };
   for (let [name, contract] of Object.entries(isObject(value.contracts) ? value.contracts : {})) {
-    if (CUSTOM_CAPABILITY_RE.test(name) && isObject(contract)) {
+    if (CUSTOM_CAPABILITY_RE.test(name) && isObject(contract) && !Object.hasOwn(extensions.contracts, name)) {
       contracts[name] = {
         effect: contract.effect === 'write' ? 'write' : 'read',
         input: isObject(contract.input) ? contract.input : { type: 'object' },
@@ -194,6 +200,7 @@ export function resolveCapabilityPolicy(configured) {
     credentials,
     resources,
     contracts,
+    extensions,
     global: layerOf(value.global),
     projects,
     workflows,
@@ -281,7 +288,7 @@ function layerErrors(layer, at, policy) {
  *
  * @param {unknown} configured
  * @param {object} [options]
- * @param {string[]} [options.adapters] registered adapter names
+ * @param {string[]} [options.adapters] registered adapter names (the policy's extension adapters are added)
  * @returns {string[]}
  */
 export function capabilityPolicyErrors(configured, { adapters = null } = {}) {
@@ -290,12 +297,18 @@ export function capabilityPolicyErrors(configured, { adapters = null } = {}) {
   let value = /** @type {Record<string, any>} */ (configured);
   let policy = resolveCapabilityPolicy(value);
   let errors = secretValuePaths(value, 'capabilities').map(at => `${at}: holds a credential value; name a secret-store reference instead`);
+  errors.push(...policy.extensions.problems);
+  let knownAdapters = adapters ? [
+    ...adapters,
+    ...Object.keys(policy.extensions.adapters),
+  ] : null;
   if (value.costCeiling !== undefined && !COST_CLASSES.includes(value.costCeiling)) errors.push(`capabilities.costCeiling: must be one of ${COST_CLASSES.join(', ')}`);
   for (let [provider, ref] of Object.entries(isObject(value.credentials) ? value.credentials : {})) {
     if (!isSecretRef(ref)) errors.push(`capabilities.credentials.${provider}: must be a reference such as keychain:<item name>`);
   }
   for (let name of Object.keys(isObject(value.contracts) ? value.contracts : {})) {
     if (!CUSTOM_CAPABILITY_RE.test(name)) errors.push(`capabilities.contracts.${name}: custom capabilities are named custom.<namespace>.<name>`);
+    if (Object.hasOwn(policy.extensions.contracts, name)) errors.push(`capabilities.contracts.${name}: already declared by an extension`);
   }
   for (let [id, raw] of Object.entries(isObject(value.resources) ? value.resources : {})) {
     let at = `capabilities.resources.${id}`;
@@ -310,7 +323,7 @@ export function capabilityPolicyErrors(configured, { adapters = null } = {}) {
     }
     if (!RESOURCE_KINDS.includes(raw.kind)) errors.push(`${at}.kind: must be one of ${RESOURCE_KINDS.join(', ')}`);
     if (!raw.adapter) errors.push(`${at}.adapter: required`);
-    else if (adapters && !adapters.includes(raw.adapter)) errors.push(`${at}.adapter: unknown adapter "${raw.adapter}"`);
+    else if (knownAdapters && !knownAdapters.includes(raw.adapter)) errors.push(`${at}.adapter: unknown adapter "${raw.adapter}"`);
     if (!COST_CLASSES.includes(raw.cost)) errors.push(`${at}.cost: must be one of ${COST_CLASSES.join(', ')}`);
     errors.push(...authorizationErrors(raw.authorization, `${at}.authorization`));
     if (raw.cost === 'paid' && raw.authorization && !(Number(raw.priceUsdPerRequest) > 0)) {

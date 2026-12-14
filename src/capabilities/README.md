@@ -11,6 +11,25 @@ A workflow step names a capability (`image.generate`, `speech.transcribe`, `visi
 - `adapters/`: mock, local code (`png-inspect`), agent-native vision, CLI routes (`codex-image-cli`, `browser-capture`) and a stub-only paid HTTP speech adapter. Each adapter checks availability without a paid call.
 - `records.js`, `artifacts.js`, `usage.js`: invocation records, artifact manifests and day counters. They live beside the slot ledger.
 - `cli.js`: the shell door (`run`, `import`, `preview`, `availability`, `records`, `cancel`).
+- `grant.js`: capability grants (capability-grant/v1), resolved per task at intake and checked before every dispatch.
+- `extensions.js`: capabilities that plug in through a descriptor and an adapter, without a change to this folder.
+
+## Grants
+
+An agent invokes a capability only through a grant its task received at intake. The Portal resolves it beside the task's role, skills and context and puts it into the task scope (task-scope/v1 `capabilities`). Agent Pool binds that scope to the per-task secret on the server, so the agent holds the secret and never the grant.
+
+- Granted: every capability a layer of the task names (global, project, the task's workflow defaults or step) or the intake caller asks for, when its route resolves for the task's role. The bare catalog grants nothing, and a `*` entry sets ceilings only.
+- Narrowing only: role, effect, allow and cost ceilings apply as in `resolve.js`. A read-only task and a consultation keep read capabilities only. A delegated task never holds more than the task that delegated it. A grant keeps its resources and cost class even when the policy changes later.
+- Enforcement (`grantRefusal`, called by `invokeCapability` when the door passes `grant`): no grant, a capability outside it, another project, workflow or step than the grant, run settings other than `resource` and `quality`, or door arguments outside the tool contract (a claimed grant, task or scope) are refused as `permission_denied`. The reason is in `error.details.reason`. Every refusal is recorded before any lease or dispatch. The grant's resources and cost class then become run-layer ceilings.
+- Operator doors (this CLI, scripts) pass no grant and keep the policy-only behaviour. An agent's own shell can run this CLI too: that path is not covered by grants. Only OS isolation (a sandbox profile) closes it.
+
+## Extensions
+
+A descriptor (capability-extension/v1) declares `custom.<id>.<name>` contracts, the adapters that perform them and the sha256 of every file it ships. The policy lists descriptor paths in `extensions` (absolute paths). Its resources name the extension adapter like a built-in one, so cost, limits, pins, grants and admission apply unchanged.
+
+- A file whose digest differs, a module outside the descriptor's folder (also through a symlink) or an adapter name that shadows another one is refused, and the whole descriptor is skipped. The module is imported only after its digest matched again.
+- Process adapters run their child under an operation lease. In an isolated run (`src/isolation`) a child whose environment would leave isolation is not started (`childEnvProblems`).
+- Example: `examples/capability-extensions/clay-forest/` renders a scene soundscape offline (forest bed, wind, spatial birds, fern rustle, a wing flap only at a wing gesture, ducking under speech) into a WAV artifact and a cue sheet. It uses code only: no samples, network or playback.
 
 ## Decisions
 

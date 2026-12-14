@@ -15,6 +15,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { capabilityGrantOf } from '../capabilities/grant.js';
 import { readPortalConfig } from '../runtime/paths.js';
 import { consultationLayerOf } from './consultation-modes.js';
 
@@ -164,6 +165,8 @@ export function accessEnv(access, runDir) {
  * @property {string|null} [parentFingerprint] the initiator's scope of a consultation
  * @property {import('./consultation-modes.js').ConsultationLayer|null} [consultation] the task layer of its
  *   consultations' modes and resources (consultation-modes.js)
+ * @property {import('../capabilities/grant.js').CapabilityGrant|null} [capabilities] the capabilities the task
+ *   may invoke through the hub (capabilities/grant.js); a read-only holder keeps the read ones only
  */
 
 export const TASK_SCOPE_SCHEMA = 'task-scope/v1';
@@ -200,6 +203,7 @@ export function taskScopeOf(value) {
     fingerprint: scope.fingerprint,
     parentFingerprint: typeof scope.parentFingerprint === 'string' ? scope.parentFingerprint : null,
     consultation: consultationLayerOf(scope.consultation),
+    capabilities: capabilityGrantOf(scope.capabilities, { readOnly: scope.readOnly === true }),
   };
 }
 
