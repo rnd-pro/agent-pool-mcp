@@ -8,6 +8,9 @@
  *   operation profile; a paid resource carries its own authorization record).
  * - `contracts`: custom capabilities (`custom.<ns>.<name>`) with their schemas.
  * - `extensions`: descriptor files of capabilities that plug in with their own adapter (extensions.js).
+ * - `roleGrants`: per role, the capabilities it is granted (`grant`) and those whose approval requests it
+ *   may decide for other tasks (`decide`). Only a role grant or a decided approval authorizes a capability
+ *   (grant.js); the layers below only select and limit.
  * - layers `global`, `projects[id]`, `workflows[id].defaults`, `workflows[id].steps[step]`: per capability
  *   (or `*` for all) a selection (resource, pin, fallback, quality, priority) and ceilings (allow, maxCost,
  *   roles, effects). Resolution is in resolve.js.
@@ -78,6 +81,7 @@ export const QUALITY_LEVELS = Object.freeze([
  * @property {Record<string, CapabilityResource>} resources
  * @property {Record<string, import('./contract.js').CapabilityContract>} contracts
  * @property {import('./extensions.js').ExtensionSet} extensions
+ * @property {Record<string, {grant: string[], decide: string[]}>} roleGrants
  * @property {Record<string, object>} global
  * @property {Record<string, Record<string, object>>} projects
  * @property {Record<string, {defaults: Record<string, object>, steps: Record<string, Record<string, object>>}>} workflows
@@ -181,6 +185,15 @@ export function resolveCapabilityPolicy(configured) {
       };
     }
   }
+  /** @type {Record<string, {grant: string[], decide: string[]}>} */
+  let roleGrants = {};
+  for (let [role, grants] of Object.entries(isObject(value.roleGrants) ? value.roleGrants : {})) {
+    if (!LAYER_KEY_RE.test(role) || !isObject(grants)) continue;
+    roleGrants[role] = {
+      grant: stringList(grants.grant) ?? [],
+      decide: stringList(grants.decide) ?? [],
+    };
+  }
   /** @type {Record<string, any>} */
   let projects = {};
   for (let [id, layer] of Object.entries(isObject(value.projects) ? value.projects : {})) projects[id] = layerOf(layer);
@@ -201,6 +214,7 @@ export function resolveCapabilityPolicy(configured) {
     resources,
     contracts,
     extensions,
+    roleGrants,
     global: layerOf(value.global),
     projects,
     workflows,
@@ -283,6 +297,34 @@ function layerErrors(layer, at, policy) {
   return errors;
 }
 
+function roleGrantErrors(value, policy) {
+  if (value === undefined) return [];
+  if (!isObject(value)) return ['capabilities.roleGrants: must be an object of roles'];
+  let errors = [];
+  for (let [role, grants] of Object.entries(value)) {
+    let at = `capabilities.roleGrants.${role}`;
+    if (!LAYER_KEY_RE.test(role)) errors.push(`${at}: invalid role name`);
+    if (!isObject(grants)) {
+      errors.push(`${at}: must be an object with grant and decide lists`);
+      continue;
+    }
+    for (let key of Object.keys(grants)) {
+      if (!['grant', 'decide'].includes(key)) errors.push(`${at}.${key}: unknown setting`);
+    }
+    for (let field of ['grant', 'decide']) {
+      if (grants[field] === undefined) continue;
+      if (!Array.isArray(grants[field])) {
+        errors.push(`${at}.${field}: must be a list`);
+        continue;
+      }
+      for (let capability of grants[field]) {
+        if (!contractOf(capability, policy.contracts)) errors.push(`${at}.${field}: unknown capability "${capability}"`);
+      }
+    }
+  }
+  return errors;
+}
+
 /**
  * Problems of a configured `agentPortal.capabilities` value (for the editor and for intake).
  *
@@ -335,6 +377,7 @@ export function capabilityPolicyErrors(configured, { adapters = null } = {}) {
     }
     if (raw.enabled !== undefined && typeof raw.enabled !== 'boolean') errors.push(`${at}.enabled: must be true or false`);
   }
+  errors.push(...roleGrantErrors(value.roleGrants, policy));
   errors.push(...layerErrors(value.global, 'capabilities.global', policy));
   for (let [id, layer] of Object.entries(isObject(value.projects) ? value.projects : {})) {
     if (!LAYER_KEY_RE.test(id)) errors.push(`capabilities.projects.${id}: invalid project id`);

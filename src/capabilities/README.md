@@ -11,16 +11,20 @@ A workflow step names a capability (`image.generate`, `speech.transcribe`, `visi
 - `adapters/`: mock, local code (`png-inspect`), agent-native vision, CLI routes (`codex-image-cli`, `browser-capture`) and a stub-only paid HTTP speech adapter. Each adapter checks availability without a paid call.
 - `records.js`, `artifacts.js`, `usage.js`: invocation records, artifact manifests and day counters. They live beside the slot ledger.
 - `cli.js`: the shell door (`run`, `import`, `preview`, `availability`, `records`, `cancel`).
-- `grant.js`: capability grants (capability-grant/v1), resolved per task at intake and checked before every dispatch.
+- `grant.js`, `grant-check.js`: capability grants (capability-grant/v1), resolved per task at intake and checked before every dispatch.
+- `requests.js`: approval and reassignment requests (capability-request/v1) that an agent proposes and a human or a higher authority decides.
 - `extensions.js`: capabilities that plug in through a descriptor and an adapter, without a change to this folder.
 
 ## Grants
 
 An agent invokes a capability only through a grant its task received at intake. The Portal resolves it beside the task's role, skills and context and puts it into the task scope (task-scope/v1 `capabilities`). Agent Pool binds that scope to the per-task secret on the server, so the agent holds the secret and never the grant.
 
-- Granted: every capability a layer of the task names (global, project, the task's workflow defaults or step) or the intake caller asks for, when its route resolves for the task's role. The bare catalog grants nothing, and a `*` entry sets ceilings only.
-- Narrowing only: role, effect, allow and cost ceilings apply as in `resolve.js`. A read-only task and a consultation keep read capabilities only. A delegated task never holds more than the task that delegated it. A grant keeps its resources and cost class even when the policy changes later.
+- Authority: only an explicit role grant (`roleGrants.<role>.grant` in the policy) or a decided approval authorizes a capability. Naming one in a layer or a request never does. A capability the workflow or the request names but the role does not hold is listed as denied, with its source and reason.
+- Grant view: each granted capability carries its source (`role` or `approval:<id>`), the selected resource and the isolation its operation profile requires and gets on this host. The grant also lists what was requested and what was denied.
+- Narrowing only: when the workflow (its defaults and the step) or the task request names capabilities, the role grant keeps only those. Role, effect, allow and cost ceilings of the global and project layers apply as in `resolve.js`, to role grants and approvals alike. A read-only task and a consultation keep read capabilities only. A delegated task never holds more than the task that delegated it. A grant keeps its resources and cost class even when the policy changes later.
 - Enforcement (`grantRefusal`, called by `invokeCapability` when the door passes `grant`): no grant, a capability outside it, another project, workflow or step than the grant, run settings other than `resource` and `quality`, or door arguments outside the tool contract (a claimed grant, task or scope) are refused as `permission_denied`. The reason is in `error.details.reason`. Every refusal is recorded before any lease or dispatch. The grant's resources and cost class then become run-layer ceilings.
+- Requests: an agent may propose an `approval` (use a capability its grant lacks) or a `reassignment` (give the work to a role that holds it). A human decides by name, or an agent whose role grant lists the capability under `decide`. A task never decides its own request, nor does a task it delegated. A refused decision is kept in the request. An approval is checked against the limits when decided and again when used, and it joins the grant at invocation (`grantWithApprovals`). A reassignment is a recorded decision only.
+- Isolation: every attempt records the isolation it got. An in-process adapter runs in its process's mode, and a profile that requires more is refused before its lease (`isolation_blocked`).
 - Operator doors (this CLI, scripts) pass no grant and keep the policy-only behaviour. An agent's own shell can run this CLI too: that path is not covered by grants. Only OS isolation (a sandbox profile) closes it.
 
 ## Extensions

@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { requiredMode, strictestMode } from '../isolation/isolation-modes.js';
 import { childEnvProblems, isFixtureProgram, isIsolationMode } from '../isolation/path-guard.js';
 import { runOperation } from '../operations/operation-runner.js';
 import { HARNESS_PROFILES } from '../runtime/paths.js';
@@ -16,7 +17,8 @@ import { writeRecord } from './records.js';
 
 /**
  * @typedef {object} AttemptOutcome
- * @property {'success'|'failed'|'cancelled'|'timeout'} status
+ * @property {'success'|'failed'|'cancelled'|'timeout'|'refused'} status `refused`: isolation blocked it before launch
+ * @property {import('../isolation/isolation-modes.js').IsolationDecision|null} [isolation] required and effective mode
  * @property {string|null} [leaseId]
  * @property {number|null} [queueMs]
  * @property {number|null} [execMs]
@@ -54,9 +56,43 @@ function missingOutputs(files) {
   return files.filter(file => !fs.existsSync(file.path)).map(file => path.basename(file.path));
 }
 
+/**
+ * The isolation of an in-process adapter: it runs in this process, so it gets this process's mode; a
+ * profile that requires more is refused before the lease.
+ *
+ * @param {object} operations the operation ledger
+ * @param {string} profileName
+ * @returns {import('../isolation/isolation-modes.js').IsolationDecision}
+ */
+export function inProcessIsolation(operations, profileName) {
+  let profile = operations.policy().profiles[profileName];
+  let isolated = isIsolationMode();
+  let required = requiredMode({
+    configured: profile?.isolation,
+    test: Boolean(profile?.test) || isolated,
+  });
+  let effective = isolated ? 'isolated' : 'standard';
+  let enough = strictestMode(required.mode, effective) === effective;
+  return {
+    required: required.mode,
+    effective: enough ? effective : null,
+    why: required.why,
+    blocked: enough ? null : 'in_process',
+    detail: enough ? null : `The ${profileName} profile requires ${required.mode}; an in-process adapter runs in this process's ${effective} mode.`,
+  };
+}
+
 /** @returns {Promise<AttemptOutcome>} */
 export async function inlineAttempt(context, adapter, record, { operations, dir, request, recheckMs, attempt }) {
   let resource = context.resource;
+  let isolation = inProcessIsolation(operations, resource.operationProfile);
+  if (isolation.blocked) {
+    return {
+      status: 'refused',
+      error: isolation.detail,
+      isolation,
+    };
+  }
   let admitted = await admitInline({
     operations,
     resource,
@@ -100,6 +136,7 @@ export async function inlineAttempt(context, adapter, record, { operations, dir,
     leaseId: admitted.lease.leaseId,
     queueMs: admitted.queueMs,
     execMs: run.execMs,
+    isolation,
   };
   if (run.stop) {
     return {
@@ -194,7 +231,15 @@ export async function processAttempt(context, adapter, record, { operations, dir
     leaseId: leaseId ?? result.leaseId,
     queueMs: result.queueMs,
     execMs: result.execMs,
+    isolation: result.isolation ?? null,
   };
+  if (result.isolation?.blocked) {
+    return {
+      ...base,
+      status: 'refused',
+      error: result.isolation.detail ?? `Isolation blocked the run (${result.isolation.blocked}).`,
+    };
+  }
   let status = /** @type {AttemptOutcome['status']} */ (PROCESS_STATUS[result.exitReason] ?? 'failed');
   if (status !== 'success') {
     return {
