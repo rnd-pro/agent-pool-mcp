@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
 import { killGroup, trackChild, untrackChild } from './process-manager.js';
 import { setTaskPid, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
-import { loadConfig } from './config.js';
-import { createProcessWatchdog } from './timeout-manager.js';
+import { loadConfig, withRouteHardLimit } from './config.js';
+import { codexRunControls } from './codex-run-guard.js';
+import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import { createProviderRuntimeEnv } from './provider-config.js';
 import { resolvePortalUrl } from './url-resolver.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
@@ -126,7 +127,7 @@ function isMissingRolloutError(errors) {
   return errors.some(error => /thread\/resume failed: no rollout found|no rollout found for thread id/i.test(String(error)));
 }
 
-export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, serviceTier, approvalMode, timeout, sessionId, taskId, chat_id, taskSecret, teamInstructions = null, runContext = null, resumeFallbackAttempted = false }) {
+export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, serviceTier, approvalMode, timeout, sessionId, taskId, chat_id, taskSecret, teamInstructions = null, runContext = null, resumeFallbackAttempted = false, hardTimeoutSeconds = null, runGuard = null }) {
   return new Promise((resolve, reject) => {
     let normalizedReasoningEffort;
     let normalizedServiceTier;
@@ -170,12 +171,14 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
         args.push('-c', `mcp_servers.${CODEX_CHAT_MCP_SERVER}.tools.${toolName}.approval_mode="approve"`);
       }
     }
+    let guardControls = runGuard ? codexRunControls(runGuard) : { env: {}, args: [] };
+    args.push(...guardControls.args);
     if (sessionId) {
       args.push(sessionId);
     }
     args.push(finalPrompt);
 
-    let config = loadConfig();
+    let config = withRouteHardLimit(loadConfig(), hardTimeoutSeconds);
     let effectiveTimeout = timeout ?? config.limits.timeout;
     let timeoutMs = effectiveTimeout * 1000;
     let effectiveCwd = cwd ?? process.cwd();
@@ -187,6 +190,7 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
         ...process.env,
         TERM: 'dumb',
         CI: '1',
+        ...guardControls.env,
         AGENT_POOL_DEPTH: String(currentDepth + 1),
         ...(portalUrl ? { PORTAL_MCP_URL: portalUrl } : {}),
         // Set last and unconditionally: the freshly minted per-task secret, or
@@ -376,6 +380,7 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
         errors: extractErrors(events).concat(filteredStderrErrors(stderrData)),
         exitCode: code,
         totalEvents: events.length,
+        ...runLimitRecord(watchdog),
       };
 
       if (!resolved && sessionId && !resumeFallbackAttempted && result.exitCode !== 0 && isMissingRolloutError(result.errors)) {
@@ -401,6 +406,8 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
           teamInstructions,
           runContext,
           resumeFallbackAttempted: true,
+          hardTimeoutSeconds,
+          runGuard,
         }).then(resolve);
         return;
       }

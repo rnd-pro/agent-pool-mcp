@@ -693,6 +693,7 @@ function buildTaskList() {
       resourceGroup: entry.resourceGroup,
       waitingFor: entry.waitingFor ?? null,
       error: entry.error,
+      stopped: entry.result?.stopped ?? null,
       trackedChildren: children.map((c) => ({
         pid: c.pid,
         startTime: c.startTime,

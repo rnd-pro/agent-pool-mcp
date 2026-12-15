@@ -160,3 +160,30 @@ export function getRunner(runnerId) {
 export function resetConfig() {
   cachedConfig = null;
 }
+
+/**
+ * The ceiling of a run: its hard limit times the hard timeout multiplier. A progressing run stops there.
+ * @param {number} hardSeconds
+ * @param {ReturnType<typeof loadConfig>} [config]
+ * @returns {number}
+ */
+export function runCeilingSeconds(hardSeconds, config = loadConfig()) {
+  return hardSeconds * config.limits.hardTimeoutMultiplier;
+}
+
+/**
+ * The config of one run with its route's hard limit: the route's cap lowers the runner's own hard limit, never raises it.
+ * @param {ReturnType<typeof loadConfig>} config
+ * @param {number|null} hardSeconds the route's hard limit
+ * @returns {ReturnType<typeof loadConfig>}
+ */
+export function withRouteHardLimit(config, hardSeconds) {
+  if (!Number.isInteger(hardSeconds) || hardSeconds <= 0) return config;
+  return {
+    ...config,
+    limits: {
+      ...config.limits,
+      hardTimeoutMax: Math.min(config.limits.hardTimeoutMax, hardSeconds),
+    },
+  };
+}

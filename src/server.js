@@ -28,6 +28,8 @@ import { readModelRouting } from './runner/model-routing.js';
 import { checkAttemptRoute, preflightAttempt } from './runner/launch-preflight.js';
 import { claudeRunGuard } from './runner/claude-run-guard.js';
 import { accessOfTaskScope, taskScopeOf } from './runner/agent-access.js';
+import { describeRunLimit } from './runner/timeout-manager.js';
+import { unguardedWorkerRefusal } from './runner/worker-guard.js';
 import { getSlotLedger } from './runner/slot-ledger.js';
 import { getTaskSecretStore } from './runner/task-secret-store.js';
 import { createTask, completeTask, failTask, formatTaskResult, getActiveTasks, getTask, listTaskState, cancelTask, finishTask, setNotifyCallback, pushTaskEvent, countStartedTasks } from './tools/results.js';
@@ -395,6 +397,7 @@ function isFailedRunResult(result) {
 }
 
 function resultFailureReason(result) {
+  if (result?.stopped) return describeRunLimit(result.stopped);
   let error = Array.isArray(result?.errors) ? result.errors.find(Boolean) : null;
   if (error) return String(error).split('\n')[0].slice(0, 220);
   if (result?.exitCode !== undefined && result.exitCode !== null && result.exitCode !== 0) {
@@ -1007,6 +1010,11 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   if (!routed.ok) return routeRefusalResult(routed.refusal);
   const routedProfiles = routed.profiles;
   const primaryRoute = routedProfiles[0];
+  const unguarded = unguardedWorkerRefusal(routedProfiles.map(profile => profile.provider), {
+    stage: primaryRoute.routing.stage,
+    workItemId: taskScopeOf(args.access_scope)?.workItemId ?? null,
+  });
+  if (unguarded) return routeRefusalResult(unguarded);
   if (primaryRoute.routing.deterministic) {
     return routeRefusalResult({
       kind: 'routing',

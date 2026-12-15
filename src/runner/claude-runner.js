@@ -4,8 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { trackChild, untrackChild } from './process-manager.js';
 import { setTaskPid, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
-import { loadConfig } from './config.js';
-import { createProcessWatchdog } from './timeout-manager.js';
+import { loadConfig, withRouteHardLimit } from './config.js';
+import { createProcessWatchdog, describeRunLimit, runLimitRecord } from './timeout-manager.js';
 import {
   createClaudeMcpConfig,
   cleanupTmpConfig,
@@ -144,17 +144,7 @@ export function runClaudeStreaming({
     // A resumed run counts its own share of the session totals against the totals after the previous run.
     let previousSession = sessionId ? readSessionTotals(sessionId) : null;
 
-    let config = loadConfig();
-    // The route's hard cap (resource policy limits) lowers the runner's own cap, never raises it.
-    if (Number.isInteger(hardTimeoutSeconds) && hardTimeoutSeconds > 0) {
-      config = {
-        ...config,
-        limits: {
-          ...config.limits,
-          hardTimeoutMax: Math.min(config.limits.hardTimeoutMax, hardTimeoutSeconds),
-        },
-      };
-    }
+    let config = withRouteHardLimit(loadConfig(), hardTimeoutSeconds);
     let effectiveTimeout = timeout ?? config.limits.timeout;
     let timeoutMs = effectiveTimeout * 1000;
     let currentDepth = parseInt(process.env.AGENT_POOL_DEPTH ?? '0');
@@ -325,6 +315,7 @@ export function runClaudeStreaming({
       let started = startedSubagents(slotDir);
       fs.rmSync(slotDir, { recursive: true, force: true });
       let suspended = takeSuspension(controlFile);
+      if (taskId && watchdog?.stopped) pushTaskStderr(taskId, describeRunLimit(watchdog.stopped));
 
       if (buffer.trim()) {
         try {
@@ -345,6 +336,7 @@ export function runClaudeStreaming({
         totalEvents: events.length,
         ...(violation ? { routeViolation: violation } : {}),
         ...(suspended ? { suspended } : {}),
+        ...runLimitRecord(watchdog),
       };
 
       writeSessionTotals(result.sessionId, result.stats?.sessionTotals);

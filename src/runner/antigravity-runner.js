@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process';
 import { trackChild, killGroup, untrackChild } from './process-manager.js';
-import { getRunner, loadConfig } from './config.js';
+import { getRunner, loadConfig, withRouteHardLimit } from './config.js';
 import { buildSshSpawn, parseRemotePid } from './ssh.js';
 import { setTaskPid, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
-import { createProcessWatchdog } from './timeout-manager.js';
+import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import { createAntigravityEnv, cleanupTmpConfig, createProviderRuntimeEnv } from './provider-config.js';
 import { resolvePortalUrl } from './url-resolver.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
@@ -87,7 +87,7 @@ function extractToolResults(events) {
     }));
 }
 
-function buildRunResult({ events, plainText, stderrData, code, sessionId, softTimeout, timeoutSeconds }) {
+function buildRunResult({ events, plainText, stderrData, code, sessionId, softTimeout, timeoutSeconds, stopped }) {
   let resultEvent = events.find((e) => e.type === 'result');
   let initEvent = events.find((e) => e.type === 'init');
   let errors = events
@@ -106,17 +106,18 @@ function buildRunResult({ events, plainText, stderrData, code, sessionId, softTi
     totalEvents: events.length,
     softTimeout: Boolean(softTimeout),
     ...(timeoutSeconds ? { timeoutSeconds } : {}),
+    ...(stopped ? { stopped } : {}),
   };
 }
 
-export function runAntigravityStreaming({ prompt, cwd, model, approvalMode, timeout, sessionId, taskId, runner: runnerId, policy, includeDirs, chat_id, taskSecret, teamInstructions = null, runContext = null }) {
+export function runAntigravityStreaming({ prompt, cwd, model, approvalMode, timeout, sessionId, taskId, runner: runnerId, policy, includeDirs, chat_id, taskSecret, teamInstructions = null, runContext = null, hardTimeoutSeconds = null }) {
   return new Promise((resolve) => {
     let runner = getRunner(runnerId);
     let isRemote = runner.type === 'ssh';
     let effectiveCwd = cwd ?? process.cwd();
     let args = buildAntigravityArgs({ prompt, cwd: isRemote ? null : effectiveCwd, model, approvalMode, sessionId, policy, includeDirs, teamInstructions, runContext });
 
-    let config = loadConfig();
+    let config = withRouteHardLimit(loadConfig(), hardTimeoutSeconds);
     let effectiveTimeout = timeout ?? config.limits.timeout;
     let timeoutMs = effectiveTimeout * 1000;
 
@@ -312,7 +313,7 @@ export function runAntigravityStreaming({ prompt, cwd, model, approvalMode, time
         }
       }
 
-      let result = buildRunResult({ events, plainText, stderrData, code, sessionId });
+      let result = buildRunResult({ events, plainText, stderrData, code, sessionId, ...runLimitRecord(watchdog) });
       if (resolved) {
         if (taskId) updateTaskResult(taskId, result);
         return;

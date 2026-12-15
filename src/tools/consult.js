@@ -30,7 +30,7 @@ import { claudeRunGuard } from '../runner/claude-run-guard.js';
 import { accessOfTaskScope, consultationScope } from '../runner/agent-access.js';
 import { resolveConsultation } from '../runner/consultation-modes.js';
 import { createTask, completeTask, failTask, getTask, listAllTasks, recordConsultation } from './results.js';
-import { loadConfig } from '../runner/config.js';
+import { loadConfig, runCeilingSeconds } from '../runner/config.js';
 import { readModelRouting } from '../runner/model-routing.js';
 import { effectiveDelegationLimits } from '../runner/delegation-limits.js';
 import { admitAgent } from '../runner/admission-queue.js';
@@ -249,14 +249,14 @@ export function consultationAnswer(taskId, parentId, grant = null) {
  * @param {Promise<boolean>} admitted resolves when the run may start (false: it never starts)
  * @param {string} taskId
  * @param {string|null} parentId
- * @param {number} hardSeconds
+ * @param {number} ceilingSeconds the run ceiling: a progressing run is not waited on past it
  * @param {import('../runner/consultation-modes.js').ConsultationGrant|null} [grant]
  * @returns {Promise<object>}
  */
-export function awaitVerdict(settled, admitted, taskId, parentId, hardSeconds, grant = null) {
+export function awaitVerdict(settled, admitted, taskId, parentId, ceilingSeconds, grant = null) {
   let timer;
   let deadline = admitted.then(() => new Promise((resolve) => {
-    timer = setTimeout(resolve, (hardSeconds + WAIT_MARGIN_SECONDS) * 1000);
+    timer = setTimeout(resolve, (ceilingSeconds + WAIT_MARGIN_SECONDS) * 1000);
     timer.unref?.();
   }));
   return Promise.race([settled, deadline]).then(() => {
@@ -467,7 +467,7 @@ export async function consultPeer(args, defaultCwd) {
     })
     .catch((err) => failTask(taskId, err.message));
 
-  if (args.wait === true) return awaitVerdict(settled, admitted.catch(() => false), taskId, parentId, limits.hardSeconds, grant);
+  if (args.wait === true) return awaitVerdict(settled, admitted.catch(() => false), taskId, parentId, runCeilingSeconds(limits.hardSeconds), grant);
 
   const waitInfo = admission.admitted ? '' : `\n\nWaiting for capacity, starts automatically: ${admission.message}`;
   return {

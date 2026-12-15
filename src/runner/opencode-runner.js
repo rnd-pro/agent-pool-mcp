@@ -2,8 +2,8 @@
 import { spawn } from 'node:child_process';
 import { trackChild, killGroup, untrackChild } from './process-manager.js';
 import { setTaskPid, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
-import { loadConfig } from './config.js';
-import { createProcessWatchdog } from './timeout-manager.js';
+import { loadConfig, withRouteHardLimit } from './config.js';
+import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import { createOpenCodeEnv, cleanupTmpConfig, createProviderRuntimeEnv } from './provider-config.js';
 import { isModelPoolModel, prepareModelPoolRun } from './model-pool-provider.js';
 import { resolvePortalUrl } from './url-resolver.js';
@@ -86,7 +86,7 @@ export async function runOpencodeStreaming(options) {
   return runOpencodeStreamingInternal(options);
 }
 
-async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessionId, taskId, skill, groupConfig, chat_id, taskSecret, teamInstructions = null, runContext = null }) {
+async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessionId, taskId, skill, groupConfig, chat_id, taskSecret, teamInstructions = null, runContext = null, hardTimeoutSeconds = null }) {
   return new Promise((resolve, reject) => {
     let modelPool = isModelPoolModel(model) ? prepareModelPoolRun(model) : null;
     if (modelPool?.error) {
@@ -124,7 +124,7 @@ async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessi
 
     args.push(finalPrompt);
 
-    let config = loadConfig();
+    let config = withRouteHardLimit(loadConfig(), hardTimeoutSeconds);
     let effectiveTimeout = timeout ?? config.limits.timeout;
     let timeoutMs = effectiveTimeout * 1000;
 
@@ -324,6 +324,7 @@ async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessi
         errors: extractErrors(events),
         exitCode: code,
         totalEvents: events.length,
+        ...runLimitRecord(watchdog),
       };
 
       if (resolved) {

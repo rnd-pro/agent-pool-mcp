@@ -54,6 +54,9 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
 } else if (process.env.CODEX_RUNNER_MODE === 'stderr-after-start') {
   console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thread-test' }));
   setInterval(() => process.stderr.write('still waiting on stderr\\n'), 50);
+} else if (process.env.CODEX_RUNNER_MODE === 'silent-after-start') {
+  console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thread-test' }));
+  setInterval(() => {}, 1000);
 } else {
   const events = [
     { type: 'thread.started', thread_id: 'thread-test' },
@@ -370,5 +373,15 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     const tierIndex = args.indexOf('service_tier="unsupported"');
     assert.ok(tierIndex > 0);
     assert.equal(args[tierIndex - 1], '-c');
+  });
+
+  it('a route hard limit caps the inactivity stop of a silent run, and the stop records that limit', async () => {
+    process.env.CODEX_RUNNER_MODE = 'silent-after-start';
+
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 600, hardTimeoutSeconds: 1 });
+
+    assert.equal(result.stopped?.reason, 'inactivity');
+    assert.equal(result.stopped?.limitSeconds, 1);
   });
 });

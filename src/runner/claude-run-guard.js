@@ -90,8 +90,13 @@ const WRITE_TOOLS = [
   'NotebookEdit',
 ];
 
+const EDIT_TOOLS = [
+  ...WRITE_TOOLS,
+  'apply_patch',
+];
+
 const MCP_TOOL_MATCHER = 'mcp__.*';
-const ALL_TOOLS_MATCHER = '*';
+export const ALL_TOOLS_MATCHER = '*';
 const WORKER_STAGES = ['execute', 'audit'];
 export const SUSPEND_REACHED_SUFFIX = '.reached';
 
@@ -225,6 +230,25 @@ export function runGuardHookCommand() {
 }
 
 /**
+ * The tool names the PreToolUse hook sees for a guard: every tool when the run is suspendable or a consultation,
+ * else the tools the guard's rules judge. Shared by the Claude and the Codex runs.
+ *
+ * @param {RunGuard} guard
+ * @param {string|null} [controlFile]
+ * @returns {string[]}
+ */
+export function hookMatchers(guard, controlFile = null) {
+  if (controlFile || guard.consultation) return [ALL_TOOLS_MATCHER];
+  return [...new Set([
+    ...AGENT_TOOLS,
+    ...(guard.workerRun ? ['Bash'] : []),
+    ...(guard.orchestrateOnly || guard.readOnly ? [...WRITE_TOOLS, 'Bash', MCP_TOOL_MATCHER] : []),
+    ...(guard.access?.enforced ? ['Bash', MCP_TOOL_MATCHER] : []),
+    ...(guard.operations ? ['Bash', 'Monitor'] : []),
+  ])];
+}
+
+/**
  * Environment and CLI arguments that apply a guard to one `claude -p` run.
  *
  * @param {RunGuard} guard
@@ -249,13 +273,7 @@ export function claudeRunControls(guard, { hookCommand = runGuardHookCommand(), 
     env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS = String(guard.subagents.maxConcurrent);
     env.ANTHROPIC_SMALL_FAST_MODEL = guard.subagents.model;
   }
-  let matchers = controlFile || guard.consultation ? [ALL_TOOLS_MATCHER] : [...new Set([
-    ...AGENT_TOOLS,
-    ...(guard.workerRun ? ['Bash'] : []),
-    ...(guard.orchestrateOnly || guard.readOnly ? [...WRITE_TOOLS, 'Bash', MCP_TOOL_MATCHER] : []),
-    ...(guard.access?.enforced ? ['Bash', MCP_TOOL_MATCHER] : []),
-    ...(guard.operations ? ['Bash', 'Monitor'] : []),
-  ])];
+  let matchers = hookMatchers(guard, controlFile);
   let args = [];
   let settings = {};
   if (guard.availableModels?.length) {
@@ -319,7 +337,7 @@ export function decideToolUse(event, guard, { admit = () => evaluateHostAdmissio
   if (!guard.orchestrateOnly) return null;
   let orchestrateOnly = `${RUN_GUARD_MARK} The ${guard.stage} stage plans and delegates; it does not execute.`;
   let redirect = 'Put the plan in your answer (the execute stage runs it) or create child cards with the workflow_board decompose action.';
-  if (WRITE_TOOLS.includes(tool)) return `${orchestrateOnly} ${tool} is refused. ${redirect}`;
+  if (EDIT_TOOLS.includes(tool)) return `${orchestrateOnly} ${tool} is refused. ${redirect}`;
   if (tool === 'Bash' && !isReadOnlyCommand(event?.tool_input?.command)) {
     return `${orchestrateOnly} Only read-only shell commands run here. ${redirect}`;
   }
@@ -364,7 +382,7 @@ function decideAccess(tool, input, guard) {
  */
 function decideReadOnly(tool, input, guard) {
   let readOnly = `${RUN_GUARD_MARK} This ${guard.stage ?? 'review'} run is read-only.`;
-  if (WRITE_TOOLS.includes(tool)) return `${readOnly} ${tool} is refused; report the change you would make in your answer.`;
+  if (EDIT_TOOLS.includes(tool)) return `${readOnly} ${tool} is refused; report the change you would make in your answer.`;
   if (tool.startsWith('mcp__') && !isReadOnlyMcpCall(tool, input)) {
     return `${readOnly} Only reading MCP tools run here; report what should be written in your answer.`;
   }

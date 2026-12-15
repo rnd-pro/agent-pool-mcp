@@ -2,8 +2,8 @@ import { spawn } from 'node:child_process';
 import { trackChild, untrackChild } from './process-manager.js';
 import { withTeamInstructions } from './team-instructions.js';
 import { setTaskPid, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
-import { loadConfig } from './config.js';
-import { createProcessWatchdog } from './timeout-manager.js';
+import { loadConfig, withRouteHardLimit } from './config.js';
+import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import {
   createKimiHomeDir,
   cleanupTmpConfig,
@@ -83,6 +83,7 @@ export function runKimiStreaming({
   taskSecret,
   teamInstructions = null,
   runContext = null,
+  hardTimeoutSeconds = null,
 }) {
   return new Promise((resolve) => {
     let finalPrompt = withTeamInstructions(prompt, {
@@ -110,7 +111,7 @@ export function runKimiStreaming({
     let hub = createKimiHomeDir(portalUrl, taskSecret, chat_id);
     let kimiHomeDir = hub.kimiHomeDir;
 
-    let config = loadConfig();
+    let config = withRouteHardLimit(loadConfig(), hardTimeoutSeconds);
     let effectiveTimeout = timeout ?? config.limits.timeout;
     let timeoutMs = effectiveTimeout * 1000;
     let currentDepth = parseInt(process.env.AGENT_POOL_DEPTH ?? '0');
@@ -263,6 +264,7 @@ export function runKimiStreaming({
         errors: extractErrors(events).concat(filteredStderrErrors(stderrData)),
         exitCode: code,
         totalEvents: events.length,
+        ...runLimitRecord(watchdog),
       };
 
       if (resolved) {
