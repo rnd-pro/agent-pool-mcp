@@ -63,7 +63,7 @@ import { accessEnv, deniedIdIn, googleShellRefusal, readAgentAccess } from './ag
 import { exactModel, modelTierOf, readModelRouting } from './model-routing.js';
 import { isModelDisabled } from './model-restrictions.js';
 import { evaluateHostAdmission } from './host-admission.js';
-import { isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall } from './read-only-calls.js';
+import { isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall, isRoleChoiceCall } from './read-only-calls.js';
 import { claimSubagentSlot, managedChildReason, MANAGED_CHILD_HINT, routeSubagentCall } from './subagent-routing.js';
 import { consultationBuiltInTools, decideConsultationTool } from './consultation-guard.js';
 import { operationGuardRefusal } from '../operations/command-classes.js';
@@ -110,6 +110,7 @@ export const SUSPEND_REACHED_SUFFIX = '.reached';
  * @property {string|null} [slotDir] the run's sub-agent slot directory (claudeRunControls)
  * @property {string|null} [controlFile] the run's suspension file (claudeRunControls)
  * @property {{mode: 'require', wrapper: string}|null} [operations] heavy shell commands must use `op run`
+ * @property {string|null} [workItemId] the workflow card the run works on; the role choice may only target it
  */
 
 /** Command a pool-launched run uses to call the operation wrapper. */
@@ -140,10 +141,19 @@ export function readOperationGuard(env = process.env) {
  * @param {import('./agent-access.js').AgentAccess} [run.access]
  * @param {import('./consultation-guard.js').ConsultationGuard|null} [run.consultation] a consultation run: always read-only
  * @param {{mode: 'require', wrapper: string}|null} [run.operations] the operation guard (readOperationGuard)
+ * @param {string|null} [run.workItemId] the workflow card the run works on; its role choice is the only card write allowed
  * @param {ReturnType<typeof readModelRouting>} [policy]
  * @returns {RunGuard}
  */
-export function claudeRunGuard({ stage = null, provider = 'claude', readOnly = false, access = readAgentAccess(), consultation = null, operations = readOperationGuard() } = {}, policy = readModelRouting()) {
+export function claudeRunGuard({
+  stage = null,
+  provider = 'claude',
+  readOnly = false,
+  access = readAgentAccess(),
+  consultation = null,
+  operations = readOperationGuard(),
+  workItemId = null,
+} = {}, policy = readModelRouting()) {
   let native = policy.nativeSubagents;
   let model = policy.models[provider]?.[native.tier] ?? null;
   let orchestrateOnly = Boolean(stage) && policy.orchestrateOnlyStages.includes(stage);
@@ -155,6 +165,7 @@ export function claudeRunGuard({ stage = null, provider = 'claude', readOnly = f
     access,
     consultation,
     operations,
+    workItemId,
     subagents: model ? {
       model,
       tier: native.tier,
@@ -299,7 +310,8 @@ export function decideToolUse(event, guard, { admit = () => evaluateHostAdmissio
   if (tool === 'Bash' && !isReadOnlyCommand(event?.tool_input?.command)) {
     return `${orchestrateOnly} Only read-only shell commands run here. ${redirect}`;
   }
-  if (tool.startsWith('mcp__') && !isReadOnlyMcpCall(tool, event?.tool_input)) {
+  if (tool.startsWith('mcp__') && !isReadOnlyMcpCall(tool, event?.tool_input)
+    && !isRoleChoiceCall(tool, event?.tool_input, guard.workItemId)) {
     return `${orchestrateOnly} Only reading MCP tools run here. ${redirect}`;
   }
   return null;

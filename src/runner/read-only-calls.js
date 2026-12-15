@@ -237,6 +237,27 @@ export function isReadOnlyMcpCall(tool, input = {}) {
   return READ_ONLY_MCP_TOOL.test(name.replace(WORKSPACE_TOOL_PREFIX, ''));
 }
 
+/**
+ * Whether an MCP call only records the orchestrator's role choice on the card the run works on: `workflow_board`
+ * `update_item` for that card, whose patch sets `metadata.roleChoice` and nothing else. The hub's `call_tool` is
+ * judged by what it forwards.
+ *
+ * @param {string} tool
+ * @param {object} [input]
+ * @param {string|null} [workItemId] the card the run works on; no card means no role choice
+ * @returns {boolean}
+ */
+export function isRoleChoiceCall(tool, input = {}, workItemId = null) {
+  let target = mcpCallTarget(tool, input);
+  if (target.name !== BOARD_TOOL || target.args.action !== 'update_item') return false;
+  if (!workItemId || target.args.cardId !== workItemId) return false;
+  let patch = target.args.patch && typeof target.args.patch === 'object' ? target.args.patch : {};
+  if (Object.keys(patch).some(key => key !== 'metadata')) return false;
+  let metadata = patch.metadata && typeof patch.metadata === 'object' ? patch.metadata : {};
+  let keys = Object.keys(metadata);
+  return keys.length > 0 && keys.every(key => key === 'roleChoice');
+}
+
 // Reads that touch no file: they use no consultation resource.
 const FILE_FREE_COMMANDS = new Set([
   'cd',
