@@ -27,6 +27,7 @@ import {
   tierRank,
 } from './model-routing.js';
 import { loadConfig } from './config.js';
+import { isModelDisabled } from './model-restrictions.js';
 
 /**
  * @typedef {import('./model-routing.js').ModelRoutingPolicy} ModelRoutingPolicy
@@ -348,6 +349,9 @@ export function enforceRoute(route, {
   if (exactModel(provider.provider, model, routing) !== model) {
     return refuse('not_exact_model', `"${model}" is an alias, not an exact model id.`, details);
   }
+  if (isModelDisabled(model, routing)) {
+    return refuse('model_disabled', `Model ${model} is disabled in the installation's model routing (disabledModels).`, details);
+  }
   let classified = modelTierOf(provider.provider, model, routing);
   if (!classified && routing.strictProviders.includes(provider.provider)) {
     return refuse('unknown_model', `Model "${model}" has no known tier for provider ${provider.provider}; add it to modelRouting.modelTiers.`, details);
@@ -360,7 +364,7 @@ export function enforceRoute(route, {
     return refuse('tier_mismatch', `Model ${model} is ${classified ?? 'unclassified'}, not ${route.tier} as the route says.`, details);
   }
   let tier = route.tier && fits ? route.tier : classified ?? 'unclassified';
-  let record = route.authorization ?? authorization;
+  let record = route.authorization ?? authorization ?? routing.premiumStages?.[stage] ?? null;
   let isAuthorized = authorized(record);
   if (tier === 'premium' && !(routing.allowPremium && isAuthorized)) {
     return refuse('tier_guard', `Model ${model} is premium tier: it needs allowPremium in the installation's model routing and an authorization record (approvedBy, reason) on the task.`, {

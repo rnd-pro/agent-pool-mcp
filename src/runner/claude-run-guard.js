@@ -46,6 +46,10 @@
  * so the run's heavy work queues for host capacity. It sees only the command text (and the Monitor tool's
  * command with the Bash matcher), never what a script starts inside itself.
  *
+ * Disabled models (`disabledModels` of the routing policy): the run's `--settings` lists the models it may
+ * use (`availableModels`, enforced for the default model too) with no fallback chain, so Claude Code cannot
+ * reach a disabled model through the profile's default, fallback or a sub-agent override.
+ *
  * Every control is a per-run flag or environment variable: the user's Claude Code settings stay untouched.
  * Run as a script, this module is the hook: it reads the PreToolUse event on stdin and the run's guard
  * from `AGENT_POOL_RUN_GUARD`.
@@ -56,7 +60,8 @@
 import fs from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { accessEnv, deniedIdIn, googleShellRefusal, readAgentAccess } from './agent-access.js';
-import { readModelRouting } from './model-routing.js';
+import { exactModel, modelTierOf, readModelRouting } from './model-routing.js';
+import { isModelDisabled } from './model-restrictions.js';
 import { evaluateHostAdmission } from './host-admission.js';
 import { isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall } from './read-only-calls.js';
 import { claimSubagentSlot, managedChildReason, MANAGED_CHILD_HINT, routeSubagentCall } from './subagent-routing.js';
@@ -97,6 +102,7 @@ export const SUSPEND_REACHED_SUFFIX = '.reached';
  * @typedef {object} RunGuard
  * @property {string|null} stage
  * @property {boolean} orchestrateOnly
+ * @property {string[]|null} [availableModels] the only Claude models the run may use (disabledModels set)
  * @property {boolean} [readOnly] edit tools, MCP writes and writing shell commands refused; reads and checks run
  * @property {SubagentPolicy|null} subagents null when the provider has no model for the sub-agent tier
  * @property {import('./agent-access.js').AgentAccess} [access] Google access outside the Portal hub
@@ -143,6 +149,7 @@ export function claudeRunGuard({ stage = null, provider = 'claude', readOnly = f
   let orchestrateOnly = Boolean(stage) && policy.orchestrateOnlyStages.includes(stage);
   return {
     stage,
+    availableModels: provider === 'claude' ? claudeAvailableModels(policy) : null,
     orchestrateOnly,
     readOnly: Boolean(consultation) || (!orchestrateOnly && (readOnly === true || (Boolean(stage) && (policy.readOnlyStages ?? []).includes(stage)))),
     access,
@@ -157,6 +164,25 @@ export function claudeRunGuard({ stage = null, provider = 'claude', readOnly = f
       types: native.types,
     } : null,
   };
+}
+
+/**
+ * The Claude models a run may use when the policy disables some: the exact tier models and stage or role
+ * pins that are not disabled (premium only with allowPremium). Null when nothing is disabled, so Claude
+ * Code's own model list stays as it is.
+ *
+ * @param {ReturnType<typeof readModelRouting>} policy
+ * @returns {string[]|null}
+ */
+export function claudeAvailableModels(policy) {
+  if (!policy.disabledModels?.length) return null;
+  let candidates = [
+    ...Object.values(policy.models.claude ?? {}),
+    ...Object.values(policy.overrides.stages),
+    ...Object.values(policy.overrides.roles),
+  ].map(model => exactModel('claude', model, policy));
+  return [...new Set(candidates)].filter(model => !isModelDisabled(model, policy)
+    && (policy.allowPremium || modelTierOf('claude', model, policy) !== 'premium'));
 }
 
 /**
@@ -208,8 +234,15 @@ export function claudeRunControls(guard, { hookCommand = runGuardHookCommand(), 
     ...(guard.operations ? ['Bash', 'Monitor'] : []),
   ])];
   let args = [];
+  let settings = {};
+  if (guard.availableModels?.length) {
+    settings.availableModels = guard.availableModels;
+    settings.enforceAvailableModels = true;
+    settings.fallbackModel = [];
+  }
   if (matchers.length) {
-    let settings = {
+    settings = {
+      ...settings,
       hooks: {
         PreToolUse: [
           {
@@ -224,8 +257,8 @@ export function claudeRunControls(guard, { hookCommand = runGuardHookCommand(), 
         ],
       },
     };
-    args.push('--settings', JSON.stringify(settings));
   }
+  if (Object.keys(settings).length) args.push('--settings', JSON.stringify(settings));
   if (guard.orchestrateOnly || guard.readOnly) args.push('--disallowedTools', ...WRITE_TOOLS);
   if (guard.consultation) args.push('--tools', consultationBuiltInTools(guard.consultation));
   return {

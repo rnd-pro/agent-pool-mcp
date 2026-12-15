@@ -28,6 +28,40 @@ const constrained = () => ({
 });
 const guardScript = fileURLToPath(new URL('../src/runner/claude-run-guard.js', import.meta.url));
 
+describe('disabled models', () => {
+  it('limits the run to the allowed models with no fallback chain only when the policy disables some', () => {
+    assert.equal(claudeRunGuard({ stage: 'execute' }, policy).availableModels, null);
+    let restricted = mergeModelRouting(builtInModelRouting(), {
+      disabledModels: [
+        'fable',
+      ],
+      overrides: {
+        stages: {
+          orchestrate: 'claude-fable-5-2',
+          audit: 'opus',
+        },
+      },
+    });
+    let guard = claudeRunGuard({ stage: 'execute' }, restricted);
+    assert.deepEqual(guard.availableModels, [
+      'claude-haiku-5-5',
+      'claude-sonnet-5-5',
+    ], 'disabled pins and premium without allowPremium are left out');
+    let { args } = claudeRunControls(guard, {
+      hookCommand: 'guard',
+    });
+    let settings = JSON.parse(args[args.indexOf('--settings') + 1]);
+    assert.deepEqual(settings.availableModels, guard.availableModels);
+    assert.equal(settings.enforceAvailableModels, true);
+    assert.deepEqual(settings.fallbackModel, []);
+    assert.ok(settings.hooks, 'the hooks stay in the same settings');
+    let premium = mergeModelRouting(restricted, {
+      allowPremium: true,
+    });
+    assert.ok(claudeRunGuard({ stage: 'audit' }, premium).availableModels.includes('claude-opus-5-5'));
+  });
+});
+
 describe('native sub-agent policy', () => {
   it('runs every native sub-agent on the routine model with a concurrency limit and host admission', () => {
     let guard = claudeRunGuard({

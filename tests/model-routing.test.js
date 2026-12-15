@@ -129,6 +129,49 @@ describe('resource policy source and route enforcement in Agent Pool', () => {
       'a route cannot carry a ceiling above the policy');
   });
 
+  it('refuses a disabled model family and admits premium on a stage with a standing owner authorization', () => {
+    let restricted = mergeModelRouting(builtInModelRouting(), {
+      allowPremium: true,
+      disabledModels: [
+        'Fable',
+      ],
+      modelTiers: {
+        'claude-fable-5-2': 'planning',
+      },
+      premiumStages: {
+        audit: {
+          approvedBy: 'owner',
+          reason: 'independent review on Opus',
+        },
+        execute: {
+          approvedBy: 'owner',
+        },
+      },
+    });
+    assert.deepEqual(restricted.disabledModels, [
+      'fable',
+    ]);
+    assert.deepEqual(Object.keys(restricted.premiumStages), [
+      'audit',
+    ], 'a standing authorization without a reason is ignored');
+    let fable = enforce(portalRoute({
+      model: 'claude-fable-5-2',
+    }), {}, restricted);
+    assert.equal(fable.refusal.reason, 'model_disabled', 'a classified Fable model is still refused');
+    assert.equal(enforce(portalRoute(), {}, restricted).ok, true, 'other families stay allowed');
+    let audit = enforce(portalRoute({
+      stage: 'audit',
+      model: OPUS,
+      tier: 'premium',
+    }), {}, restricted);
+    assert.equal(audit.ok, true);
+    assert.equal(audit.route.authorization.approvedBy, 'owner');
+    assert.equal(enforce(portalRoute({
+      model: OPUS,
+      tier: 'premium',
+    }), {}, restricted).refusal.reason, 'tier_guard', 'the standing authorization covers only its stage');
+  });
+
   it('enforces the tool ceiling of the stage and of the route on the run permission mode', () => {
     let audited = mergeModelRouting(builtInModelRouting(), {
       toolCeilings: {

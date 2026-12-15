@@ -21,6 +21,7 @@
 
 import { readPortalConfig } from '../runtime/paths.js';
 import { builtInConsultations, mergeConsultations, projectConsultations } from './consultation-modes.js';
+import { builtInModelRestrictions, mergeModelRestrictions } from './model-restrictions.js';
 import {
   builtInDelegationLimits,
   builtInNativeSubagents,
@@ -61,7 +62,8 @@ export const OBSERVED_MODEL_DEVIATIONS = Object.freeze(['lower_tier', 'none']);
  * @property {object} delegation delegation limits, each only lowering the global one (delegation-limits.js)
  * @property {ReturnType<typeof projectConsultations>} consultations consultation modes, only narrowing the global ones
  *
- * @typedef {object} ModelRoutingPolicy
+ * @typedef {ModelRoutingFields & import('./model-restrictions.js').ModelRestrictions} ModelRoutingPolicy
+ * @typedef {object} ModelRoutingFields
  * @property {ModelTier} maxTier highest tier allowed without an authorization record
  * @property {boolean} allowPremium whether a premium model may run at all (still needs authorization)
  * @property {Record<string, Partial<Record<ModelTier, string>>>} models exact model per provider and tier
@@ -192,6 +194,7 @@ export function builtInModelRouting() {
         allowOverage: false,
       },
     },
+    ...builtInModelRestrictions(),
     projects: {},
   };
 }
@@ -430,6 +433,7 @@ export function mergeModelRouting(base, override = {}) {
         : base.observedModel.allowedModels,
     },
     auth,
+    ...mergeModelRestrictions(base, next),
     projects: {
       ...base.projects,
       ...Object.fromEntries(Object.entries(objectOrEmpty(next.projects)).map(([id, layer]) => [id, projectLayer(layer)])),
