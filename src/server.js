@@ -1179,6 +1179,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     readOnly: args.read_only === true,
     access: accessOfTaskScope(accessScope),
     workItemId: accessScope?.workItemId ?? null,
+    commitDecisionCardId: accessScope?.commitDecisionCardId ?? null,
   });
   const routingRecord = {
     ...primaryRoute.routing,

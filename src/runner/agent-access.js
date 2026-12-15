@@ -155,6 +155,7 @@ export function accessEnv(access, runDir) {
  * @property {string|null} stage
  * @property {string|null} projectId
  * @property {string|null} workItemId
+ * @property {string|null} [commitDecisionCardId] the card whose audit PASSED and waits for the orchestrator's commit decision
  * @property {string[]} taskFiles Google files and folders the task links to
  * @property {{files: string[], folders: string[]}} allow
  * @property {string[]} write Google products the route may write
@@ -191,6 +192,7 @@ export function taskScopeOf(value) {
     stage: typeof scope.stage === 'string' ? scope.stage : null,
     projectId: typeof scope.projectId === 'string' ? scope.projectId : null,
     workItemId: typeof scope.workItemId === 'string' ? scope.workItemId : null,
+    commitDecisionCardId: typeof scope.commitDecisionCardId === 'string' ? scope.commitDecisionCardId : null,
     taskFiles: stringList(scope.taskFiles),
     allow: {
       files: stringList(scope.allow?.files),

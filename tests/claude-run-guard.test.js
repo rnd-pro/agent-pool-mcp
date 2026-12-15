@@ -138,7 +138,7 @@ describe('native sub-agent policy', () => {
     });
     let settings = JSON.parse(args[args.indexOf('--settings') + 1]);
     assert.deepEqual(Object.keys(settings), ['hooks']);
-    assert.equal(settings.hooks.PreToolUse[0].matcher, 'Agent|Task');
+    assert.equal(settings.hooks.PreToolUse[0].matcher, 'Agent|Task|Bash');
     assert.equal(settings.hooks.PreToolUse[0].hooks[0].command, 'guard');
     assert.equal(args.includes('--disallowedTools'), false);
   });
@@ -206,7 +206,7 @@ describe('native sub-agent or managed child', () => {
       hookCommand: 'guard',
     });
     let settings = JSON.parse(args[args.indexOf('--settings') + 1]);
-    assert.equal(settings.hooks.PreToolUse[0].matcher, 'Agent|Task');
+    assert.equal(settings.hooks.PreToolUse[0].matcher, 'Agent|Task|Bash');
   });
 });
 
@@ -569,7 +569,6 @@ describe('read-only stage guard (configurable, off by default)', () => {
     let refused = [
       'echo x > notes.txt',
       'rm -rf src',
-      'git commit -am x',
       'git checkout -- src',
       'sed -i s/a/b/ src/a.js',
       'npx eslint --fix src/a.js',

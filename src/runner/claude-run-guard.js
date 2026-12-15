@@ -22,6 +22,10 @@
  * board's decompose action stays open: it is the delegation path. A hook that cannot read its event or
  * the run's guard refuses the call.
  *
+ * The orchestrator's commit decision (`commit_review`, `commit_card`) is allowed on its waiting card only, and
+ * a workflow worker (execute or audit stage, or a run on a card) refuses shell git commands that write history: the
+ * commit path is commit_card.
+ *
  * Read-only runs (`readOnlyStages` of the routing policy, and every independent audit) may not edit: the
  * edit tools are removed and refused, and so are MCP tools that are not reads and shell commands that are
  * neither reads nor checks. Checks still run: tests, lint, type checks and Project Graph reads. A check can
@@ -63,7 +67,7 @@ import { accessEnv, deniedIdIn, googleShellRefusal, readAgentAccess } from './ag
 import { exactModel, modelTierOf, readModelRouting } from './model-routing.js';
 import { isModelDisabled } from './model-restrictions.js';
 import { evaluateHostAdmission } from './host-admission.js';
-import { isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall, isRoleChoiceCall } from './read-only-calls.js';
+import { gitHistoryWrite, isCommitDecisionCall, isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall, isRoleChoiceCall } from './read-only-calls.js';
 import { claimSubagentSlot, managedChildReason, MANAGED_CHILD_HINT, routeSubagentCall } from './subagent-routing.js';
 import { consultationBuiltInTools, decideConsultationTool } from './consultation-guard.js';
 import { operationGuardRefusal } from '../operations/command-classes.js';
@@ -88,6 +92,7 @@ const WRITE_TOOLS = [
 
 const MCP_TOOL_MATCHER = 'mcp__.*';
 const ALL_TOOLS_MATCHER = '*';
+const WORKER_STAGES = ['execute', 'audit'];
 export const SUSPEND_REACHED_SUFFIX = '.reached';
 
 /**
@@ -102,6 +107,7 @@ export const SUSPEND_REACHED_SUFFIX = '.reached';
  * @typedef {object} RunGuard
  * @property {string|null} stage
  * @property {boolean} orchestrateOnly
+ * @property {boolean} workerRun a workflow worker (execute or audit stage, or a run on a card): its shell may not write git history
  * @property {string[]|null} [availableModels] the only Claude models the run may use (disabledModels set)
  * @property {boolean} [readOnly] edit tools, MCP writes and writing shell commands refused; reads and checks run
  * @property {SubagentPolicy|null} subagents null when the provider has no model for the sub-agent tier
@@ -111,6 +117,7 @@ export const SUSPEND_REACHED_SUFFIX = '.reached';
  * @property {string|null} [controlFile] the run's suspension file (claudeRunControls)
  * @property {{mode: 'require', wrapper: string}|null} [operations] heavy shell commands must use `op run`
  * @property {string|null} [workItemId] the workflow card the run works on; the role choice may only target it
+ * @property {string|null} [commitDecisionCardId] the card whose commit decision the orchestrator may make
  */
 
 /** Command a pool-launched run uses to call the operation wrapper. */
@@ -142,6 +149,7 @@ export function readOperationGuard(env = process.env) {
  * @param {import('./consultation-guard.js').ConsultationGuard|null} [run.consultation] a consultation run: always read-only
  * @param {{mode: 'require', wrapper: string}|null} [run.operations] the operation guard (readOperationGuard)
  * @param {string|null} [run.workItemId] the workflow card the run works on; its role choice is the only card write allowed
+ * @param {string|null} [run.commitDecisionCardId] the card the run's commit decision is open on (task scope)
  * @param {ReturnType<typeof readModelRouting>} [policy]
  * @returns {RunGuard}
  */
@@ -153,6 +161,7 @@ export function claudeRunGuard({
   consultation = null,
   operations = readOperationGuard(),
   workItemId = null,
+  commitDecisionCardId = null,
 } = {}, policy = readModelRouting()) {
   let native = policy.nativeSubagents;
   let model = policy.models[provider]?.[native.tier] ?? null;
@@ -161,11 +170,13 @@ export function claudeRunGuard({
     stage,
     availableModels: provider === 'claude' ? claudeAvailableModels(policy) : null,
     orchestrateOnly,
+    workerRun: Boolean(workItemId) || WORKER_STAGES.includes(stage),
     readOnly: Boolean(consultation) || (!orchestrateOnly && (readOnly === true || (Boolean(stage) && (policy.readOnlyStages ?? []).includes(stage)))),
     access,
     consultation,
     operations,
     workItemId,
+    commitDecisionCardId: commitDecisionCardId === workItemId ? commitDecisionCardId : null,
     subagents: model ? {
       model,
       tier: native.tier,
@@ -240,6 +251,7 @@ export function claudeRunControls(guard, { hookCommand = runGuardHookCommand(), 
   }
   let matchers = controlFile || guard.consultation ? [ALL_TOOLS_MATCHER] : [...new Set([
     ...AGENT_TOOLS,
+    ...(guard.workerRun ? ['Bash'] : []),
     ...(guard.orchestrateOnly || guard.readOnly ? [...WRITE_TOOLS, 'Bash', MCP_TOOL_MATCHER] : []),
     ...(guard.access?.enforced ? ['Bash', MCP_TOOL_MATCHER] : []),
     ...(guard.operations ? ['Bash', 'Monitor'] : []),
@@ -291,6 +303,7 @@ export function decideToolUse(event, guard, { admit = () => evaluateHostAdmissio
   let tool = String(event?.tool_name ?? '');
   let accessRefusal = decideAccess(tool, event?.tool_input, guard);
   if (accessRefusal) return accessRefusal;
+  if (guard.workerRun && tool === 'Bash' && gitHistoryWrite(event?.tool_input?.command)) return `${RUN_GUARD_MARK} Git history writes (commit, push, merge, rebase, tag) are refused in this run: report the change in your answer, and the project orchestrator commits it through workflow_board commit_card.`;
   if (guard.consultation) {
     return decideReadOnly(tool, event?.tool_input, guard) ?? decideConsultationTool(tool, event?.tool_input, guard.consultation, RUN_GUARD_MARK);
   }
@@ -311,7 +324,8 @@ export function decideToolUse(event, guard, { admit = () => evaluateHostAdmissio
     return `${orchestrateOnly} Only read-only shell commands run here. ${redirect}`;
   }
   if (tool.startsWith('mcp__') && !isReadOnlyMcpCall(tool, event?.tool_input)
-    && !isRoleChoiceCall(tool, event?.tool_input, guard.workItemId)) {
+    && !isRoleChoiceCall(tool, event?.tool_input, guard.workItemId)
+    && !isCommitDecisionCall(tool, event?.tool_input, guard.commitDecisionCardId)) {
     return `${orchestrateOnly} Only reading MCP tools run here. ${redirect}`;
   }
   return null;

@@ -58,6 +58,23 @@ const BOARD_READ_OR_DELEGATE_ACTIONS = new Set([
   'decompose',
 ]);
 const HUB_CALL_TOOL = 'call_tool';
+const COMMIT_DECISION_ACTIONS = new Set([
+  'commit_review',
+  'commit_card',
+]);
+const GIT_HISTORY_WRITES = new Set([
+  'am',
+  'cherry-pick',
+  'commit',
+  'merge',
+  'pull',
+  'push',
+  'rebase',
+  'reset',
+  'revert',
+  'tag',
+  'update-ref',
+]);
 
 // Shell commands an audit may run besides reads: tests, lint, type checks and Project Graph reads.
 const CHECK_SCRIPT = /^(test|lint|check|types|typecheck|audit|verify)([:._-][\w:.-]*)?$/;
@@ -256,6 +273,38 @@ export function isRoleChoiceCall(tool, input = {}, workItemId = null) {
   let metadata = patch.metadata && typeof patch.metadata === 'object' ? patch.metadata : {};
   let keys = Object.keys(metadata);
   return keys.length > 0 && keys.every(key => key === 'roleChoice');
+}
+
+/**
+ * Whether an MCP call is the project orchestrator's commit decision on a card: `workflow_board` `commit_review` or
+ * `commit_card` for `cardId`. The caller passes the card only while it waits for its commit decision.
+ *
+ * @param {string} tool
+ * @param {object} [input]
+ * @param {string|null} [cardId] the card the commit decision is open on; null when none is open
+ * @returns {boolean}
+ */
+export function isCommitDecisionCall(tool, input = {}, cardId = null) {
+  let target = mcpCallTarget(tool, input);
+  if (target.name !== BOARD_TOOL || !COMMIT_DECISION_ACTIONS.has(String(target.args.action ?? ''))) return false;
+  return Boolean(cardId) && target.args.cardId === cardId;
+}
+
+/**
+ * The git subcommand of a shell command that writes history (commit, push, merge, rebase, tag, ...), or null.
+ * Matches every `git` word, so a write chained or piped after another command is found too.
+ *
+ * @param {string} command
+ * @returns {string|null}
+ */
+export function gitHistoryWrite(command) {
+  let words = String(command ?? '').split(/[\s;&|()<>`'"]+/).filter(Boolean);
+  for (let index = 0; index < words.length; index++) {
+    if (words[index] !== 'git') continue;
+    let subcommand = gitSubcommand(words.slice(index + 1));
+    if (GIT_HISTORY_WRITES.has(subcommand)) return subcommand;
+  }
+  return null;
 }
 
 // Reads that touch no file: they use no consultation resource.
