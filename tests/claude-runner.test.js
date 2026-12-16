@@ -179,6 +179,25 @@ for (const event of events) console.log(JSON.stringify(event));
     assert.equal(args.includes('--resume'), false);
   });
 
+  it('reports the preset session id of a new run on its task while the run is alive', async () => {
+    let { runClaudeStreaming } = await import('../src/runner/claude-runner.js');
+    let { createTask, removeTask, setNotifyCallback } = await import('../src/tools/results.js');
+    let taskId = '6b1d9c2e-4a7f-4e8b-9c3d-2f1e0a9b8c7d';
+    let notified = [];
+    setNotifyCallback((id, type, data) => {
+      if (id === taskId && type === 'session') notified.push(data);
+    });
+    createTask(taskId, 'hello', null, 'yolo', tmpDir, 'impl', null, null, null, null, null, {});
+    try {
+      await runClaudeStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5, taskId });
+    } finally {
+      setNotifyCallback(null);
+      removeTask(taskId);
+    }
+    assert.deepEqual(notified.map(item => item.sessionId), [taskId]);
+    assert.equal(notified[0].meta.sessionId, taskId);
+  });
+
   it('uses the Team Memory instructions and the run context of every invocation, a resume included, instead of the local file', async () => {
     let argsFile = path.join(tmpDir, 'args.json');
     process.env.CLAUDE_RUNNER_ARGS_FILE = argsFile;

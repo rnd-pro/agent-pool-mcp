@@ -312,6 +312,21 @@ export function setTaskPid(taskId, pid) {
 }
 
 /**
+ * Record the native session id a running task was launched with, so a caller can resume it if the run dies
+ * before it reports one.
+ *
+ * @param {string} taskId
+ * @param {string} sessionId
+ */
+export function setTaskSessionId(taskId, sessionId) {
+  const entry = taskStore.get(taskId);
+  if (entry && entry.status === 'running') {
+    entry.sessionId = sessionId;
+    if (_notifyCallback) _notifyCallback(taskId, 'session', { sessionId, meta: getTaskMeta(taskId) });
+  }
+}
+
+/**
  * Add a finished consultation's usage to its initiator's task, as a share apart from the initiator's own
  * tokens (no double counting). The cost stays unknown (null) once one consultation reported none.
  *

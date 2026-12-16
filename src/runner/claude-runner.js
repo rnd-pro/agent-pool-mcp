@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { trackChild, untrackChild } from './process-manager.js';
-import { setTaskPid, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
+import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { createProcessWatchdog, describeRunLimit, runLimitRecord } from './timeout-manager.js';
 import {
@@ -193,6 +193,7 @@ export function runClaudeStreaming({
 
     trackChild(child.pid, taskId ?? 'streaming', 'claude-local');
     if (taskId) setTaskPid(taskId, child.pid);
+    if (taskId && presetSessionId) setTaskSessionId(taskId, presetSessionId);
 
     let events = [];
     let watchedRoute = route ?? {
