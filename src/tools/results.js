@@ -80,6 +80,7 @@ function getTaskMeta(taskId) {
     error: entry.error,
     eventCount: entry.liveEvents?.length ?? 0,
     lastEventAt: entry.lastEventAt,
+    softTimeout: entry.result?.softTimeout === true,
     chatId: entry.chatId,
     parentId: entry.parentId,
     agentSlug: entry.agentSlug,
@@ -347,7 +348,7 @@ export function completeTask(taskId, result) {
     entry.status = 'done';
     entry.result = result;
     entry.completedAt = Date.now();
-    entry.pid = null;
+    entry.pid = result?.softTimeout ? entry.pid : null;
     _ledgerRelease(entry);
     if (result?.sessionId) entry.sessionId = result.sessionId;
     if (entry.consultations && result?.stats) result.stats.consultations = entry.consultations;
@@ -384,6 +385,7 @@ export function updateTaskResult(taskId, result) {
     const cost = result?.stats?.cost;
     const tokens = result?.stats?.tokens?.total || result?.stats?.total_tokens;
     getBoardStore(entry.cwd).updateNodeStatus(taskId, { status: 'done', completedAt: new Date().toISOString(), cost, tokens });
+    persistEntry(taskId, entry);
 
     if (_notifyCallback) _notifyCallback(taskId, 'done', { ...result, meta: getTaskMeta(taskId) });
   }
@@ -680,6 +682,7 @@ function buildTaskList() {
       elapsedMs: (entry.completedAt ?? Date.now()) - entry.startedAt,
       eventCount: entry.liveEvents?.length ?? 0,
       lastEventAt: entry.lastEventAt,
+      softTimeout: entry.result?.softTimeout === true,
       runner: entry.runner,
       skill: entry.skill,
       model: entry.model,
@@ -1006,13 +1009,32 @@ function formatCompletedTaskResult(entry) {
   };
 }
 
-// TTL auto-cleanup: purge completed tasks that were never polled
-setInterval(() => {
-  const now = Date.now();
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+/**
+ * Purge completed tasks that were never polled. A soft-timed-out task stays while its worker process lives, since its
+ * late result may still arrive; once that process is gone the result will not come, so the task is purged.
+ * @param {number} [now]
+ * @param {(pid: number) => boolean} [isAlive]
+ */
+export function purgeExpiredTasks(now = Date.now(), isAlive = pidAlive) {
   for (const [taskId, entry] of taskStore) {
-    if (entry.result?.softTimeout && entry.pid) continue;
+    if (entry.result?.softTimeout && entry.pid) {
+      if (isAlive(entry.pid)) continue;
+      taskStore.delete(taskId);
+      continue;
+    }
     if (entry.status !== 'running' && entry.completedAt && (now - entry.completedAt) > TASK_TTL_MS) {
       taskStore.delete(taskId);
     }
   }
-}, 60_000).unref();
+}
+
+setInterval(() => purgeExpiredTasks(), 60_000).unref();

@@ -21,6 +21,7 @@ import {
   updateTaskResult,
 } from '../src/tools/results.js';
 import { listChildren, trackChild, untrackChild } from '../src/runner/process-manager.js';
+import { readTaskResult } from '../src/runner/result-store.js';
 
 const TEST_CWD = path.join(os.tmpdir(), `agent-pool-results-${Date.now()}`);
 
@@ -199,6 +200,56 @@ describe('task results', () => {
     assert.match(result.content[0].text, /Final response/);
     assert.doesNotMatch(result.content[0].text, /Soft timeout/);
     assert.equal(task.sessionId, 'session-final');
+  });
+
+  it('keeps the worker pid and the soft-timeout flag until the late result replaces them', () => {
+    fs.mkdirSync(TEST_CWD, { recursive: true });
+    createTask('soft-pid-task', 'slow prompt', null, 'plan', TEST_CWD, 'reviewer', null, 'chat-3', null, null, 'review', {
+      provider: 'opencode',
+      model: 'deepseek/deepseek-v4-pro',
+    });
+    setTaskPid('soft-pid-task', 4321);
+    completeTask('soft-pid-task', {
+      exitCode: 0,
+      response: 'Partial response',
+      softTimeout: true,
+      timeoutSeconds: 300,
+    });
+
+    let waiting = listTaskState().tasks.find((item) => item.id === 'soft-pid-task');
+    assert.equal(waiting.softTimeout, true);
+    assert.equal(waiting.pid, 4321);
+
+    updateTaskResult('soft-pid-task', {
+      exitCode: 0,
+      response: 'Final response',
+    });
+
+    let finished = listTaskState().tasks.find((item) => item.id === 'soft-pid-task');
+    assert.equal(finished.softTimeout, false);
+    assert.equal(finished.pid, null);
+  });
+
+  it('persists the late result of a soft-timed-out task', () => {
+    fs.mkdirSync(TEST_CWD, { recursive: true });
+    createTask('soft-persist-task', 'slow prompt', null, 'plan', TEST_CWD, 'reviewer', null, 'chat-4', null, null, 'review', {
+      provider: 'opencode',
+      model: 'deepseek/deepseek-v4-pro',
+    });
+    completeTask('soft-persist-task', {
+      exitCode: 0,
+      response: 'Partial response',
+      softTimeout: true,
+      timeoutSeconds: 300,
+    });
+
+    updateTaskResult('soft-persist-task', {
+      exitCode: 0,
+      response: 'Final response',
+      sessionId: 'session-persist',
+    });
+
+    assert.equal(readTaskResult('soft-persist-task').result.response, 'Final response');
   });
 
   it('finishes running task trees and clears tracked child processes', () => {
