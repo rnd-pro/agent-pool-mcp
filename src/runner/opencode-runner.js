@@ -9,6 +9,63 @@ import { isModelPoolModel, prepareModelPoolRun } from './model-pool-provider.js'
 import { resolvePortalUrl } from './url-resolver.js';
 import { withTeamInstructions } from './team-instructions.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
+import { readModelRouting } from './model-routing.js';
+
+const GIT_HISTORY_DENY_PATTERNS = Object.freeze({
+  '*': 'allow',
+  'git commit*': 'deny',
+  'git push*': 'deny',
+  'git reset*': 'deny',
+  'git rebase*': 'deny',
+  'git merge*': 'deny',
+  'git cherry-pick*': 'deny',
+  'git tag*': 'deny',
+  'git branch -D*': 'deny',
+  'git branch -d*': 'deny',
+  'git checkout*': 'deny',
+  'git switch*': 'deny',
+});
+
+/**
+ * Derive process-local OpenCode permission rules for orchestrate-only, read-only audit, or guarded execute runs.
+ * @param {{ stage?: string | null, runGuard?: { stage?: string | null, orchestrateOnly?: boolean, readOnly?: boolean } | null, runContext?: { stage?: string | null, readOnly?: boolean } | null }} [options]
+ * @returns {Record<string, unknown> | null}
+ */
+export function openCodePermissionsForRun({ stage = null, runGuard = null, runContext = null } = {}) {
+  let routing = readModelRouting();
+  let effectiveStage = stage ?? runGuard?.stage ?? runContext?.stage ?? null;
+  let orchestrateOnly = Boolean(
+    runGuard?.orchestrateOnly
+    || (effectiveStage && routing.orchestrateOnlyStages?.includes(effectiveStage)),
+  );
+  let readOnly = Boolean(
+    runGuard?.readOnly
+    || runContext?.readOnly
+    || (effectiveStage && routing.readOnlyStages?.includes(effectiveStage)),
+  );
+  if (orchestrateOnly) {
+    return {
+      edit: 'deny',
+      write: 'deny',
+      patch: 'deny',
+      bash: 'deny',
+    };
+  }
+  if (readOnly) {
+    return {
+      edit: 'deny',
+      write: 'deny',
+      patch: 'deny',
+      bash: { ...GIT_HISTORY_DENY_PATTERNS },
+    };
+  }
+  if (effectiveStage === 'execute') {
+    return {
+      bash: { ...GIT_HISTORY_DENY_PATTERNS },
+    };
+  }
+  return null;
+}
 
 function extractEventErrorMessage(ev) {
   if (typeof ev?.error === 'string' && ev.error.trim()) return ev.error;
@@ -86,7 +143,7 @@ export async function runOpencodeStreaming(options) {
   return runOpencodeStreamingInternal(options);
 }
 
-async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessionId, taskId, skill, groupConfig, chat_id, taskSecret, teamInstructions = null, runContext = null, hardTimeoutSeconds = null }) {
+async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessionId, taskId, skill, groupConfig, chat_id, taskSecret, teamInstructions = null, runContext = null, stage = null, runGuard = null, hardTimeoutSeconds = null }) {
   return new Promise((resolve, reject) => {
     let modelPool = isModelPoolModel(model) ? prepareModelPoolRun(model) : null;
     if (modelPool?.error) {
@@ -137,11 +194,13 @@ async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessi
     }
     let envOverrides = {};
     let hubTmpDir = null;
-    if (portalUrl || modelPool) {
+    let permission = openCodePermissionsForRun({ stage, runGuard, runContext });
+    if (portalUrl || modelPool || permission) {
       let hub = createOpenCodeEnv(portalUrl, taskSecret, {
         model,
         modelCatalogOverride: groupConfig?.opencode_catalog_override === true,
         providers: modelPool?.provider,
+        permission,
       });
       hubTmpDir = hub.tmpDir;
       envOverrides = hub.envOverrides;

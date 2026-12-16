@@ -121,6 +121,9 @@ export function createOpenCodeEnv(portalUrl, taskSecret, options = {}) {
       ...options.providers,
     };
   }
+  if (options.permission && typeof options.permission === 'object') {
+    config.permission = options.permission;
+  }
 
   if (options.modelCatalogOverride === true) {
     let model = typeof options.model === 'string' ? options.model.trim() : '';
