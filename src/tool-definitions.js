@@ -96,7 +96,7 @@ const ROUTING_PROPERTIES = {
 const PROVIDER_REASONING_EFFORT_PROPERTY = {
   reasoningEffort: {
     type: 'string',
-    description: 'Provider reasoning effort. Codex accepts the selected model value and maps it to model_reasoning_effort. Claude Code accepts low, medium, high, xhigh, or max and maps it to --effort.',
+    description: 'Provider reasoning effort. Codex accepts the selected model value and maps it to model_reasoning_effort. Claude Code accepts low, medium, high, xhigh, or max and maps it to --effort, capped by the stage\'s modelRouting.reasoningEffort.',
   },
 };
 
@@ -124,6 +124,7 @@ export const TRANSPORT_ONLY_TOOLS = new Set([
   'release_slot',
   'finish_task',
   'suspend_task',
+  'wake_task',
   'track_files',
   'untrack_files',
   'get_tracked_files',
@@ -196,6 +197,7 @@ export function getToolDefinitions(ctx = {}) {
         },
         timeout: { type: 'number', description: 'Timeout in seconds. Default: 600 (10 minutes).' },
         session_id: { type: 'string', description: 'Resume an existing provider session/thread by ID. Supported by Antigravity, Codex, OpenCode, and Claude Code where available. Use list_sessions for Antigravity sessions.' },
+        fallback_prompt: { type: 'string', description: 'Full brief sent instead of prompt when the run starts a fresh session: a resumed session with no transcript, or a switch to another provider. Defaults to prompt.' },
         skill: { type: 'string', description: 'Activate a global or active workspace skill by name before executing the task. Use list_skills to see available skills.' },
         runner: { type: 'string', description: 'Runner ID from agent-pool.config.json. Default: "local". Use SSH runners for remote execution.' },
         policy: { type: 'string', description: 'Policy file for tool restrictions. Use built-in template name (e.g. "read-only", "safe-edit") or absolute path to .yaml policy file.' },
@@ -327,6 +329,19 @@ export function getToolDefinitions(ctx = {}) {
         release: { type: 'boolean', description: 'Withdraw the request instead. Defaults to false.' },
       },
       required: ['task_id'],
+    },
+  },
+  {
+    name: 'wake_task',
+    description: 'Deliver a message to a running Claude Code task: the main agent receives it with its next tool call. Repeating the same `wake_id` never sends it twice; `delivered` reports whether it has reached the task yet. A task that is not running reports `requested: false`.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string', description: 'Task ID to wake.' },
+        wake_id: { type: 'string', description: 'Caller-chosen id of this message; repeat it to check delivery.' },
+        message: { type: 'string', description: 'The text the agent receives.' },
+      },
+      required: ['task_id', 'wake_id', 'message'],
     },
   },
   {

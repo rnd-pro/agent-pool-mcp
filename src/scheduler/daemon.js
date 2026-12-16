@@ -31,6 +31,8 @@ import { evaluateHostAdmission } from '../runner/host-admission.js';
 import { resolveExecutionRoute } from '../runner/execution-route.js';
 import { availabilityRefusal } from '../runner/provider-availability.js';
 import { claudeStepControls } from './step-controls.js';
+import { readModelRouting } from '../runner/model-routing.js';
+import { boundedEffort, isReasoningEffort, standingEffort } from '../runner/reasoning-effort.js';
 import { defaultProvider, isProviderEnabled } from '../runner/provider-policy.js';
 
 const ACTIVE_POLL_INTERVAL_MS = 3_000;
@@ -74,8 +76,6 @@ function createProviderEnv(provider, env) {
   return provider === 'claude' ? createClaudeDirectEnv(env) : env;
 }
 
-const CLAUDE_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
-
 function normalizeReasoningEffort(value, provider = 'codex') {
   if (value !== undefined && value !== null) {
     if (typeof value !== 'string') {
@@ -91,7 +91,7 @@ function normalizeReasoningEffort(value, provider = 'codex') {
     if (provider === 'codex') {
       return trimmed;
     }
-    if (provider === 'claude' && !CLAUDE_REASONING_EFFORTS.has(trimmed)) {
+    if (provider === 'claude' && !isReasoningEffort(trimmed)) {
       throw new Error(`Invalid reasoningEffort for Claude: ${trimmed}`);
     }
     if (provider === 'claude') {
@@ -140,7 +140,11 @@ function buildCliArgs(provider, prompt, opts = {}) {
       '--permission-mode', claudePermissionMode(opts.approvalMode),
     ];
     if (model) args.push('--model', model);
-    if (reasoningEffort) args.push('--effort', reasoningEffort);
+    // The stage's standing effort caps the requested one. A local step's run controls pass it; a remote
+    // runner has none, so it goes on the command line here.
+    const effort = boundedEffort(reasoningEffort, standingEffort(readModelRouting(), opts.stage ?? null));
+    if (effort.lowered) console.error(`[scheduler] ${effort.lowered}`);
+    if (!opts.controlled && effort.effort) args.push('--effort', effort.effort);
     return args;
   }
 
@@ -351,11 +355,14 @@ function executeSchedule(schedule) {
     // Skills are pre-provisioned, just pass as part of prompt
     prompt = `Activate skill "${schedule.skill}" first.\n\n${prompt}`;
   }
-  const claude = claudeStepControls(provider, 'schedule', route.routing);
+  const reasoningEffort = schedule.reasoningEffort ?? schedule.reasoning_effort;
+  const claude = claudeStepControls(provider, 'schedule', route.routing, reasoningEffort);
   const args = [...buildCliArgs(provider, prompt, {
     approvalMode: schedule.approvalMode || 'yolo',
     model: route.model,
-    reasoningEffort: schedule.reasoningEffort ?? schedule.reasoning_effort,
+    reasoningEffort,
+    stage: 'schedule',
+    controlled: Boolean(claude),
     serviceTier: schedule.serviceTier ?? schedule.service_tier,
   }), ...(claude?.args ?? [])];
 
@@ -654,11 +661,13 @@ function spawnStep(stepDef, run, runId, bounceReason) {
       prompt = `Activate skill "${skill}" first.\n\n${prompt}`;
     }
     // A remote runner has no local hook or watch: only local steps get them.
-    const claude = stepDef.type === 'execution_node' || isRemote ? null : claudeStepControls(provider, 'pipeline', route?.routing ?? null);
+    const claude = stepDef.type === 'execution_node' || isRemote ? null : claudeStepControls(provider, 'pipeline', route?.routing ?? null, reasoningEffort);
     const args = route ? [...buildCliArgs(provider, prompt, {
       approvalMode: stepDef.approvalMode || 'yolo',
       model,
       reasoningEffort,
+      stage: 'pipeline',
+      controlled: Boolean(claude),
       serviceTier,
     }), ...(claude?.args ?? [])] : [];
     if (provider === 'antigravity' && (policy || groupConfig.include_dirs?.length > 0)) {

@@ -13,8 +13,11 @@ import {
   claudeRunGuard,
   countGuardRefusals,
   decideToolUse,
+  isReadOnlyCheckCommand,
   isReadOnlyCommand,
 } from '../src/runner/claude-run-guard.js';
+import { clearWakes, requestWake } from '../src/runner/run-wakes.js';
+import { gitHistoryWrite } from '../src/runner/read-only-calls.js';
 
 const policy = builtInModelRouting();
 const admitted = () => ({
@@ -320,6 +323,195 @@ describe('orchestrate-only stages', () => {
     }), null);
   });
 
+  it('admits answer_owner only on the card the run works on, directly and through the hub call_tool', () => {
+    let guard = claudeRunGuard({
+      stage: 'orchestrate',
+      workItemId: 'card-1',
+    }, policy);
+    let decide = (tool, input) => decideToolUse({
+      tool_name: tool,
+      tool_input: input,
+    }, guard, {
+      admit: admitted,
+    });
+    let answer = {
+      action: 'answer_owner',
+      cardId: 'card-1',
+      body: 'Yes.',
+    };
+    assert.equal(decide('mcp__agent-portal__workflow_board', answer), null);
+    assert.equal(decide('mcp__agent-portal__call_tool', {
+      name: 'workflow_board',
+      arguments: answer,
+    }), null);
+    assert.match(decide('mcp__agent-portal__workflow_board', {
+      ...answer,
+      cardId: 'card-2',
+    }), /Only reading MCP tools/);
+    assert.match(decide('mcp__agent-portal__call_tool', {
+      name: 'workflow_board',
+      arguments: {
+        ...answer,
+        cardId: 'card-2',
+      },
+    }), /Only reading MCP tools/);
+    assert.match(decide('mcp__agent-portal__workflow_board', {
+      action: 'update_item',
+      cardId: 'card-1',
+      patch: {
+        status: 'done',
+      },
+    }), /Only reading MCP tools/);
+    let withoutCard = claudeRunGuard({
+      stage: 'orchestrate',
+    }, policy);
+    assert.match(decideToolUse({
+      tool_name: 'mcp__agent-portal__workflow_board',
+      tool_input: {
+        ...answer,
+      },
+    }, withoutCard, {
+      admit: admitted,
+    }), /Only reading MCP tools/);
+    let audit = claudeRunGuard({
+      stage: 'audit',
+      readOnly: true,
+      workItemId: 'card-1',
+    }, policy);
+    assert.match(decideToolUse({
+      tool_name: 'mcp__agent-portal__workflow_board',
+      tool_input: answer,
+    }, audit, {
+      admit: admitted,
+    }), /Only reading MCP tools/);
+  });
+
+  it('admits a transition of the run card only, directly and through the hub call_tool', () => {
+    let guard = claudeRunGuard({
+      stage: 'orchestrate',
+      workItemId: 'card-1',
+    }, policy);
+    let decide = (tool, input) => decideToolUse({
+      tool_name: tool,
+      tool_input: input,
+    }, guard, {
+      admit: admitted,
+    });
+    let route = {
+      action: 'transition',
+      cardId: 'card-1',
+      toColumnId: 'audit',
+    };
+    assert.equal(decide('mcp__agent-portal__workflow_board', route), null);
+    assert.equal(decide('mcp__agent-portal__call_tool', {
+      name: 'workflow_board',
+      arguments: route,
+    }), null);
+    assert.match(decide('mcp__agent-portal__workflow_board', {
+      ...route,
+      cardId: 'card-2',
+    }), /Only reading MCP tools/);
+    assert.match(decide('mcp__agent-portal__call_tool', {
+      name: 'workflow_board',
+      arguments: {
+        ...route,
+        cardId: 'card-2',
+      },
+    }), /Only reading MCP tools/);
+    assert.match(decide('mcp__agent-portal__workflow_board', {
+      ...route,
+      force: true,
+    }), /Only reading MCP tools/, 'force would start an orchestration past the active run of the card');
+  });
+
+  it('admits the planning record on the run card: roleChoice and skillSelections, directly and through the hub call_tool', () => {
+    let guard = claudeRunGuard({
+      stage: 'orchestrate',
+      workItemId: 'card-1',
+    }, policy);
+    let decide = (tool, input) => decideToolUse({
+      tool_name: tool,
+      tool_input: input,
+    }, guard, {
+      admit: admitted,
+    });
+    let skills = {
+      execute: ['frontend-design: layout review'],
+    };
+    let roleChoice = {
+      execute: {
+        agent: 'tooling-engineer',
+        reason: 'Option change in the guard.',
+      },
+    };
+    let skillOnly = {
+      action: 'update_item',
+      cardId: 'card-1',
+      patch: {
+        skillSelections: skills,
+      },
+    };
+    let skillSnake = {
+      action: 'update_item',
+      cardId: 'card-1',
+      patch: {
+        skill_selections: skills,
+      },
+    };
+    let roleAndSkill = {
+      action: 'update_item',
+      cardId: 'card-1',
+      patch: {
+        metadata: { roleChoice },
+        skillSelections: skills,
+      },
+    };
+    assert.equal(decide('mcp__agent-portal__workflow_board', skillOnly), null);
+    assert.equal(decide('mcp__agent-portal__workflow_board', skillSnake), null);
+    assert.equal(decide('mcp__agent-portal__workflow_board', roleAndSkill), null);
+    assert.equal(decide('mcp__agent-portal__call_tool', {
+      name: 'workflow_board',
+      arguments: roleAndSkill,
+    }), null);
+    assert.match(decide('mcp__agent-portal__workflow_board', {
+      ...skillOnly,
+      patch: {
+        skillSelections: skills,
+        status: 'done',
+      },
+    }), /Only reading MCP tools/);
+    assert.match(decide('mcp__agent-portal__call_tool', {
+      name: 'workflow_board',
+      arguments: {
+        ...skillOnly,
+        patch: {
+          skillSelections: skills,
+          title: 'Renamed',
+        },
+      },
+    }), /Only reading MCP tools/);
+    assert.match(decide('mcp__agent-portal__workflow_board', {
+      ...skillOnly,
+      cardId: 'card-2',
+    }), /Only reading MCP tools/);
+    assert.match(decide('mcp__agent-portal__call_tool', {
+      name: 'workflow_board',
+      arguments: {
+        ...roleAndSkill,
+        cardId: 'card-2',
+      },
+    }), /Only reading MCP tools/);
+    let withoutCard = claudeRunGuard({
+      stage: 'orchestrate',
+    }, policy);
+    assert.match(decideToolUse({
+      tool_name: 'mcp__agent-portal__workflow_board',
+      tool_input: skillOnly,
+    }, withoutCard, {
+      admit: admitted,
+    }), /Only reading MCP tools/);
+  });
+
   it('lets an orchestrator read Team Memory through the hub Google tools and refuses their writes', () => {
     let guard = claudeRunGuard({
       stage: 'orchestrate',
@@ -580,6 +772,370 @@ describe('read-only stage guard (configurable, off by default)', () => {
     ];
     for (let command of refused) {
       assert.match(decideToolUse(event('Bash', { command }), guard, { admit: admitted }) ?? '', /read-only/, command);
+    }
+  });
+
+  it('admits the Project Graph actions that only read, directly and through the hub call_tool', () => {
+    let guard = claudeRunGuard({ stage: 'audit', readOnly: true }, policy);
+    let decide = (tool_name, tool_input) => decideToolUse(event(tool_name, tool_input), guard, { admit: admitted });
+    assert.equal(decide('mcp__agent-portal__navigate', { action: 'usages', symbol: 'isReadOnlyMcpCall' }), null);
+    assert.equal(decide('mcp__agent-portal__analyze', { action: 'dead_code', path: 'src' }), null);
+    assert.equal(decide('mcp__agent-portal__jsdoc', { action: 'check_consistency', path: 'src' }), null);
+    assert.equal(decide('mcp__agent-portal__call_tool', {
+      name: 'navigate',
+      arguments: { action: 'usages', symbol: 'isReadOnlyMcpCall' },
+    }), null);
+    assert.equal(decide('mcp__agent-portal__call_tool', {
+      name: 'analyze',
+      arguments: { action: 'dead_code', path: 'src' },
+    }), null);
+    assert.equal(decide('mcp__agent-portal__call_tool', {
+      name: 'jsdoc',
+      arguments: { action: 'check_consistency', path: 'src' },
+    }), null);
+  });
+
+  it('refuses the Project Graph writes, the cache writers and unknown actions, directly and through the hub call_tool', () => {
+    let guard = claudeRunGuard({ stage: 'audit', readOnly: true }, policy);
+    let decide = (tool_name, tool_input) => decideToolUse(event(tool_name, tool_input), guard, { admit: admitted });
+    for (let [tool, input] of [
+      ['mcp__agent-portal__set_custom_rule', { ruleSet: 'custom', rule: {} }],
+      ['mcp__agent-portal__docs', { action: 'generate', path: 'src' }],
+      ['mcp__agent-portal__compact', { action: 'edit', path: 'src/a.js' }],
+      ['mcp__agent-portal__testing', { action: 'pass', testId: 'a' }],
+      ['mcp__agent-portal__filters', { action: 'set' }],
+      ['mcp__agent-portal__analyze', { action: 'full_analysis', path: 'src' }],
+      ['mcp__agent-portal__analyze', { action: 'analysis_summary', path: 'src' }],
+      ['mcp__agent-portal__navigate', { action: 'deadcode', path: 'src' }],
+      ['mcp__agent-portal__analyze', { path: 'src' }],
+      ['mcp__agent-portal__call_tool', { name: 'docs', arguments: { action: 'generate', path: 'src' } }],
+      ['mcp__agent-portal__call_tool', { name: 'analyze', arguments: { action: 'full_analysis', path: 'src' } }],
+      ['mcp__agent-portal__call_tool', { name: 'set_custom_rule', arguments: {} }],
+      ['mcp__agent-portal__call_tool', { name: 'navigate', arguments: { action: 'remove' } }],
+    ]) {
+      assert.match(decide(tool, input) ?? '', /Only reading MCP tools/, `${tool} ${JSON.stringify(input)}`);
+    }
+  });
+
+  it('admits Project Graph CLI reads by their command word and refuses writing commands that name a read in an argument', () => {
+    let guard = claudeRunGuard({ stage: 'audit', readOnly: true }, policy);
+    let bash = command => decideToolUse(event('Bash', { command }), guard, { admit: admitted });
+    assert.equal(bash('npx project-graph-mcp deadcode src'), null);
+    for (let command of [
+      'npx project-graph-mcp inject-jsdoc src/deps.js',
+      'npx project-graph-mcp strip-jsdoc src/skeleton.js',
+      'npx project-graph-mcp generate-ctx src',
+      'npx project-graph-mcp analyze src',
+      'npx project-graph-mcp set-mode src 2',
+    ]) {
+      assert.match(bash(command) ?? '', /read-only/, command);
+    }
+  });
+});
+
+describe('live wakes of a running task', () => {
+  let tmp;
+  before(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'run-wake-'));
+  });
+  after(() => fs.rmSync(tmp, {
+    recursive: true,
+    force: true,
+  }));
+
+  function hookWith(guard, event) {
+    return spawnSync(process.execPath, [guardScript], {
+      input: JSON.stringify(event),
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        [RUN_GUARD_ENV]: JSON.stringify(guard),
+        AGENT_POOL_ADMISSION: 'off',
+      },
+    });
+  }
+
+  function runningGuard(controlFile) {
+    return { ...claudeRunGuard({ stage: 'orchestrate' }, policy), controlFile };
+  }
+
+  const mainCall = () => ({
+    hook_event_name: 'PreToolUse',
+    tool_name: 'Read',
+    tool_input: { file_path: path.join(tmp, 'a.js') },
+  });
+
+  it('adds a requested wake to the next allowed call of the main agent exactly once', () => {
+    let controlFile = path.join(tmp, 'wake-once.json');
+    assert.deepEqual(requestWake(controlFile, { wakeId: 'w1', message: 'Owner reply: keep the lane.' }), { delivered: false });
+
+    let first = hookWith(runningGuard(controlFile), mainCall());
+    assert.equal(first.status, 0);
+    let output = JSON.parse(first.stdout);
+    assert.equal(output.hookSpecificOutput.hookEventName, 'PreToolUse');
+    assert.match(output.hookSpecificOutput.additionalContext, /Owner reply: keep the lane\./);
+    assert.equal(output.hookSpecificOutput.permissionDecision, undefined);
+
+    assert.equal(hookWith(runningGuard(controlFile), mainCall()).stdout, '');
+    assert.deepEqual(requestWake(controlFile, { wakeId: 'w1', message: 'Owner reply: keep the lane.' }), { delivered: true });
+    clearWakes(controlFile);
+  });
+
+  it('leaves a wake for the main agent when the sub-agent call comes first', () => {
+    let controlFile = path.join(tmp, 'wake-sub.json');
+    requestWake(controlFile, { wakeId: 'w2', message: 'Escalation: choose a lane.' });
+
+    let subCall = hookWith(runningGuard(controlFile), { ...mainCall(), agent_id: 'a3ed29118159041ea' });
+    assert.equal(subCall.stdout, '');
+    let mainOutput = JSON.parse(hookWith(runningGuard(controlFile), mainCall()).stdout);
+    assert.match(mainOutput.hookSpecificOutput.additionalContext, /Escalation: choose a lane\./);
+    clearWakes(controlFile);
+  });
+
+  it('keeps a wake undelivered while the call it would ride on is refused', () => {
+    let controlFile = path.join(tmp, 'wake-refused.json');
+    requestWake(controlFile, { wakeId: 'w3', message: 'Child blocked: which lane?' });
+
+    let refused = hookWith(runningGuard(controlFile), {
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Edit',
+      tool_input: { file_path: path.join(tmp, 'b.js') },
+    });
+    assert.equal(JSON.parse(refused.stdout).hookSpecificOutput.permissionDecision, 'deny');
+    assert.deepEqual(requestWake(controlFile, { wakeId: 'w3', message: 'Child blocked: which lane?' }), { delivered: false });
+    clearWakes(controlFile);
+  });
+
+  it('removes the wakes of a run that ended without taking them', () => {
+    let controlFile = path.join(tmp, 'wake-clear.json');
+    requestWake(controlFile, { wakeId: 'w4', message: 'Too late.' });
+    clearWakes(controlFile);
+    assert.equal(fs.readdirSync(tmp).filter(name => name.startsWith('wake-clear.wake-')).length, 0);
+  });
+});
+
+describe('read-only shell parser', () => {
+  let refusedByBoth = [
+    String.raw`echo \" > f \"`,
+    "ls # ' \nrm x",
+    'echo x > /dev/nullx',
+    'echo x >&1file',
+    'echo x >&file',
+    'echo x >|f',
+    'echo x 2>>f',
+    'cat <<EOF\nx\nEOF',
+    'cat <(rm x)',
+    'echo $(rm x)',
+    'echo "$(rm x)"',
+    'echo "`rm x`"',
+    'find . -fprint0 out',
+    'find . "-delete"',
+    'find . -exec rm {} \\;',
+    'sort -o out.txt in.txt',
+    'sort --output=out.txt in.txt',
+    'sort --out=out in',
+    'sort -ro out in',
+    'sort --compress-program=sh in',
+    'echo x | sort -ofile',
+    'uniq in out',
+    'tree -o out.txt',
+    'rg --pre cmd pattern',
+    'git diff --output=f',
+    'git log --output f',
+    'git show --output=f HEAD',
+    'git branch newref',
+    'git branch -D x',
+    'git branch -m a b',
+    'git branch --set-upstream-to=origin/x',
+    'uniq src/a*.js',
+    'uniq src/?.txt',
+    'uniq src/[ab].txt',
+    'uniq -c src/a*.js',
+    'git branch --sort x*',
+    'date -r src/*',
+    'git remote add x url',
+    'git remote set-url x url',
+    'git remote remove x',
+    'date -s "2020-01-01"',
+    'date --set=x',
+    "sed 's/a/b/w out' f",
+    "sed 'w out' f",
+    'sed e f',
+    "sed 's/a/b/e' f",
+    'sed -f script f',
+    'sed -i s/a/b/ f',
+    'file -C',
+    "sed -n '1,5p;w out' x",
+    'find . -fls out',
+    'echo x | sort -o f',
+    'node --test --test-reporter=spec --test-update-snapshots tests/a.test.js',
+    'git branch --contains HEAD newbr',
+    'file --compile x',
+    'git -c core.fsmonitor="rm -rf x" status',
+    'git --exec-path=/tmp/x log',
+    'node --test --test-reporter-destination=out.txt tests/a.test.js',
+    'node --test --test-reporter-destination out.txt tests/a.test.js',
+    'node --test --test-update-snapshots tests/a.test.js',
+    'node --import data:text/javascript,x --test tests/a.test.js',
+    'node --import ../x.js --test tests/a.test.js',
+    'node --import /abs/x.js --test tests/a.test.js',
+    'node --import ./a.js tests/a.test.js',
+    'npm --prefix ../other test',
+    'npm --prefix /abs test',
+    'node scripts/other.js',
+    'node scripts/fail-at-base.js tests/a.test.js',
+    'node scripts/fail-at-base.js --base -x tests/a.test.js',
+    'node scripts/fail-at-base.js --base x ../a.test.js',
+    'node scripts/fail-at-base.js --base x /etc/a.test.js',
+    'node scripts/fail-at-base.js --base x',
+    'sort -oout.txt in',
+    'sort -ro out in',
+    'sort -T dir in',
+    'sort {-o,out} in',
+    'sort ${x:--oout} in',
+    'sort $x in',
+    'git diff $x',
+    'git show "$x"',
+    'date -s2020-01-01',
+    'date -s@0',
+    'date 010100002027',
+    'date -u 010100002027',
+    'tree -oout.txt',
+    'tree -RH src',
+    'rg {--pre=rm,x} .',
+    'sed {-i,s/a/b/} f',
+    'echo {a..b}',
+    'git branch --abbrev newb',
+    'git grep -O vim x',
+    'git grep -nO vim x',
+    'git grep --open-files-in-pager=vim x',
+    'npm test -- --test-reporter-destination=out.txt',
+    'npm --prefix packages/x run check:types -- --out x',
+    'npx eslint --cache src',
+    'npx eslint --cache-location x src',
+    'echo \'touch x\' | sed -ee -',
+    'echo \'touch x\' | sed -e e -',
+    'echo a | uniq - out',
+    'uniq -- -a out',
+    String.raw`sort {\},-o/tmp/x} in`,
+    'sort {x{}y,-o/tmp/x} in',
+    'sort {"}",-o/tmp/x} in',
+    'sort {"a b",-o/tmp/x} in',
+    'git branch "1">/dev/null',
+    'uniq a "1">/dev/null',
+    'node --test --test-reporter=data:text/javascript,x tests/a.test.js',
+    'node --test --test-reporter data:text/javascript,x tests/a.test.js',
+    'node --test --test-reporter=/tmp/reporter.js tests/a.test.js',
+    'node --test /tmp/x.test.js',
+    'npm test -- --import=data:text/javascript,x',
+    'npm test -- --test-reporter=data:text/javascript,x',
+    'npm run test:unit -- --require ./x.js',
+    String.raw`npm test '--node-options=--import=data:text/javascript,import("node:fs")'`,
+    'npm test --script-shell=./x',
+    'npm test --prefix=/abs',
+    'npm run test:unit --node-options=x',
+    'npm run lint -- --fix',
+    'npm test -- --env-file=x',
+    'npm test -- --test-update-snapshots',
+    "npm --prefix packages/x test '--node-options=x'",
+    'pnpm test --script-shell=./x',
+    'yarn test --node-options=x',
+  ];
+  let allowed = [
+    String.raw`echo \" hi`,
+    'ls # hi',
+    'echo x > /dev/null',
+    'echo x 2> /dev/null',
+    'echo x 2>&1',
+    'echo x >&2',
+    'cat f 2>/dev/null',
+    String.raw`grep "\$(" f`,
+    String.raw`grep -n "\`x\`" f`,
+    "grep -n '`x`' f",
+    'grep -A 3 "\\`x\\`" f',
+    "grep -B2 -C1 '$(' f",
+    'sed -n 1,40p src/a.js',
+    "sed -n '/some/p' f",
+    "sed -n '$p' f",
+    'sort -rn in',
+    'uniq -f 1 in',
+    'tree -L 2 src',
+    'rg -o pattern',
+    'git branch --list "feat*"',
+    'git branch -a',
+    'git branch --show-current',
+    'uniq -c src/a.txt',
+    'cat x | uniq -c',
+    "uniq 'src/a*.js'",
+    String.raw`uniq src/a\*.js`,
+    'git branch --list "feat/*"',
+    'ls src/*.js',
+    'grep x src/*.js',
+    'node --test tests/*.test.js',
+    'git remote -v',
+    'git remote show origin',
+    'git diff --stat',
+    'git log --oneline -5',
+    'date +%Y',
+    'file -b x',
+    'date -Iseconds',
+    'date -u +%Y-%m-%d',
+    'date -v+1d +%F',
+    'git show stash@{0}',
+    'git show HEAD@{1}',
+    'git log stash@{0}..HEAD',
+    'sed -n -e 1p src/a.js',
+    'uniq -s 1 in',
+    'node --test --test-reporter spec tests/a.test.js',
+    'node --test --test-reporter=junit tests/a.test.js',
+    'git grep -e -O x',
+    'cat "$HOME/f"',
+    'echo $HOME',
+    'node --import ./tests/_ledger-setup.js --test tests/a.test.js',
+    'node --import ./a.js --import ./b.js --test --test-reporter=spec tests/a.test.js',
+    'node --test --test-reporter-destination=stdout tests/a.test.js',
+    'npm --prefix packages/agent-pool-mcp test',
+    'npm --prefix packages/x run check:types',
+    'node scripts/fail-at-base.js --base a960438 tests/claude-run-guard.test.js',
+    'node packages/agent-pool-mcp/scripts/fail-at-base.js --base HEAD~1 packages/agent-pool-mcp/tests/a.test.js',
+    'npm test',
+    'npm run lint',
+    'npm run test:unit -- --grep x',
+    'npm test -- --grep=x --test-name-pattern "a b"',
+    'npm run test:unit -- --test-concurrency=1 --test-timeout 5000 --test-only',
+  ];
+  let readOnlyOnly = [
+    'node --import ./tests/_ledger-setup.js --test tests/a.test.js',
+    'npm --prefix packages/x test',
+    'node --test --test-reporter-destination=stdout tests/a.test.js',
+    'node scripts/fail-at-base.js --base a960438 tests/claude-run-guard.test.js',
+    'node packages/agent-pool-mcp/scripts/fail-at-base.js --base HEAD~1 packages/agent-pool-mcp/tests/a.test.js',
+  ];
+
+  it('refuses writes hidden by escapes, comments, redirections, substitutions and flags', () => {
+    for (let command of refusedByBoth) {
+      assert.equal(isReadOnlyCheckCommand(command), false, command);
+      assert.equal(isReadOnlyCommand(command), false, command);
+    }
+  });
+
+  it('allows escaped or single-quoted backticks and $( in grep patterns, comments and harmless redirections', () => {
+    for (let command of allowed) {
+      assert.equal(isReadOnlyCheckCommand(command), true, command);
+    }
+  });
+
+  it('names a git history write that a parameter expansion can hide in the subcommand', () => {
+    for (let command of ['git ${x}commit -m a', 'git "$x" commit', 'git $sub push', 'git commit -m a']) {
+      assert.notEqual(gitHistoryWrite(command), null, command);
+    }
+    assert.equal(gitHistoryWrite('git status'), null);
+  });
+
+  it('allows the check forms only for checks, not for the orchestrate read-only commands', () => {
+    for (let command of readOnlyOnly) {
+      assert.equal(isReadOnlyCheckCommand(command), true, command);
+      assert.equal(isReadOnlyCommand(command), false, command);
     }
   });
 });

@@ -122,7 +122,7 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     assert.deepEqual(result.toolCalls, [{ name: 'shell', args: { command: 'pwd' } }]);
 
     let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
-    assert.deepEqual(args.slice(0, 6), ['-a', 'never', 'exec', '--json', '-s', 'danger-full-access']);
+    assert.deepEqual(args.slice(0, 7), ['-a', 'never', 'exec', '--json', '--skip-git-repo-check', '-s', 'danger-full-access']);
     assert.match(args.at(-1), /hello$/);
   });
 
@@ -314,7 +314,7 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
 
     args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
     assert.equal(args[args.indexOf('-s') + 1], 'workspace-write');
-    assert.deepEqual(args.slice(0, 6), ['-a', 'never', 'exec', '--json', '-s', 'workspace-write']);
+    assert.deepEqual(args.slice(0, 7), ['-a', 'never', 'exec', '--json', '--skip-git-repo-check', '-s', 'workspace-write']);
   });
 
   it('uses codex exec resume when sessionId is provided', async () => {
@@ -325,7 +325,7 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     await runCodexStreaming({ prompt: 'continue', cwd: tmpDir, sessionId: 'thread-test', timeout: 5 });
 
     let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
-    assert.deepEqual(args.slice(0, 6), ['-a', 'never', 'exec', 'resume', '--json', 'thread-test']);
+    assert.deepEqual(args.slice(0, 7), ['-a', 'never', 'exec', 'resume', '--json', '--skip-git-repo-check', 'thread-test']);
     assert.match(args.at(-1), /continue$/);
   });
 
@@ -337,6 +337,7 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
     let result = await runCodexStreaming({
       prompt: 'continue',
+      fallbackPrompt: 'FULL-BRIEF',
       cwd: tmpDir,
       sessionId: 'stale-thread',
       timeout: 5,
@@ -347,9 +348,9 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     assert.equal(result.response, 'Codex response');
 
     let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
-    assert.deepEqual(args.slice(0, 6), ['-a', 'never', 'exec', '--json', '-s', 'danger-full-access']);
+    assert.deepEqual(args.slice(0, 7), ['-a', 'never', 'exec', '--json', '--skip-git-repo-check', '-s', 'danger-full-access']);
     assert.equal(args.includes('stale-thread'), false);
-    assert.match(args.at(-1), /continue$/);
+    assert.equal(args.at(-1), 'FULL-BRIEF', 'the fresh thread receives the fallback brief');
   });
 
   it('surfaces non-zero exit code and stderr from CLI when invalid/unknown settings are rejected by Codex CLI', async () => {
@@ -383,5 +384,23 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
 
     assert.equal(result.stopped?.reason, 'inactivity');
     assert.equal(result.stopped?.limitSeconds, 1);
+  });
+
+  it('reports the thread id of a new run on its task as the stream names it, and a resumed id at launch', async () => {
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    let { createTask, removeTask, setNotifyCallback } = await import('../src/tools/results.js');
+    let taskId = '1d7f4e29-6c3a-4b8e-9f2d-5a0c1b2e3d4f';
+    let notified = [];
+    setNotifyCallback((id, type, data) => {
+      if (id === taskId && type === 'session') notified.push(data.sessionId);
+    });
+    createTask(taskId, 'hello', null, 'yolo', tmpDir, 'impl', null, null, null, null, null, {});
+    try {
+      await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5, taskId });
+    } finally {
+      setNotifyCallback(null);
+      removeTask(taskId);
+    }
+    assert.deepEqual(notified, ['thread-test']);
   });
 });

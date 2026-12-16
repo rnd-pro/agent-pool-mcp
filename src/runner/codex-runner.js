@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
 import { killGroup, trackChild, untrackChild } from './process-manager.js';
-import { setTaskPid, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
+import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { codexRunControls } from './codex-run-guard.js';
+import { startFreshSessionOnMissing } from './missing-session.js';
 import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import { createProviderRuntimeEnv } from './provider-config.js';
 import { resolvePortalUrl } from './url-resolver.js';
@@ -127,7 +128,31 @@ function isMissingRolloutError(errors) {
   return errors.some(error => /thread\/resume failed: no rollout found|no rollout found for thread id/i.test(String(error)));
 }
 
-export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, serviceTier, approvalMode, timeout, sessionId, taskId, chat_id, taskSecret, teamInstructions = null, runContext = null, resumeFallbackAttempted = false, hardTimeoutSeconds = null, runGuard = null }) {
+/**
+ * Runs one Codex turn as a child process. A resumed thread with no rollout restarts once in a fresh thread,
+ * sending `fallbackPrompt` when the caller gives one.
+ *
+ * @param {object} options
+ * @param {string} options.prompt the task text sent to the fresh thread when no fallbackPrompt is given
+ * @param {string|null} [options.fallbackPrompt] the brief a fresh thread receives after a missing rollout
+ * @param {string} options.cwd
+ * @param {string|null} [options.model]
+ * @param {string|null} [options.reasoningEffort]
+ * @param {string|null} [options.serviceTier]
+ * @param {string|null} [options.approvalMode]
+ * @param {number|null} [options.timeout]
+ * @param {string|null} [options.sessionId] the thread to resume, null for a fresh run
+ * @param {string|null} [options.taskId]
+ * @param {string|null} [options.chat_id]
+ * @param {string|null} [options.taskSecret]
+ * @param {string|null} [options.teamInstructions]
+ * @param {object|null} [options.runContext]
+ * @param {boolean} [options.resumeFallbackAttempted] true when this run is already the fresh retry
+ * @param {number|null} [options.hardTimeoutSeconds]
+ * @param {object|null} [options.runGuard]
+ * @returns {Promise<object>} the run result
+ */
+export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, reasoningEffort, serviceTier, approvalMode, timeout, sessionId, taskId, chat_id, taskSecret, teamInstructions = null, runContext = null, resumeFallbackAttempted = false, hardTimeoutSeconds = null, runGuard = null }) {
   return new Promise((resolve, reject) => {
     let normalizedReasoningEffort;
     let normalizedServiceTier;
@@ -212,6 +237,7 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
 
     trackChild(child.pid, taskId ?? 'streaming', 'codex-local');
     if (taskId) setTaskPid(taskId, child.pid);
+    if (taskId && sessionId) setTaskSessionId(taskId, sessionId);
 
     let events = [];
     let stderrData = '';
@@ -332,6 +358,7 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
         try {
           let parsed = JSON.parse(trimmed);
           events.push(parsed);
+          if (taskId && parsed.type === 'thread.started' && parsed.thread_id) setTaskSessionId(taskId, parsed.thread_id);
           if (isBootstrapProgressEvent(parsed)) stopBootstrapWatchdog();
 
           if (taskId) {
@@ -383,17 +410,16 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
         ...runLimitRecord(watchdog),
       };
 
-      if (!resolved && sessionId && !resumeFallbackAttempted && result.exitCode !== 0 && isMissingRolloutError(result.errors)) {
+      if (!resolved && startFreshSessionOnMissing({
+        taskId,
+        sessionId,
+        resumeFallbackAttempted,
+        missing: result.exitCode !== 0 && isMissingRolloutError(result.errors),
+        notice: '[RECOVER] Codex resume session was missing; retrying in a fresh Codex thread.',
+      })) {
         resolved = true;
-        if (taskId) {
-          pushTaskEvent(taskId, {
-            type: 'message',
-            role: 'system',
-            content: '[RECOVER] Codex resume session was missing; retrying in a fresh Codex thread.',
-          });
-        }
         runCodexStreaming({
-          prompt,
+          prompt: fallbackPrompt ?? prompt,
           cwd,
           model,
           reasoningEffort,

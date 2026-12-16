@@ -179,6 +179,25 @@ for (const event of events) console.log(JSON.stringify(event));
     assert.equal(args.includes('--resume'), false);
   });
 
+  it('reports the preset session id of a new run on its task while the run is alive', async () => {
+    let { runClaudeStreaming } = await import('../src/runner/claude-runner.js');
+    let { createTask, removeTask, setNotifyCallback } = await import('../src/tools/results.js');
+    let taskId = '6b1d9c2e-4a7f-4e8b-9c3d-2f1e0a9b8c7d';
+    let notified = [];
+    setNotifyCallback((id, type, data) => {
+      if (id === taskId && type === 'session') notified.push(data);
+    });
+    createTask(taskId, 'hello', null, 'yolo', tmpDir, 'impl', null, null, null, null, null, {});
+    try {
+      await runClaudeStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5, taskId });
+    } finally {
+      setNotifyCallback(null);
+      removeTask(taskId);
+    }
+    assert.equal(notified[0].sessionId, taskId, 'the preset id is reported at launch');
+    assert.equal(notified[0].meta.sessionId, taskId);
+  });
+
   it('uses the Team Memory instructions and the run context of every invocation, a resume included, instead of the local file', async () => {
     let argsFile = path.join(tmpDir, 'args.json');
     process.env.CLAUDE_RUNNER_ARGS_FILE = argsFile;
@@ -416,5 +435,105 @@ for (const event of events) console.log(JSON.stringify(event));
     } finally {
       delete process.env.CLAUDE_RUNNER_PID_FILE;
     }
+  });
+
+  it('reports a resumed session id on its task at launch, before the stream names it', async () => {
+    process.env.CLAUDE_RUNNER_EVENTS = JSON.stringify({
+      first: [],
+      resumed: [{ type: 'result', result: 'resumed answer', is_error: false, num_turns: 1 }],
+    });
+    let { runClaudeStreaming } = await import('../src/runner/claude-runner.js');
+    let { createTask, removeTask, setNotifyCallback } = await import('../src/tools/results.js');
+    let taskId = '9c3e7b41-2d5a-4f6e-8b1c-3a2f1e0d9c8b';
+    let notified = [];
+    setNotifyCallback((id, type, data) => {
+      if (id === taskId && type === 'session') notified.push(data.sessionId);
+    });
+    createTask(taskId, 'hello', null, 'yolo', tmpDir, 'impl', null, null, null, null, null, {});
+    try {
+      await runClaudeStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5, sessionId: 'recorded-session-1', taskId });
+    } finally {
+      setNotifyCallback(null);
+      removeTask(taskId);
+    }
+    assert.deepEqual(notified, ['recorded-session-1']);
+  });
+
+  it('starts a fresh session when the resumed session has no transcript, and records why', async () => {
+    let argsFile = path.join(tmpDir, 'args-fallback.json');
+    process.env.CLAUDE_RUNNER_ARGS_FILE = argsFile;
+    process.env.CLAUDE_RUNNER_EVENTS = JSON.stringify({
+      first: [
+        { type: 'system', subtype: 'init', session_id: 'fresh-session-1' },
+        { type: 'result', result: 'fresh answer', is_error: false, num_turns: 1 },
+      ],
+      resumed: [{
+        type: 'result',
+        subtype: 'error_during_execution',
+        is_error: true,
+        session_id: 'missing-session-1',
+        errors: ['No conversation found with session ID: missing-session-1'],
+        startup_failure_reason: 'resume_target_not_found',
+      }],
+    });
+    let { runClaudeStreaming } = await import('../src/runner/claude-runner.js');
+    let { createTask, removeTask, setNotifyCallback } = await import('../src/tools/results.js');
+    let taskId = '5e8a2c17-9b4d-4f3e-a6c0-7d1b2e3f4a5c';
+    let notified = [];
+    let recoveries = [];
+    setNotifyCallback((id, type, data) => {
+      if (id !== taskId) return;
+      if (type === 'session') notified.push(data.sessionId);
+      if (type === 'event' && String(data.content ?? '').startsWith('[RECOVER]')) recoveries.push(data.content);
+    });
+    createTask(taskId, 'hello', null, 'yolo', tmpDir, 'impl', null, null, null, null, null, {});
+    let result;
+    try {
+      result = await runClaudeStreaming({ prompt: 'hello', fallbackPrompt: 'FULL-BRIEF', cwd: tmpDir, timeout: 5, sessionId: 'missing-session-1', taskId });
+    } finally {
+      setNotifyCallback(null);
+      removeTask(taskId);
+    }
+    let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
+    assert.equal(args.includes('--resume'), false, 'the fallback run does not resume the missing session');
+    assert.equal(args.includes('FULL-BRIEF'), true, 'the fresh session receives the fallback brief');
+    assert.equal(args.includes('hello'), false, 'the fresh session does not receive the plain prompt');
+    let presetId = args[args.indexOf('--session-id') + 1];
+    assert.notEqual(presetId, 'missing-session-1', 'the fresh session starts under a new id');
+    assert.equal(result.response, 'fresh answer');
+    assert.equal(result.sessionId, 'fresh-session-1');
+    assert.deepEqual(notified, ['missing-session-1', presetId, 'fresh-session-1'], 'the fresh session reports its new id at launch, then the id the stream names');
+    assert.equal(recoveries.length, 1);
+    assert.match(recoveries[0], /missing-session-1 has no transcript/);
+  });
+
+  it('keeps a pending wake for the fresh session that replaces a missing one, and clears it when that run ends', async () => {
+    process.env.CLAUDE_RUNNER_EVENTS = JSON.stringify({
+      first: [{ type: 'result', result: 'fresh answer', is_error: false, num_turns: 1 }],
+      resumed: [{ type: 'result', is_error: true, startup_failure_reason: 'resume_target_not_found' }],
+    });
+    let { runClaudeStreaming } = await import('../src/runner/claude-runner.js');
+    let { createTask, removeTask, setNotifyCallback } = await import('../src/tools/results.js');
+    let { runControlFile } = await import('../src/runner/run-controls.js');
+    let { requestWake } = await import('../src/runner/run-wakes.js');
+    let taskId = '7b1d9e24-3c6a-4a8f-9e2b-5f0c1d2a3b4c';
+    let controlFile = runControlFile(taskId);
+    let wakeFile = path.join(path.dirname(controlFile), `${taskId}.wake-w1.json`);
+    let pendingAtRetry = null;
+    setNotifyCallback((id, type, data) => {
+      if (id === taskId && type === 'event' && String(data.content ?? '').startsWith('[RECOVER]')) {
+        pendingAtRetry = fs.existsSync(wakeFile);
+      }
+    });
+    createTask(taskId, 'hello', null, 'yolo', tmpDir, 'impl', null, null, null, null, null, {});
+    requestWake(controlFile, { wakeId: 'w1', message: 'Owner reply.' });
+    try {
+      await runClaudeStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5, sessionId: 'missing-session-2', taskId });
+    } finally {
+      setNotifyCallback(null);
+      removeTask(taskId);
+    }
+    assert.equal(pendingAtRetry, true);
+    assert.equal(fs.existsSync(wakeFile), false);
   });
 });

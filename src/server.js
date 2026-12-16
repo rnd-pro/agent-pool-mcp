@@ -25,6 +25,7 @@ import { VALID_PROVIDERS, isValidProvider, unknownProviderMessage } from './runn
 import { defaultProvider, isProviderEnabled, resolveProvider } from './runner/provider-policy.js';
 import { resolveExecutionRoute, routeRefusalResult } from './runner/execution-route.js';
 import { readModelRouting } from './runner/model-routing.js';
+import { CLAUDE_REASONING_EFFORTS, boundedEffort } from './runner/reasoning-effort.js';
 import { checkAttemptRoute, preflightAttempt } from './runner/launch-preflight.js';
 import { claudeRunGuard } from './runner/claude-run-guard.js';
 import { accessOfTaskScope, taskScopeOf } from './runner/agent-access.js';
@@ -33,7 +34,8 @@ import { unguardedWorkerRefusal } from './runner/worker-guard.js';
 import { getSlotLedger } from './runner/slot-ledger.js';
 import { getTaskSecretStore } from './runner/task-secret-store.js';
 import { createTask, completeTask, failTask, formatTaskResult, getActiveTasks, getTask, listTaskState, cancelTask, finishTask, setNotifyCallback, pushTaskEvent, countStartedTasks } from './tools/results.js';
-import { releaseSuspend, requestSuspend } from './runner/run-controls.js';
+import { releaseSuspend, requestSuspend, runControlFile } from './runner/run-controls.js';
+import { requestWake } from './runner/run-wakes.js';
 import { admissionRefusalResult } from './runner/host-admission.js';
 import { admitAgent, adoptOrphanWaiters, admissionQueueSnapshot, releaseAgent, removeWaiterSpec, withdrawWaiter, writeWaiterSpec } from './runner/admission-queue.js';
 import { startWhenAdmitted } from './tools/task-admission.js';
@@ -413,7 +415,7 @@ function isUnknownOpenCodeModel(provider, effectiveModel, knownIds) {
 }
 
 const PROVIDER_REASONING_EFFORTS = {
-  claude: new Set(['low', 'medium', 'high', 'xhigh', 'max']),
+  claude: new Set(CLAUDE_REASONING_EFFORTS),
 };
 const APPROVAL_MODES = new Set(['yolo', 'auto_edit', 'plan']);
 
@@ -708,6 +710,7 @@ export function createServer() {
       handleCancelTask,
       handleFinishTask,
       handleSuspendTask,
+      handleWakeTask,
       handleReleaseSlot,
       handleListTasks,
       handleGetBoardState,
@@ -779,6 +782,23 @@ function handleSuspendTask(args = {}) {
   const running = status === 'running' || status === 'queued';
   if (running) requestSuspend(taskId, typeof args.reason === 'string' ? args.reason : null);
   return { content: [{ type: 'text', text: JSON.stringify({ ok: true, taskId, requested: running, status }) }] };
+}
+
+// A Portal wake: the message reaches the running task's main agent at its next tool call (run-wakes.js).
+function handleWakeTask(args = {}) {
+  const taskId = args.task_id;
+  if (!isNonEmptyString(taskId)) {
+    return { content: [{ type: 'text', text: '❌ Missing required `task_id` argument for wake_task.' }], isError: true };
+  }
+  if (!isNonEmptyString(args.wake_id) || !isNonEmptyString(args.message)) {
+    return { content: [{ type: 'text', text: '❌ Missing required `wake_id` or `message` argument for wake_task.' }], isError: true };
+  }
+  const status = getTask(taskId)?.status ?? null;
+  if (status !== 'running') {
+    return { content: [{ type: 'text', text: JSON.stringify({ ok: true, taskId, requested: false, delivered: false, status }) }] };
+  }
+  const { delivered } = requestWake(runControlFile(taskId), { wakeId: args.wake_id, message: args.message });
+  return { content: [{ type: 'text', text: JSON.stringify({ ok: true, taskId, requested: true, delivered, status }) }] };
 }
 
 async function handleReleaseSlot(args = {}) {
@@ -1122,14 +1142,11 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     }
   }
 
-  prompt = buildDelegatePrompt({
-    resolvedMode,
-    modeNotice,
-    scopeNotice,
-    resolvedContextPackage,
-    agentContext,
-    prompt,
-  });
+  const delegatePromptParts = { resolvedMode, modeNotice, scopeNotice, resolvedContextPackage, agentContext };
+  prompt = buildDelegatePrompt({ ...delegatePromptParts, prompt });
+  const fallbackPrompt = isNonEmptyString(args.fallback_prompt)
+    ? buildDelegatePrompt({ ...delegatePromptParts, prompt: args.fallback_prompt })
+    : null;
 
   const provider = primaryRoute.provider;
 
@@ -1191,8 +1208,15 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     workItemId: accessScope?.workItemId ?? null,
     commitDecisionCardId: accessScope?.commitDecisionCardId ?? null,
   });
+  // The standing effort of the stage caps the requested one; the record says what the run gets.
+  const standing = primaryRoute.provider === 'claude' ? runGuard.effort ?? null : null;
+  const effort = boundedEffort(primaryRoute.reasoningEffort, standing);
   const routingRecord = {
     ...primaryRoute.routing,
+    ...(standing ? {
+      reasoningEffort: effort.effort,
+      ...(effort.lowered ? { requestedReasoningEffort: primaryRoute.reasoningEffort } : {}),
+    } : {}),
     // How the provider is paid for (modelRouting.auth): subscription usage is reported apart from the
     // API-equivalent cost.
     billing: readModelRouting().auth?.[primaryRoute.provider]?.mode === 'subscription' ? 'subscription' : 'api',
@@ -1204,6 +1228,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   };
   const taskOpts = {
     prompt,
+    fallbackPrompt,
     cwd,
     taskSecret,
     teamInstructions: isNonEmptyString(args.team_instructions) ? args.team_instructions : null,
@@ -1265,7 +1290,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       model: taskOpts.model ?? null,
       routing: routingRecord,
       accessScope,
-      reasoningEffort: taskOpts.reasoningEffort ?? null,
+      reasoningEffort: standing ? effort.effort : taskOpts.reasoningEffort ?? null,
       serviceTier: taskOpts.serviceTier ?? null,
       runner: args.runner ?? null,
       skill: args.skill ?? null,
@@ -1310,13 +1335,15 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
         result = makeProviderFailureResult(`provider ${profile.provider} cooling down after a rate limit until ${new Date(cooling.until).toISOString()}`);
       } else {
         let runFn = selectStreamingRunner(profile.provider, taskId);
+        let switchedProvider = index > 0 && profile.provider !== provider;
         let attemptOpts = {
           ...taskOpts,
+          prompt: switchedProvider ? (taskOpts.fallbackPrompt ?? taskOpts.prompt) : taskOpts.prompt,
           model: profile.model,
           reasoningEffort: profile.reasoningEffort,
           serviceTier: profile.serviceTier,
           allowedTools: mergeStringLists(args.allowedTools, args.allowed_tools, profile.allowedTools, taskOpts.allowedTools),
-          sessionId: index > 0 && profile.provider !== provider ? undefined : taskOpts.sessionId,
+          sessionId: switchedProvider ? undefined : taskOpts.sessionId,
           // The first attempt's native session id is the task id; a retry needs a fresh one.
           newSessionId: index === 0 ? taskId : randomUUID(),
           // The live model check judges every reported model against this attempt's route.

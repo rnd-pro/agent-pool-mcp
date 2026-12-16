@@ -19,7 +19,8 @@
  * execute: the file-writing tools are removed from the run (`--disallowedTools`) and the same PreToolUse
  * hook refuses them, any shell command that is not read-only, and any MCP tool that is not a read (the
  * Portal hub's `call_tool` is judged by the tool it calls), also inside native sub-agents. The workflow
- * board's decompose action stays open: it is the delegation path. A hook that cannot read its event or
+ * board's decompose action stays open: it is the delegation path, and the run may record its planning and
+ * answer the owner on its own card, and move that card through `transition`. A hook that cannot read its event or
  * the run's guard refuses the call.
  *
  * The orchestrator's commit decision (`commit_review`, `commit_card`) is allowed on its waiting card only, and
@@ -50,6 +51,10 @@
  * so the run's heavy work queues for host capacity. It sees only the command text (and the Monitor tool's
  * command with the Bash matcher), never what a script starts inside itself.
  *
+ * Reasoning effort (`reasoningEffort` of the routing policy): the stage's standing effort caps what the launch
+ * asks for, is passed as `--effort`, and is set as `CLAUDE_CODE_EFFORT_LEVEL`, which Claude Code puts above the
+ * flag, the profile's settings and the `effort` of a native sub-agent or skill definition.
+ *
  * Disabled models (`disabledModels` of the routing policy): the run's `--settings` lists the models it may
  * use (`availableModels`, enforced for the default model too) with no fallback chain, so Claude Code cannot
  * reach a disabled model through the profile's default, fallback or a sub-agent override.
@@ -65,13 +70,15 @@ import fs from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { accessEnv, deniedIdIn, googleShellRefusal, readAgentAccess } from './agent-access.js';
 import { exactModel, modelTierOf, readModelRouting } from './model-routing.js';
+import { boundedEffort, standingEffort } from './reasoning-effort.js';
 import { isModelDisabled } from './model-restrictions.js';
 import { evaluateHostAdmission } from './host-admission.js';
-import { gitHistoryWrite, isCommitDecisionCall, isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall, isRoleChoiceCall } from './read-only-calls.js';
+import { gitHistoryWrite, isCommitDecisionCall, isOwnCardTransitionCall, isOwnerAnswerCall, isPlanningRecordCall, isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall } from './read-only-calls.js';
 import { claimSubagentSlot, managedChildReason, MANAGED_CHILD_HINT, routeSubagentCall } from './subagent-routing.js';
 import { consultationBuiltInTools, decideConsultationTool } from './consultation-guard.js';
 import { operationGuardRefusal } from '../operations/command-classes.js';
 import { readPortalConfig } from '../runtime/paths.js';
+import { takeWakes } from './run-wakes.js';
 
 export { isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall };
 
@@ -114,6 +121,7 @@ export const SUSPEND_REACHED_SUFFIX = '.reached';
  * @property {boolean} orchestrateOnly
  * @property {boolean} workerRun a workflow worker (execute or audit stage, or a run on a card): its shell may not write git history
  * @property {string[]|null} [availableModels] the only Claude models the run may use (disabledModels set)
+ * @property {string} [effort] the stage's standing reasoning effort, when the policy sets one
  * @property {boolean} [readOnly] edit tools, MCP writes and writing shell commands refused; reads and checks run
  * @property {SubagentPolicy|null} subagents null when the provider has no model for the sub-agent tier
  * @property {import('./agent-access.js').AgentAccess} [access] Google access outside the Portal hub
@@ -171,8 +179,10 @@ export function claudeRunGuard({
   let native = policy.nativeSubagents;
   let model = policy.models[provider]?.[native.tier] ?? null;
   let orchestrateOnly = Boolean(stage) && policy.orchestrateOnlyStages.includes(stage);
+  let effort = standingEffort(policy, stage);
   return {
     stage,
+    ...(effort ? { effort } : {}),
     availableModels: provider === 'claude' ? claudeAvailableModels(policy) : null,
     orchestrateOnly,
     workerRun: Boolean(workItemId) || WORKER_STAGES.includes(stage),
@@ -256,9 +266,15 @@ export function hookMatchers(guard, controlFile = null) {
  * @param {string} [options.hookCommand]
  * @param {string|null} [options.slotDir] directory the hook claims the run's sub-agent slots in
  * @param {string|null} [options.controlFile] the run's suspension file: the hook then sees every tool call
+ * @param {string|null} [options.effort] the reasoning effort the launch asks for, capped by the guard's
  * @returns {{env: Record<string, string|undefined>, args: string[]}}
  */
-export function claudeRunControls(guard, { hookCommand = runGuardHookCommand(), slotDir = null, controlFile = null } = {}) {
+export function claudeRunControls(guard, {
+  hookCommand = runGuardHookCommand(),
+  slotDir = null,
+  controlFile = null,
+  effort: requestedEffort = null,
+} = {}) {
   let env = {
     ...accessEnv(guard.access, slotDir),
     [RUN_GUARD_ENV]: JSON.stringify({
@@ -275,6 +291,9 @@ export function claudeRunControls(guard, { hookCommand = runGuardHookCommand(), 
   }
   let matchers = hookMatchers(guard, controlFile);
   let args = [];
+  let { effort } = boundedEffort(requestedEffort, guard.effort);
+  if (effort) args.push('--effort', effort);
+  if (guard.effort) env.CLAUDE_CODE_EFFORT_LEVEL = effort;
   let settings = {};
   if (guard.availableModels?.length) {
     settings.availableModels = guard.availableModels;
@@ -342,7 +361,9 @@ export function decideToolUse(event, guard, { admit = () => evaluateHostAdmissio
     return `${orchestrateOnly} Only read-only shell commands run here. ${redirect}`;
   }
   if (tool.startsWith('mcp__') && !isReadOnlyMcpCall(tool, event?.tool_input)
-    && !isRoleChoiceCall(tool, event?.tool_input, guard.workItemId)
+    && !isPlanningRecordCall(tool, event?.tool_input, guard.workItemId)
+    && !isOwnerAnswerCall(tool, event?.tool_input, guard.workItemId)
+    && !isOwnCardTransitionCall(tool, event?.tool_input, guard.workItemId)
     && !isCommitDecisionCall(tool, event?.tool_input, guard.commitDecisionCardId)) {
     return `${orchestrateOnly} Only reading MCP tools run here. ${redirect}`;
   }
@@ -477,7 +498,27 @@ export function hookResponse(input, guardJson) {
   let suspended = suspendOutput(guard);
   if (suspended) return suspended;
   let reason = decideToolUse(event, guard);
-  return reason ? denyOutput(reason) : null;
+  return reason ? denyOutput(reason) : wakeOutput(event, guard);
+}
+
+/**
+ * The pending Portal wakes of a task, added to the context of the main agent's allowed tool call. A sub-agent
+ * call (it carries `agent_id`) never takes a wake: the wake is for the orchestrating session.
+ *
+ * @param {object} event PreToolUse event
+ * @param {RunGuard} guard
+ * @returns {object|null}
+ */
+export function wakeOutput(event, guard) {
+  if (event.agent_id) return null;
+  let messages = takeWakes(guard.controlFile);
+  if (!messages.length) return null;
+  return {
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      additionalContext: `Message from the Portal while you work:\n\n${messages.join('\n\n')}`,
+    },
+  };
 }
 
 /**

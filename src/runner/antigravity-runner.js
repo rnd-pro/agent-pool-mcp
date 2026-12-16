@@ -2,12 +2,14 @@ import { spawn } from 'node:child_process';
 import { trackChild, killGroup, untrackChild } from './process-manager.js';
 import { getRunner, loadConfig, withRouteHardLimit } from './config.js';
 import { buildSshSpawn, parseRemotePid } from './ssh.js';
-import { setTaskPid, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
+import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
 import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import { createAntigravityEnv, cleanupTmpConfig, createProviderRuntimeEnv } from './provider-config.js';
 import { resolvePortalUrl } from './url-resolver.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { withTeamInstructions } from './team-instructions.js';
+import { startFreshSessionOnMissing } from './missing-session.js';
+import { createAntigravityStreamNormalizer } from './antigravity-stream.js';
 
 const ANTIGRAVITY_BINARY = 'agy';
 const DEFAULT_APPROVAL_MODE = 'yolo';
@@ -70,19 +72,13 @@ function parseJsonEvent(line) {
   }
 }
 
-function extractResponse(events, plainText) {
-  let resultEvent = events.find((e) => e.event === 'result' || e.type === 'result');
-  let resultResponse = resultEvent?.result?.response ?? resultEvent?.response;
+function extractResponse(events, plainText, deltaText) {
+  let resultResponse = events.find((e) => e.type === 'result')?.response;
   if (resultResponse) return resultResponse.trim();
-
-  let deltas = events
-    .filter((e) => e.event === 'step_update' && e.step_update?.step_type === 'agent_response' && e.step_update?.text_delta)
-    .map((e) => e.step_update.text_delta)
-    .join('');
-  if (deltas.trim()) return deltas.trim();
+  if (deltaText.trim()) return deltaText.trim();
 
   let messages = events.filter((e) => e.type === 'message' && e.role === 'assistant');
-  let responseText = messages.map((m) => m.content ?? m.text ?? '').join('\n');
+  let responseText = messages.map((m) => m.content ?? m.text ?? '').join('');
   return responseText || plainText.trim();
 }
 
@@ -106,18 +102,18 @@ function extractToolResults(events) {
     }));
 }
 
-function buildRunResult({ events, plainText, stderrData, code, sessionId, softTimeout, timeoutSeconds, stopped }) {
-  let resultEvent = events.find((e) => e.event === 'result' || e.type === 'result');
-  let initEvent = events.find((e) => e.event === 'init' || e.type === 'init');
+function buildRunResult({ events, plainText, deltaText, stderrData, code, sessionId, softTimeout, timeoutSeconds, stopped }) {
+  let resultEvent = events.find((e) => e.type === 'result');
+  let initEvent = events.find((e) => e.type === 'init');
   let errors = events
-    .filter((e) => e.type === 'error' || (e.event === 'result' && (e.result?.status === 'ERROR' || e.result?.error)))
-    .map((e) => e.result?.error || e.message || JSON.stringify(e));
+    .filter((e) => e.type === 'error')
+    .map((e) => e.message || JSON.stringify(e));
   if (stderrData && code !== 0) errors.push(stderrData);
 
   return {
-    sessionId: initEvent?.conversation_id || resultEvent?.result?.conversation_id || initEvent?.session_id || resultEvent?.session_id || sessionId || null,
-    response: extractResponse(events, plainText),
-    stats: resultEvent?.result?.usage ?? resultEvent?.stats ?? null,
+    sessionId: initEvent?.session_id || resultEvent?.session_id || sessionId || null,
+    response: extractResponse(events, plainText, deltaText),
+    stats: resultEvent?.stats ?? null,
     toolCalls: extractToolCalls(events),
     toolResults: extractToolResults(events),
     errors,
@@ -129,7 +125,7 @@ function buildRunResult({ events, plainText, stderrData, code, sessionId, softTi
   };
 }
 
-export function runAntigravityStreaming({ prompt, cwd, model, approvalMode, timeout, sessionId, taskId, runner: runnerId, policy, includeDirs, chat_id, taskSecret, teamInstructions = null, runContext = null, hardTimeoutSeconds = null, runGuard = null }) {
+export function runAntigravityStreaming({ prompt, fallbackPrompt = null, cwd, model, approvalMode, timeout, sessionId, taskId, runner: runnerId, policy, includeDirs, chat_id, taskSecret, teamInstructions = null, runContext = null, hardTimeoutSeconds = null, resumeFallbackAttempted = false, runGuard = null }) {
   return new Promise((resolve) => {
     let runner = getRunner(runnerId);
     let isRemote = runner.type === 'ssh';
@@ -200,6 +196,7 @@ export function runAntigravityStreaming({ prompt, cwd, model, approvalMode, time
     if (child.pid) {
       trackChild(child.pid, taskId ?? 'streaming', `antigravity-${isRemote ? 'ssh' : 'local'}`);
       if (taskId) setTaskPid(taskId, child.pid);
+      if (taskId && sessionId) setTaskSessionId(taskId, sessionId);
     }
 
     let events = [];
@@ -210,12 +207,38 @@ export function runAntigravityStreaming({ prompt, cwd, model, approvalMode, time
     let resolved = false;
     let hasReceivedData = false;
     let stepCount = 0;
+    let normalizeEvent = createAntigravityStreamNormalizer();
+    // The answer text streamed so far: the response of a run that ends before its result line.
+    let deltaText = '';
+
+    function acceptLine(parsed) {
+      let step = parsed.event === 'step_update' && parsed.step_update?.step_type === 'agent_response' ? parsed.step_update : null;
+      deltaText += step?.text_delta ?? '';
+      if (
+        parsed.event === 'result'
+        || step?.state === 'DONE'
+        || parsed.type === 'result'
+        || (parsed.type === 'message' && parsed.role === 'assistant')
+      ) {
+        stepCount++;
+        if (stepCount >= config.limits.maxSteps && child.exitCode === null) {
+          console.error(`[antigravity-runner] MAX STEPS (${config.limits.maxSteps}) reached — killing PID ${child.pid}`);
+          killGroup(child.pid);
+        }
+      }
+      for (let event of normalizeEvent(parsed)) {
+        events.push(event);
+        if (taskId && event.session_id) setTaskSessionId(taskId, event.session_id);
+        if (taskId) pushTaskEvent(taskId, event);
+      }
+    }
 
     let watchdog = createProcessWatchdog(timeoutMs, () => {
       resolved = true;
       let result = buildRunResult({
         events,
         plainText,
+        deltaText,
         stderrData,
         code: null,
         sessionId,
@@ -276,20 +299,7 @@ export function runAntigravityStreaming({ prompt, cwd, model, approvalMode, time
 
         let parsed = parseJsonEvent(trimmed);
         if (parsed) {
-          events.push(parsed);
-          if (
-            parsed.event === 'result'
-            || (parsed.event === 'step_update' && parsed.step_update?.state === 'DONE' && parsed.step_update?.step_type === 'agent_response')
-            || parsed.type === 'result'
-            || (parsed.type === 'message' && parsed.role === 'assistant')
-          ) {
-            stepCount++;
-            if (stepCount >= config.limits.maxSteps && child.exitCode === null) {
-              console.error(`[antigravity-runner] MAX STEPS (${config.limits.maxSteps}) reached — killing PID ${child.pid}`);
-              killGroup(child.pid);
-            }
-          }
-          if (taskId) pushTaskEvent(taskId, parsed);
+          acceptLine(parsed);
           continue;
         }
 
@@ -323,8 +333,7 @@ export function runAntigravityStreaming({ prompt, cwd, model, approvalMode, time
       if (trimmed) {
         let parsed = parseJsonEvent(trimmed);
         if (parsed) {
-          events.push(parsed);
-          if (taskId) pushTaskEvent(taskId, parsed);
+          acceptLine(parsed);
         } else {
           plainText += buffer;
           if (taskId) {
@@ -337,7 +346,37 @@ export function runAntigravityStreaming({ prompt, cwd, model, approvalMode, time
         }
       }
 
-      let result = buildRunResult({ events, plainText, stderrData, code, sessionId, ...runLimitRecord(watchdog) });
+      let result = buildRunResult({ events, plainText, deltaText, stderrData, code, sessionId, ...runLimitRecord(watchdog) });
+      if (!resolved && startFreshSessionOnMissing({
+        taskId,
+        sessionId,
+        resumeFallbackAttempted,
+        missing: code !== 0 && isMissingConversationError(stderrData),
+        notice: `[RECOVER] Antigravity conversation ${sessionId} was not found; starting a fresh Antigravity conversation.`,
+      })) {
+        resolved = true;
+        runAntigravityStreaming({
+          prompt: fallbackPrompt ?? prompt,
+          fallbackPrompt,
+          cwd,
+          model,
+          approvalMode,
+          timeout,
+          sessionId: null,
+          taskId,
+          runner: runnerId,
+          policy,
+          includeDirs,
+          chat_id,
+          taskSecret,
+          teamInstructions,
+          runContext,
+          hardTimeoutSeconds,
+          runGuard,
+          resumeFallbackAttempted: true,
+        }).then(resolve);
+        return;
+      }
       if (resolved) {
         if (taskId) updateTaskResult(taskId, result);
         return;
@@ -349,6 +388,10 @@ export function runAntigravityStreaming({ prompt, cwd, model, approvalMode, time
 
     child.stdin.end();
   });
+}
+
+function isMissingConversationError(stderrData) {
+  return /conversation "[^"]*" not found/.test(stderrData);
 }
 
 export function listAntigravitySessions() {

@@ -197,6 +197,9 @@ export function createGroup(cwd, config) {
   const existed = !!groups[config.name];
 
   groups[config.name] = {
+    ...(Array.isArray(groups[config.name]?.__agentAssignments)
+      ? { __agentAssignments: groups[config.name].__agentAssignments }
+      : {}),
     provider: config.provider || null,
     model: config.model || null,
     profiles: Array.isArray(config.profiles) ? config.profiles : [],
@@ -218,6 +221,21 @@ export function createGroup(cwd, config) {
 
   saveGroups(cwd, groups);
   return { name: config.name, created: !existed };
+}
+
+/** Move one cloud agent between local groups without rewriting shared Team Memory. */
+export function assignCloudAgent(cwd, slug, group) {
+  groupsFile(cwd).update(groups => {
+    if (group && !Object.hasOwn(groups, group)) throw new Error('Unknown resource group');
+    for (let [name, config] of Object.entries(groups)) {
+      let assigned = config.__agentAssignments ?? [];
+      if (!Array.isArray(assigned)) throw new Error('Invalid agent assignments');
+      let next = assigned.filter(item => item !== slug);
+      if (name === group) next.push(slug);
+      if (next.length) config.__agentAssignments = next;
+      else delete config.__agentAssignments;
+    }
+  }, { reason: 'agent resource-group assignment' });
 }
 
 /**

@@ -1,7 +1,7 @@
 
 import { spawn } from 'node:child_process';
 import { trackChild, killGroup, untrackChild } from './process-manager.js';
-import { setTaskPid, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
+import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import { createOpenCodeEnv, cleanupTmpConfig, createProviderRuntimeEnv } from './provider-config.js';
@@ -241,6 +241,7 @@ async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessi
 
     trackChild(child.pid, taskId ?? 'streaming', 'opencode-local');
     if (taskId) setTaskPid(taskId, child.pid);
+    if (taskId && sessionId) setTaskSessionId(taskId, sessionId);
 
     let events = [];
     let stderrData = '';
@@ -315,6 +316,7 @@ async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessi
           // Capture session ID from first event
           if (!detectedSessionId && parsed.sessionID) {
             detectedSessionId = parsed.sessionID;
+            if (taskId) setTaskSessionId(taskId, detectedSessionId);
           }
 
           // Max steps safety — kill runaway agents
@@ -368,6 +370,7 @@ async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessi
           events.push(parsed);
           if (!detectedSessionId && parsed.sessionID) {
             detectedSessionId = parsed.sessionID;
+            if (taskId) setTaskSessionId(taskId, detectedSessionId);
           }
         } catch (err) {
           console.error(`[opencode-runner] Failed to parse JSON:`, buffer.trim(), err.message);
