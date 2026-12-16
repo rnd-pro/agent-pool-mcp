@@ -276,6 +276,21 @@ export function isRoleChoiceCall(tool, input = {}, workItemId = null) {
 }
 
 /**
+ * Whether an MCP call is the project orchestrator's answer to the owner on the card the run works on: `workflow_board`
+ * `answer_owner` for `workItemId`. The hub's `call_tool` is judged by what it forwards.
+ *
+ * @param {string} tool
+ * @param {object} [input]
+ * @param {string|null} [workItemId] the card the run works on; no card means no owner answer
+ * @returns {boolean}
+ */
+export function isOwnerAnswerCall(tool, input = {}, workItemId = null) {
+  let target = mcpCallTarget(tool, input);
+  if (target.name !== BOARD_TOOL || target.args.action !== 'answer_owner') return false;
+  return Boolean(workItemId) && target.args.cardId === workItemId;
+}
+
+/**
  * Whether an MCP call is the project orchestrator's commit decision on a card: `workflow_board` `commit_review` or
  * `commit_card` for `cardId`. The caller passes the card only while it waits for its commit decision.
  *
