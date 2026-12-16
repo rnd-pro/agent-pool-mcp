@@ -73,6 +73,7 @@ import { claimSubagentSlot, managedChildReason, MANAGED_CHILD_HINT, routeSubagen
 import { consultationBuiltInTools, decideConsultationTool } from './consultation-guard.js';
 import { operationGuardRefusal } from '../operations/command-classes.js';
 import { readPortalConfig } from '../runtime/paths.js';
+import { takeWakes } from './run-wakes.js';
 
 export { isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall };
 
@@ -480,7 +481,27 @@ export function hookResponse(input, guardJson) {
   let suspended = suspendOutput(guard);
   if (suspended) return suspended;
   let reason = decideToolUse(event, guard);
-  return reason ? denyOutput(reason) : null;
+  return reason ? denyOutput(reason) : wakeOutput(event, guard);
+}
+
+/**
+ * The pending Portal wakes of a task, added to the context of the main agent's allowed tool call. A sub-agent
+ * call (it carries `agent_id`) never takes a wake: the wake is for the orchestrating session.
+ *
+ * @param {object} event PreToolUse event
+ * @param {RunGuard} guard
+ * @returns {object|null}
+ */
+export function wakeOutput(event, guard) {
+  if (event.agent_id) return null;
+  let messages = takeWakes(guard.controlFile);
+  if (!messages.length) return null;
+  return {
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      additionalContext: `Message from the Portal while you work:\n\n${messages.join('\n\n')}`,
+    },
+  };
 }
 
 /**

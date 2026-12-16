@@ -15,6 +15,7 @@ import {
   decideToolUse,
   isReadOnlyCommand,
 } from '../src/runner/claude-run-guard.js';
+import { clearWakes, requestWake } from '../src/runner/run-wakes.js';
 
 const policy = builtInModelRouting();
 const admitted = () => ({
@@ -827,5 +828,86 @@ describe('read-only stage guard (configurable, off by default)', () => {
     ]) {
       assert.match(bash(command) ?? '', /read-only/, command);
     }
+  });
+});
+
+describe('live wakes of a running task', () => {
+  let tmp;
+  before(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'run-wake-'));
+  });
+  after(() => fs.rmSync(tmp, {
+    recursive: true,
+    force: true,
+  }));
+
+  function hookWith(guard, event) {
+    return spawnSync(process.execPath, [guardScript], {
+      input: JSON.stringify(event),
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        [RUN_GUARD_ENV]: JSON.stringify(guard),
+        AGENT_POOL_ADMISSION: 'off',
+      },
+    });
+  }
+
+  function runningGuard(controlFile) {
+    return { ...claudeRunGuard({ stage: 'orchestrate' }, policy), controlFile };
+  }
+
+  const mainCall = () => ({
+    hook_event_name: 'PreToolUse',
+    tool_name: 'Read',
+    tool_input: { file_path: path.join(tmp, 'a.js') },
+  });
+
+  it('adds a requested wake to the next allowed call of the main agent exactly once', () => {
+    let controlFile = path.join(tmp, 'wake-once.json');
+    assert.deepEqual(requestWake(controlFile, { wakeId: 'w1', message: 'Owner reply: keep the lane.' }), { delivered: false });
+
+    let first = hookWith(runningGuard(controlFile), mainCall());
+    assert.equal(first.status, 0);
+    let output = JSON.parse(first.stdout);
+    assert.equal(output.hookSpecificOutput.hookEventName, 'PreToolUse');
+    assert.match(output.hookSpecificOutput.additionalContext, /Owner reply: keep the lane\./);
+    assert.equal(output.hookSpecificOutput.permissionDecision, undefined);
+
+    assert.equal(hookWith(runningGuard(controlFile), mainCall()).stdout, '');
+    assert.deepEqual(requestWake(controlFile, { wakeId: 'w1', message: 'Owner reply: keep the lane.' }), { delivered: true });
+    clearWakes(controlFile);
+  });
+
+  it('leaves a wake for the main agent when the sub-agent call comes first', () => {
+    let controlFile = path.join(tmp, 'wake-sub.json');
+    requestWake(controlFile, { wakeId: 'w2', message: 'Escalation: choose a lane.' });
+
+    let subCall = hookWith(runningGuard(controlFile), { ...mainCall(), agent_id: 'a3ed29118159041ea' });
+    assert.equal(subCall.stdout, '');
+    let mainOutput = JSON.parse(hookWith(runningGuard(controlFile), mainCall()).stdout);
+    assert.match(mainOutput.hookSpecificOutput.additionalContext, /Escalation: choose a lane\./);
+    clearWakes(controlFile);
+  });
+
+  it('keeps a wake undelivered while the call it would ride on is refused', () => {
+    let controlFile = path.join(tmp, 'wake-refused.json');
+    requestWake(controlFile, { wakeId: 'w3', message: 'Child blocked: which lane?' });
+
+    let refused = hookWith(runningGuard(controlFile), {
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Edit',
+      tool_input: { file_path: path.join(tmp, 'b.js') },
+    });
+    assert.equal(JSON.parse(refused.stdout).hookSpecificOutput.permissionDecision, 'deny');
+    assert.deepEqual(requestWake(controlFile, { wakeId: 'w3', message: 'Child blocked: which lane?' }), { delivered: false });
+    clearWakes(controlFile);
+  });
+
+  it('removes the wakes of a run that ended without taking them', () => {
+    let controlFile = path.join(tmp, 'wake-clear.json');
+    requestWake(controlFile, { wakeId: 'w4', message: 'Too late.' });
+    clearWakes(controlFile);
+    assert.equal(fs.readdirSync(tmp).filter(name => name.startsWith('wake-clear.wake-')).length, 0);
   });
 });

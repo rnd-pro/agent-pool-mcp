@@ -22,6 +22,7 @@ import { killGroup } from './process-manager.js';
 import { claudeRunObservation } from './provider-availability.js';
 import { createModelWatch } from './model-watch.js';
 import { runControlFile, takeSuspension } from './run-controls.js';
+import { clearWakes } from './run-wakes.js';
 import {
   createClaudeStreamNormalizer,
   extractToolCalls,
@@ -316,6 +317,7 @@ export function runClaudeStreaming({
       let started = startedSubagents(slotDir);
       fs.rmSync(slotDir, { recursive: true, force: true });
       let suspended = takeSuspension(controlFile);
+      clearWakes(controlFile);
       if (taskId && watchdog?.stopped) pushTaskStderr(taskId, describeRunLimit(watchdog.stopped));
 
       if (buffer.trim()) {

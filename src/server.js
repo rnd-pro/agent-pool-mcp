@@ -33,7 +33,8 @@ import { unguardedWorkerRefusal } from './runner/worker-guard.js';
 import { getSlotLedger } from './runner/slot-ledger.js';
 import { getTaskSecretStore } from './runner/task-secret-store.js';
 import { createTask, completeTask, failTask, formatTaskResult, getActiveTasks, getTask, listTaskState, cancelTask, finishTask, setNotifyCallback, pushTaskEvent, countStartedTasks } from './tools/results.js';
-import { releaseSuspend, requestSuspend } from './runner/run-controls.js';
+import { releaseSuspend, requestSuspend, runControlFile } from './runner/run-controls.js';
+import { requestWake } from './runner/run-wakes.js';
 import { admissionRefusalResult } from './runner/host-admission.js';
 import { admitAgent, adoptOrphanWaiters, admissionQueueSnapshot, releaseAgent, removeWaiterSpec, withdrawWaiter, writeWaiterSpec } from './runner/admission-queue.js';
 import { startWhenAdmitted } from './tools/task-admission.js';
@@ -708,6 +709,7 @@ export function createServer() {
       handleCancelTask,
       handleFinishTask,
       handleSuspendTask,
+      handleWakeTask,
       handleReleaseSlot,
       handleListTasks,
       handleGetBoardState,
@@ -779,6 +781,23 @@ function handleSuspendTask(args = {}) {
   const running = status === 'running' || status === 'queued';
   if (running) requestSuspend(taskId, typeof args.reason === 'string' ? args.reason : null);
   return { content: [{ type: 'text', text: JSON.stringify({ ok: true, taskId, requested: running, status }) }] };
+}
+
+// A Portal wake: the message reaches the running task's main agent at its next tool call (run-wakes.js).
+function handleWakeTask(args = {}) {
+  const taskId = args.task_id;
+  if (!isNonEmptyString(taskId)) {
+    return { content: [{ type: 'text', text: '❌ Missing required `task_id` argument for wake_task.' }], isError: true };
+  }
+  if (!isNonEmptyString(args.wake_id) || !isNonEmptyString(args.message)) {
+    return { content: [{ type: 'text', text: '❌ Missing required `wake_id` or `message` argument for wake_task.' }], isError: true };
+  }
+  const status = getTask(taskId)?.status ?? null;
+  if (status !== 'running') {
+    return { content: [{ type: 'text', text: JSON.stringify({ ok: true, taskId, requested: false, delivered: false, status }) }] };
+  }
+  const { delivered } = requestWake(runControlFile(taskId), { wakeId: args.wake_id, message: args.message });
+  return { content: [{ type: 'text', text: JSON.stringify({ ok: true, taskId, requested: true, delivered, status }) }] };
 }
 
 async function handleReleaseSlot(args = {}) {

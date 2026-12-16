@@ -124,6 +124,7 @@ export const TRANSPORT_ONLY_TOOLS = new Set([
   'release_slot',
   'finish_task',
   'suspend_task',
+  'wake_task',
   'track_files',
   'untrack_files',
   'get_tracked_files',
@@ -327,6 +328,19 @@ export function getToolDefinitions(ctx = {}) {
         release: { type: 'boolean', description: 'Withdraw the request instead. Defaults to false.' },
       },
       required: ['task_id'],
+    },
+  },
+  {
+    name: 'wake_task',
+    description: 'Deliver a message to a running Claude Code task: the main agent receives it with its next tool call. Repeating the same `wake_id` never sends it twice; `delivered` reports whether it has reached the task yet. A task that is not running reports `requested: false`.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string', description: 'Task ID to wake.' },
+        wake_id: { type: 'string', description: 'Caller-chosen id of this message; repeat it to check delivery.' },
+        message: { type: 'string', description: 'The text the agent receives.' },
+      },
+      required: ['task_id', 'wake_id', 'message'],
     },
   },
   {
