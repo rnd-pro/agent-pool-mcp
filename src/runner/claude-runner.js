@@ -23,6 +23,7 @@ import { instructionParts, teamInstructions } from './team-instructions.js';
 import { killGroup } from './process-manager.js';
 import { claudeRunObservation } from './provider-availability.js';
 import { createModelWatch } from './model-watch.js';
+import { boundedEffort } from './reasoning-effort.js';
 import { runControlFile, takeSuspension } from './run-controls.js';
 import { clearWakes } from './run-wakes.js';
 import {
@@ -42,14 +43,6 @@ function permissionMode(approvalMode) {
 export const CLAUDE_ARGV_PROMPT_LIMIT = 64 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const isUuid = (value) => typeof value === 'string' && UUID.test(value);
-
-const CLAUDE_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
-
-function normalizeClaudeReasoningEffort(value) {
-  let normalized = typeof value === 'string' ? value.trim() : '';
-  if (!normalized || normalized === 'default') return null;
-  return CLAUDE_REASONING_EFFORTS.has(normalized) ? normalized : null;
-}
 
 function normalizeAllowedTools(value) {
   if (Array.isArray(value)) {
@@ -141,15 +134,23 @@ export function runClaudeStreaming({
     let slotDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-pool-subagents-'));
     // A task can be suspended at its next safe checkpoint (run-controls.js, an owner pause).
     let controlFile = taskId ? runControlFile(taskId) : null;
-    let controls = claudeRunControls(runGuard, { slotDir, controlFile });
+    let requestedEffort = typeof reasoningEffort === 'string' ? reasoningEffort.trim() : null;
+    let { lowered } = boundedEffort(requestedEffort, runGuard.effort);
+    if (lowered) {
+      console.error(`[claude-runner] ${lowered}`);
+      if (taskId) pushTaskStderr(taskId, lowered);
+    }
+    let controls = claudeRunControls(runGuard, {
+      slotDir,
+      controlFile,
+      effort: requestedEffort,
+    });
     args.push(...controls.args);
     let effectiveAllowedTools = normalizeAllowedTools(allowedTools);
     if (effectiveAllowedTools.length > 0) args.push('--allowedTools', ...effectiveAllowedTools);
 
     let effectiveModel = model && model !== 'default' ? model : null;
     if (effectiveModel) args.push('--model', effectiveModel);
-    let effectiveReasoningEffort = normalizeClaudeReasoningEffort(reasoningEffort);
-    if (effectiveReasoningEffort) args.push('--effort', effectiveReasoningEffort);
     // A new session gets a known id up front (the task id when it is a UUID), so the caller can
     // record and resume it even when the run dies before reporting one.
     let presetSessionId = !sessionId && isUuid(newSessionId) ? newSessionId : null;

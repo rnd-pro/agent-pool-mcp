@@ -21,12 +21,16 @@ import { createModelWatch } from '../runner/model-watch.js';
  * @param {string|null} provider
  * @param {string} stage
  * @param {object|null} routing the resolved route
+ * @param {string|null} [effort] the reasoning effort the step asks for
  */
-export function claudeStepControls(provider, stage, routing) {
+export function claudeStepControls(provider, stage, routing, effort = null) {
   if (provider !== 'claude' || !routing) return null;
   let guard = claudeRunGuard({ stage, provider });
   let slotDir = mkdtempSync(join(tmpdir(), 'agent-pool-step-'));
-  let controls = claudeRunControls(guard, { slotDir });
+  let controls = claudeRunControls(guard, {
+    slotDir,
+    effort,
+  });
   let stop = null;
   let child = null;
   let watch = createModelWatch({

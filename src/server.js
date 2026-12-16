@@ -25,6 +25,7 @@ import { VALID_PROVIDERS, isValidProvider, unknownProviderMessage } from './runn
 import { defaultProvider, isProviderEnabled, resolveProvider } from './runner/provider-policy.js';
 import { resolveExecutionRoute, routeRefusalResult } from './runner/execution-route.js';
 import { readModelRouting } from './runner/model-routing.js';
+import { CLAUDE_REASONING_EFFORTS, boundedEffort } from './runner/reasoning-effort.js';
 import { checkAttemptRoute, preflightAttempt } from './runner/launch-preflight.js';
 import { claudeRunGuard } from './runner/claude-run-guard.js';
 import { accessOfTaskScope, taskScopeOf } from './runner/agent-access.js';
@@ -414,7 +415,7 @@ function isUnknownOpenCodeModel(provider, effectiveModel, knownIds) {
 }
 
 const PROVIDER_REASONING_EFFORTS = {
-  claude: new Set(['low', 'medium', 'high', 'xhigh', 'max']),
+  claude: new Set(CLAUDE_REASONING_EFFORTS),
 };
 const APPROVAL_MODES = new Set(['yolo', 'auto_edit', 'plan']);
 
@@ -1207,8 +1208,15 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     workItemId: accessScope?.workItemId ?? null,
     commitDecisionCardId: accessScope?.commitDecisionCardId ?? null,
   });
+  // The standing effort of the stage caps the requested one; the record says what the run gets.
+  const standing = primaryRoute.provider === 'claude' ? runGuard.effort ?? null : null;
+  const effort = boundedEffort(primaryRoute.reasoningEffort, standing);
   const routingRecord = {
     ...primaryRoute.routing,
+    ...(standing ? {
+      reasoningEffort: effort.effort,
+      ...(effort.lowered ? { requestedReasoningEffort: primaryRoute.reasoningEffort } : {}),
+    } : {}),
     // How the provider is paid for (modelRouting.auth): subscription usage is reported apart from the
     // API-equivalent cost.
     billing: readModelRouting().auth?.[primaryRoute.provider]?.mode === 'subscription' ? 'subscription' : 'api',
@@ -1282,7 +1290,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       model: taskOpts.model ?? null,
       routing: routingRecord,
       accessScope,
-      reasoningEffort: taskOpts.reasoningEffort ?? null,
+      reasoningEffort: standing ? effort.effort : taskOpts.reasoningEffort ?? null,
       serviceTier: taskOpts.serviceTier ?? null,
       runner: args.runner ?? null,
       skill: args.skill ?? null,

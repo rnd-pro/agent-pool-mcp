@@ -22,14 +22,8 @@
 import { readPortalConfig } from '../runtime/paths.js';
 import { builtInConsultations, mergeConsultations, projectConsultations } from './consultation-modes.js';
 import { builtInModelRestrictions, mergeModelRestrictions } from './model-restrictions.js';
-import {
-  builtInDelegationLimits,
-  builtInNativeSubagents,
-  delegationLayer,
-  mergeDelegationLimits,
-  mergeNativeSubagents,
-  objectOrEmpty,
-} from './delegation-limits.js';
+import { builtInDelegationLimits, builtInNativeSubagents, delegationLayer, mergeDelegationLimits, mergeNativeSubagents, objectOrEmpty } from './delegation-limits.js';
+import { builtInReasoningEffort, mergeReasoningEffort } from './reasoning-effort.js';
 
 export const MODEL_TIERS = Object.freeze(['routine', 'planning', 'architecture', 'premium']);
 
@@ -62,7 +56,7 @@ export const OBSERVED_MODEL_DEVIATIONS = Object.freeze(['lower_tier', 'none']);
  * @property {object} delegation delegation limits, each only lowering the global one (delegation-limits.js)
  * @property {ReturnType<typeof projectConsultations>} consultations consultation modes, only narrowing the global ones
  *
- * @typedef {ModelRoutingFields & import('./model-restrictions.js').ModelRestrictions} ModelRoutingPolicy
+ * @typedef {ModelRoutingFields & import('./model-restrictions.js').ModelRestrictions & import('./reasoning-effort.js').ReasoningEffortPolicy} ModelRoutingPolicy
  * @typedef {object} ModelRoutingFields
  * @property {ModelTier} maxTier highest tier allowed without an authorization record
  * @property {boolean} allowPremium whether a premium model may run at all (still needs authorization)
@@ -178,6 +172,7 @@ export function builtInModelRouting() {
       },
       stages: {},
     },
+    ...builtInReasoningEffort(),
     escalation: {
       maxSteps: 1,
     },
@@ -420,6 +415,7 @@ export function mergeModelRouting(base, override = {}) {
         ...runLimitMap(limits.stages),
       },
     },
+    ...mergeReasoningEffort(base, next),
     escalation: {
       maxSteps: Number.isInteger(escalationSteps) && escalationSteps >= 0 ? escalationSteps : base.escalation.maxSteps,
     },

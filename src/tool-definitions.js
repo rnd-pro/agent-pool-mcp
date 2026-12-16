@@ -96,7 +96,7 @@ const ROUTING_PROPERTIES = {
 const PROVIDER_REASONING_EFFORT_PROPERTY = {
   reasoningEffort: {
     type: 'string',
-    description: 'Provider reasoning effort. Codex accepts the selected model value and maps it to model_reasoning_effort. Claude Code accepts low, medium, high, xhigh, or max and maps it to --effort.',
+    description: 'Provider reasoning effort. Codex accepts the selected model value and maps it to model_reasoning_effort. Claude Code accepts low, medium, high, xhigh, or max and maps it to --effort, capped by the stage\'s modelRouting.reasoningEffort.',
   },
 };
 
