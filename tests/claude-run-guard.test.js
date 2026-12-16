@@ -733,4 +733,61 @@ describe('read-only stage guard (configurable, off by default)', () => {
       assert.match(decideToolUse(event('Bash', { command }), guard, { admit: admitted }) ?? '', /read-only/, command);
     }
   });
+
+  it('admits the Project Graph actions that only read, directly and through the hub call_tool', () => {
+    let guard = claudeRunGuard({ stage: 'audit', readOnly: true }, policy);
+    let decide = (tool_name, tool_input) => decideToolUse(event(tool_name, tool_input), guard, { admit: admitted });
+    assert.equal(decide('mcp__agent-portal__navigate', { action: 'usages', symbol: 'isReadOnlyMcpCall' }), null);
+    assert.equal(decide('mcp__agent-portal__analyze', { action: 'dead_code', path: 'src' }), null);
+    assert.equal(decide('mcp__agent-portal__jsdoc', { action: 'check_consistency', path: 'src' }), null);
+    assert.equal(decide('mcp__agent-portal__call_tool', {
+      name: 'navigate',
+      arguments: { action: 'usages', symbol: 'isReadOnlyMcpCall' },
+    }), null);
+    assert.equal(decide('mcp__agent-portal__call_tool', {
+      name: 'analyze',
+      arguments: { action: 'dead_code', path: 'src' },
+    }), null);
+    assert.equal(decide('mcp__agent-portal__call_tool', {
+      name: 'jsdoc',
+      arguments: { action: 'check_consistency', path: 'src' },
+    }), null);
+  });
+
+  it('refuses the Project Graph writes, the cache writers and unknown actions, directly and through the hub call_tool', () => {
+    let guard = claudeRunGuard({ stage: 'audit', readOnly: true }, policy);
+    let decide = (tool_name, tool_input) => decideToolUse(event(tool_name, tool_input), guard, { admit: admitted });
+    for (let [tool, input] of [
+      ['mcp__agent-portal__set_custom_rule', { ruleSet: 'custom', rule: {} }],
+      ['mcp__agent-portal__docs', { action: 'generate', path: 'src' }],
+      ['mcp__agent-portal__compact', { action: 'edit', path: 'src/a.js' }],
+      ['mcp__agent-portal__testing', { action: 'pass', testId: 'a' }],
+      ['mcp__agent-portal__filters', { action: 'set' }],
+      ['mcp__agent-portal__analyze', { action: 'full_analysis', path: 'src' }],
+      ['mcp__agent-portal__analyze', { action: 'analysis_summary', path: 'src' }],
+      ['mcp__agent-portal__navigate', { action: 'deadcode', path: 'src' }],
+      ['mcp__agent-portal__analyze', { path: 'src' }],
+      ['mcp__agent-portal__call_tool', { name: 'docs', arguments: { action: 'generate', path: 'src' } }],
+      ['mcp__agent-portal__call_tool', { name: 'analyze', arguments: { action: 'full_analysis', path: 'src' } }],
+      ['mcp__agent-portal__call_tool', { name: 'set_custom_rule', arguments: {} }],
+      ['mcp__agent-portal__call_tool', { name: 'navigate', arguments: { action: 'remove' } }],
+    ]) {
+      assert.match(decide(tool, input) ?? '', /Only reading MCP tools/, `${tool} ${JSON.stringify(input)}`);
+    }
+  });
+
+  it('admits Project Graph CLI reads by their command word and refuses writing commands that name a read in an argument', () => {
+    let guard = claudeRunGuard({ stage: 'audit', readOnly: true }, policy);
+    let bash = command => decideToolUse(event('Bash', { command }), guard, { admit: admitted });
+    assert.equal(bash('npx project-graph-mcp deadcode src'), null);
+    for (let command of [
+      'npx project-graph-mcp inject-jsdoc src/deps.js',
+      'npx project-graph-mcp strip-jsdoc src/skeleton.js',
+      'npx project-graph-mcp generate-ctx src',
+      'npx project-graph-mcp analyze src',
+      'npx project-graph-mcp set-mode src 2',
+    ]) {
+      assert.match(bash(command) ?? '', /read-only/, command);
+    }
+  });
 });

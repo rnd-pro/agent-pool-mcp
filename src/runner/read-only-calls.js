@@ -6,6 +6,8 @@
  * @module agent-pool/runner/read-only-calls
  */
 
+import { isProjectGraphCliRead, isProjectGraphMcpRead } from './project-graph-reads.js';
+
 const READ_ONLY_COMMANDS = new Set([
   'cat',
   'cd',
@@ -79,7 +81,6 @@ const GIT_HISTORY_WRITES = new Set([
 
 // Shell commands an audit may run besides reads: tests, lint, type checks and Project Graph reads.
 const CHECK_SCRIPT = /^(test|lint|check|types|typecheck|audit|verify)([:._-][\w:.-]*)?$/;
-const PROJECT_GRAPH_READS = /\b(skeleton|usages|deps|expand|navigate|deadcode|complexity|similar|docs|get_skeleton|get_usages)\b/;
 const READ_ONLY_TEXT_COMMANDS = new Set([
   'basename',
   'cmp',
@@ -184,14 +185,34 @@ function readOnlyPart(part, original) {
 }
 
 /**
+ * Whether the words start a Project Graph CLI invocation: `npx project-graph-mcp <command>` or `node <project-graph path> <command>`.
+ *
+ * @param {string[]} words
+ * @returns {boolean}
+ */
+function invokesProjectGraphCli(words) {
+  let [name, first] = words;
+  return (name === 'npx' && first === 'project-graph-mcp') || (name === 'node' && /project-graph/.test(first ?? ''));
+}
+
+/**
+ * Whether a Project Graph CLI invocation runs a read command: the command word, not the arguments, decides.
+ *
+ * @param {string[]} words
+ * @returns {boolean}
+ */
+function projectGraphCliRead(words) {
+  return invokesProjectGraphCli(words) && isProjectGraphCliRead(words[2]);
+}
+
+/**
  * A check an audit runs: a test, lint or type check script, ESLint without fixes, the Node test runner,
  * a TypeScript check without output, a Project Graph read, or a text command that only prints.
  *
  * @param {string} part unquoted
- * @param {string} original
  * @returns {boolean}
  */
-function checkPart(part, original) {
+function checkPart(part) {
   let words = part.trim().split(/\s+/).filter(Boolean);
   let [name, first, second] = words;
   if (READ_ONLY_TEXT_COMMANDS.has(name)) return true;
@@ -203,12 +224,11 @@ function checkPart(part, original) {
   if (name === 'npx') {
     if (first === 'eslint') return !words.includes('--fix') && !words.some(word => word.startsWith('--fix') || word === '-o' || word.startsWith('--output-file'));
     if (first === 'tsc') return words.includes('--noEmit');
-    if (first === 'project-graph-mcp') return PROJECT_GRAPH_READS.test(original);
-    return false;
+    return projectGraphCliRead(words);
   }
   if (name === 'node') {
     if (first === '--test' || first === '--check') return true;
-    return /project-graph/.test(first ?? '') && PROJECT_GRAPH_READS.test(original);
+    return projectGraphCliRead(words);
   }
   return false;
 }
@@ -233,12 +253,12 @@ export function isReadOnlyCommand(command) {
  */
 export function isReadOnlyCheckCommand(command) {
   let parts = commandParts(command);
-  return Boolean(parts) && parts.every(([part, original]) => readOnlyPart(part, original) || checkPart(part, original));
+  return Boolean(parts) && parts.every(([part, original]) => readOnlyPart(part, original) || checkPart(part));
 }
 
 /**
  * Whether an MCP tool call only reads (or delegates through the workflow board). `mcp__<server>__<tool>`;
- * the hub's `call_tool` is judged by the tool and arguments it forwards.
+ * the hub's `call_tool` is judged by the tool and arguments it forwards. A Project Graph tool is judged by its action.
  *
  * @param {string} tool
  * @param {object} [input]
@@ -252,6 +272,7 @@ export function isReadOnlyMcpCall(tool, input = {}) {
     args = args.arguments && typeof args.arguments === 'object' ? args.arguments : {};
   }
   if (name === BOARD_TOOL) return BOARD_READ_OR_DELEGATE_ACTIONS.has(String(args.action ?? ''));
+  if (isProjectGraphMcpRead(name, String(args.action ?? ''))) return true;
   return READ_ONLY_MCP_TOOL.test(name.replace(WORKSPACE_TOOL_PREFIX, ''));
 }
 
@@ -376,7 +397,7 @@ export function readCommandResources(command) {
   let parts = commandParts(command);
   if (!parts) return null;
   let used = new Set();
-  for (let [part, original, separator] of parts) {
+  for (let [part, , separator] of parts) {
     let words = part.trim().split(/\s+/).filter(Boolean);
     if (!words.length) continue;
     let [name, first] = words;
@@ -386,9 +407,8 @@ export function readCommandResources(command) {
       used.add('git');
       continue;
     }
-    let graphCli = (name === 'npx' && first === 'project-graph-mcp') || (name === 'node' && /project-graph/.test(first ?? ''));
-    if (graphCli) {
-      if (!PROJECT_GRAPH_READS.test(original)) return null;
+    if (invokesProjectGraphCli(words)) {
+      if (!projectGraphCliRead(words)) return null;
       used.add('projectGraph');
       continue;
     }
