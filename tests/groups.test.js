@@ -283,4 +283,64 @@ describe('groups.js', () => {
     assert.equal(fs.readFileSync(file, 'utf8'), '{"test-group": {');
     fs.writeFileSync(file, saved);
   });
+  it('DEFAULT_GROUP_ROLES includes subagent and custom role keys still load', async () => {
+    const { DEFAULT_GROUP_ROLES } = await import('../src/tools/groups.js');
+    assert.ok(DEFAULT_GROUP_ROLES.includes('subagent'));
+
+    createGroup(TEST_CWD, {
+      name: 'role-keys-group',
+      roles: { Reviewer: { provider: 'codex', model: 'gpt-5.5' } },
+    });
+    const group = getGroup(TEST_CWD, 'role-keys-group');
+    assert.deepStrictEqual(Object.keys(group.roles), ['reviewer']);
+    assert.equal(group.roles.reviewer.provider, 'codex');
+  });
+
+  it('BUILTIN_GROUP_IDS is frozen and names no saved group or model', async () => {
+    const { BUILTIN_GROUP_IDS } = await import('../src/tools/groups.js');
+    assert.ok(Object.isFrozen(BUILTIN_GROUP_IDS));
+    assert.deepStrictEqual([...BUILTIN_GROUP_IDS], ['free-pool', 'economy', 'balanced', 'performance', 'maximum']);
+    for (const id of BUILTIN_GROUP_IDS) {
+      assert.equal(getGroup(TEST_CWD, id), null);
+      assert.equal(listGroups(TEST_CWD).some(g => g.name === id), false);
+    }
+  });
+
+  it('createGroup refuses a new name that is not kebab-case and saves nothing', async () => {
+    const { BUILTIN_GROUP_IDS } = await import('../src/tools/groups.js');
+    for (const name of ['Bad_Name', 'My Team', 'team--x', '-team', 'team-', undefined]) {
+      assert.throws(() => createGroup(TEST_CWD, { name, profiles: [] }), /Invalid group name/);
+      assert.equal(getGroup(TEST_CWD, String(name)), null);
+    }
+    assert.ok(BUILTIN_GROUP_IDS.every(id => /^[a-z0-9]+(-[a-z0-9]+)*$/.test(id)));
+  });
+
+  it('createGroup still updates an existing saved group whose name is not kebab-case', () => {
+    let file = path.join(TEST_HOME, 'resource-groups.json');
+    let saved = fs.readFileSync(file, 'utf8');
+    let groups = JSON.parse(saved);
+    groups['Legacy_Group'] = { provider: 'codex', model: 'gpt-5.5', profiles: [], created_at: '2026-01-01T00:00:00.000Z' };
+    fs.writeFileSync(file, JSON.stringify(groups));
+
+    try {
+      const res = createGroup(TEST_CWD, { name: 'Legacy_Group', provider: 'claude', profiles: [] });
+      assert.deepStrictEqual(res, { name: 'Legacy_Group', created: false });
+      assert.equal(getGroup(TEST_CWD, 'Legacy_Group').provider, 'claude');
+    } finally {
+      fs.writeFileSync(file, saved);
+    }
+  });
+
+  it('reasoningEffort on profiles, top level and roles survives createGroup and getGroup', () => {
+    createGroup(TEST_CWD, {
+      name: 'effort-group',
+      reasoningEffort: 'high',
+      profiles: [{ provider: 'codex', model: 'gpt-5.5', reasoningEffort: 'xhigh' }],
+      roles: { execute: { provider: 'claude', model: 'claude-haiku-5-5', reasoningEffort: 'low' } },
+    });
+    const group = getGroup(TEST_CWD, 'effort-group');
+    assert.equal(group.reasoningEffort, 'high');
+    assert.equal(group.profiles[0].reasoningEffort, 'xhigh');
+    assert.equal(group.roles.execute.reasoningEffort, 'low');
+  });
 });

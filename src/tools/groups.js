@@ -21,7 +21,18 @@ export const DEFAULT_GROUP_ROLES = Object.freeze([
   'execute',
   'audit',
   'consult',
+  'subagent',
 ]);
+
+export const BUILTIN_GROUP_IDS = Object.freeze([
+  'free-pool',
+  'economy',
+  'balanced',
+  'performance',
+  'maximum',
+]);
+
+const GROUP_NAME_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
 function normalizeRoleEntry(entry) {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
@@ -30,6 +41,7 @@ function normalizeRoleEntry(entry) {
   return {
     provider: first?.provider || entry.provider || null,
     model: first?.model || entry.model || null,
+    reasoningEffort: entry.reasoningEffort || null,
     profiles,
     approval_mode: entry.approval_mode || entry.approvalMode || null,
     max_agents: entry.max_agents ?? null,
@@ -178,6 +190,7 @@ function normalizeStringList(value) {
  * @param {string} config.name - Group name (e.g. "backend-team")
  * @param {string} [config.provider] - Default CLI provider for agents in this group
  * @param {string} [config.model] - Default model for agents in this group
+ * @param {string} [config.reasoningEffort] - Default reasoning effort for agents in this group
  * @param {Array<{provider?: string, model?: string, reasoningEffort?: string, serviceTier?: string}>} [config.profiles] - Provider/model profiles
  * @param {string} [config.runner] - Default runner for agents in this group
  * @param {string} [config.skill] - Default skill for agents in this group
@@ -195,6 +208,9 @@ function normalizeStringList(value) {
 export function createGroup(cwd, config) {
   const groups = loadGroups(cwd);
   const existed = !!groups[config.name];
+  if (!existed && !(typeof config.name === 'string' && GROUP_NAME_PATTERN.test(config.name))) {
+    throw new Error(`Invalid group name "${config.name}". Use kebab-case: lowercase letters and digits separated by single hyphens (e.g. "my-team").`);
+  }
 
   groups[config.name] = {
     ...(groups[config.name]?.__agentColumns ? { __agentColumns: groups[config.name].__agentColumns } : {}),
@@ -203,6 +219,7 @@ export function createGroup(cwd, config) {
       : {}),
     provider: config.provider || null,
     model: config.model || null,
+    reasoningEffort: config.reasoningEffort || null,
     profiles: Array.isArray(config.profiles) ? config.profiles : [],
     roles: normalizeGroupRoles(config.roles),
     runner: config.runner || null,
