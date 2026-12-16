@@ -24,6 +24,10 @@ const GIT_HISTORY_DENY_PATTERNS = Object.freeze({
   'git branch -d*': 'deny',
   'git checkout*': 'deny',
   'git switch*': 'deny',
+  'git revert*': 'deny',
+  'git pull*': 'deny',
+  'git am*': 'deny',
+  'git update-ref*': 'deny',
 });
 
 /**
