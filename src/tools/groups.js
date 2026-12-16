@@ -15,6 +15,69 @@ import { defaultProvider, isProviderEnabled } from '../runner/provider-policy.js
 const GROUPS_FILE = 'resource-groups.json';
 const GROUPS_STATE_FILE = 'resource-group-states.json';
 
+export const DEFAULT_GROUP_ROLES = Object.freeze([
+  'main',
+  'orchestrate',
+  'execute',
+  'audit',
+  'consult',
+]);
+
+function normalizeRoleEntry(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  let profiles = Array.isArray(entry.profiles) ? entry.profiles : [];
+  let first = profiles[0] || null;
+  return {
+    provider: first?.provider || entry.provider || null,
+    model: first?.model || entry.model || null,
+    profiles,
+    approval_mode: entry.approval_mode || entry.approvalMode || null,
+    max_agents: entry.max_agents ?? null,
+    timeout: entry.timeout ?? null,
+    allowed_tools: normalizeStringList(entry.allowed_tools || entry.allowedTools),
+    rotation_mode: entry.rotation_mode || 'error_fallback',
+  };
+}
+
+function normalizeGroupRoles(roles) {
+  if (!roles || typeof roles !== 'object' || Array.isArray(roles)) return null;
+  let result = {};
+  for (let [rawKey, entry] of Object.entries(roles)) {
+    let key = typeof rawKey === 'string' ? rawKey.trim().toLowerCase() : '';
+    if (!key) continue;
+    let normalized = normalizeRoleEntry(entry);
+    if (normalized) result[key] = normalized;
+  }
+  return Object.keys(result).length > 0 ? result : null;
+}
+
+/**
+ * Resolve role-specific config within a resource group, falling back to the group's top-level defaults.
+ *
+ * @param {object|null|undefined} group
+ * @param {string|null|undefined} roleOrStage
+ * @returns {object|null}
+ */
+export function resolveGroupRole(group, roleOrStage) {
+  if (!group || typeof group !== 'object') return null;
+  let key = typeof roleOrStage === 'string' ? roleOrStage.trim().toLowerCase() : '';
+  let roleEntry = key && group.roles && typeof group.roles === 'object' ? group.roles[key] : null;
+  if (!roleEntry) return group;
+  return {
+    ...group,
+    provider: roleEntry.provider || group.provider || null,
+    model: roleEntry.model || group.model || null,
+    profiles: Array.isArray(roleEntry.profiles) && roleEntry.profiles.length > 0
+      ? roleEntry.profiles
+      : (Array.isArray(group.profiles) ? group.profiles : []),
+    approval_mode: roleEntry.approval_mode || group.approval_mode || null,
+    max_agents: roleEntry.max_agents ?? group.max_agents ?? null,
+    timeout: roleEntry.timeout ?? group.timeout ?? null,
+    allowed_tools: roleEntry.allowed_tools || group.allowed_tools || null,
+    rotation_mode: roleEntry.rotation_mode || group.rotation_mode || 'error_fallback',
+  };
+}
+
 /**
  * Get path to group-states.json for a project.
  *
@@ -137,6 +200,7 @@ export function createGroup(cwd, config) {
     provider: config.provider || null,
     model: config.model || null,
     profiles: Array.isArray(config.profiles) ? config.profiles : [],
+    roles: normalizeGroupRoles(config.roles),
     runner: config.runner || null,
     skill: config.skill || null,
     policy: config.policy || null,
