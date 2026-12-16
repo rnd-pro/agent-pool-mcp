@@ -197,6 +197,7 @@ export function createGroup(cwd, config) {
   const existed = !!groups[config.name];
 
   groups[config.name] = {
+    ...(groups[config.name]?.__agentColumns ? { __agentColumns: groups[config.name].__agentColumns } : {}),
     ...(Array.isArray(groups[config.name]?.__agentAssignments)
       ? { __agentAssignments: groups[config.name].__agentAssignments }
       : {}),
@@ -224,9 +225,17 @@ export function createGroup(cwd, config) {
 }
 
 /** Move one cloud agent between local groups without rewriting shared Team Memory. */
-export function assignCloudAgent(cwd, slug, group) {
+export function assignCloudAgent(cwd, slug, group, column = undefined) {
   groupsFile(cwd).update(groups => {
     if (group && !Object.hasOwn(groups, group)) throw new Error('Unknown resource group');
+    if (column !== undefined) {
+      if (!group) throw new Error('A column assignment requires a resource group');
+      let config = groups[group];
+      if (column && !['main', 'orchestrate', 'execute', 'audit', 'consult'].includes(column)
+        && !Object.hasOwn(config.roles ?? {}, column)) throw new Error('Unknown role column');
+      config.__agentColumns = { ...config.__agentColumns, [slug]: column };
+      return;
+    }
     for (let [name, config] of Object.entries(groups)) {
       let assigned = config.__agentAssignments ?? [];
       if (!Array.isArray(assigned)) throw new Error('Invalid agent assignments');
