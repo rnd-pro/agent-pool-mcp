@@ -19,7 +19,8 @@
  * execute: the file-writing tools are removed from the run (`--disallowedTools`) and the same PreToolUse
  * hook refuses them, any shell command that is not read-only, and any MCP tool that is not a read (the
  * Portal hub's `call_tool` is judged by the tool it calls), also inside native sub-agents. The workflow
- * board's decompose action stays open: it is the delegation path. A hook that cannot read its event or
+ * board's decompose action stays open: it is the delegation path, and the run may record its planning and
+ * answer the owner on its own card, and move that card through `transition`. A hook that cannot read its event or
  * the run's guard refuses the call.
  *
  * The orchestrator's commit decision (`commit_review`, `commit_card`) is allowed on its waiting card only, and
@@ -67,7 +68,7 @@ import { accessEnv, deniedIdIn, googleShellRefusal, readAgentAccess } from './ag
 import { exactModel, modelTierOf, readModelRouting } from './model-routing.js';
 import { isModelDisabled } from './model-restrictions.js';
 import { evaluateHostAdmission } from './host-admission.js';
-import { gitHistoryWrite, isCommitDecisionCall, isOwnerAnswerCall, isPlanningRecordCall, isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall } from './read-only-calls.js';
+import { gitHistoryWrite, isCommitDecisionCall, isOwnCardTransitionCall, isOwnerAnswerCall, isPlanningRecordCall, isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall } from './read-only-calls.js';
 import { claimSubagentSlot, managedChildReason, MANAGED_CHILD_HINT, routeSubagentCall } from './subagent-routing.js';
 import { consultationBuiltInTools, decideConsultationTool } from './consultation-guard.js';
 import { operationGuardRefusal } from '../operations/command-classes.js';
@@ -344,6 +345,7 @@ export function decideToolUse(event, guard, { admit = () => evaluateHostAdmissio
   if (tool.startsWith('mcp__') && !isReadOnlyMcpCall(tool, event?.tool_input)
     && !isPlanningRecordCall(tool, event?.tool_input, guard.workItemId)
     && !isOwnerAnswerCall(tool, event?.tool_input, guard.workItemId)
+    && !isOwnCardTransitionCall(tool, event?.tool_input, guard.workItemId)
     && !isCommitDecisionCall(tool, event?.tool_input, guard.commitDecisionCardId)) {
     return `${orchestrateOnly} Only reading MCP tools run here. ${redirect}`;
   }

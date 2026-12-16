@@ -383,6 +383,44 @@ describe('orchestrate-only stages', () => {
     }), /Only reading MCP tools/);
   });
 
+  it('admits a transition of the run card only, directly and through the hub call_tool', () => {
+    let guard = claudeRunGuard({
+      stage: 'orchestrate',
+      workItemId: 'card-1',
+    }, policy);
+    let decide = (tool, input) => decideToolUse({
+      tool_name: tool,
+      tool_input: input,
+    }, guard, {
+      admit: admitted,
+    });
+    let route = {
+      action: 'transition',
+      cardId: 'card-1',
+      toColumnId: 'audit',
+    };
+    assert.equal(decide('mcp__agent-portal__workflow_board', route), null);
+    assert.equal(decide('mcp__agent-portal__call_tool', {
+      name: 'workflow_board',
+      arguments: route,
+    }), null);
+    assert.match(decide('mcp__agent-portal__workflow_board', {
+      ...route,
+      cardId: 'card-2',
+    }), /Only reading MCP tools/);
+    assert.match(decide('mcp__agent-portal__call_tool', {
+      name: 'workflow_board',
+      arguments: {
+        ...route,
+        cardId: 'card-2',
+      },
+    }), /Only reading MCP tools/);
+    assert.match(decide('mcp__agent-portal__workflow_board', {
+      ...route,
+      force: true,
+    }), /Only reading MCP tools/, 'force would start an orchestration past the active run of the card');
+  });
+
   it('admits the planning record on the run card: roleChoice and skillSelections, directly and through the hub call_tool', () => {
     let guard = claudeRunGuard({
       stage: 'orchestrate',

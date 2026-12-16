@@ -315,6 +315,22 @@ export function isOwnerAnswerCall(tool, input = {}, workItemId = null) {
 }
 
 /**
+ * Whether an MCP call moves the run's own card through the board's transition engine (`workflow_board` `transition`
+ * for `workItemId`, e.g. routing it back to audit). The engine still gates the target column; other cards stay refused,
+ * and so does a `force` transition, which would start an orchestration past the card's active run.
+ *
+ * @param {string} tool
+ * @param {object} [input]
+ * @param {string|null} [workItemId] the card the run works on; no card means no transition
+ * @returns {boolean}
+ */
+export function isOwnCardTransitionCall(tool, input = {}, workItemId = null) {
+  let target = mcpCallTarget(tool, input);
+  if (target.name !== BOARD_TOOL || target.args.action !== 'transition' || target.args.force) return false;
+  return Boolean(workItemId) && target.args.cardId === workItemId;
+}
+
+/**
  * Whether an MCP call is the project orchestrator's commit decision on a card: `workflow_board` `commit_review` or
  * `commit_card` for `cardId`. The caller passes the card only while it waits for its commit decision.
  *
