@@ -41,7 +41,7 @@ import { listSkills, getSkillContent, createSkill, deleteSkill, provisionSkill }
 import { consultPeer } from './tools/consult.js';
 import { addSchedule, listSchedules, removeSchedule, getScheduledResults, getDaemonStatus } from './scheduler/scheduler.js';
 import { createPipeline, listPipelines, runPipeline, getRun, listRuns, cancelRun, signalStepComplete, bounceBack } from './scheduler/pipeline.js';
-import { createGroup, listGroups, getGroup, deleteGroup, getGroupNextProfile } from './tools/groups.js';
+import { createGroup, listGroups, getGroup, deleteGroup, getGroupNextProfile, resolveGroupRole } from './tools/groups.js';
 import { sendMessage, getMessages } from './tools/messaging.js';
 import { saveScript, listScripts } from './tools/scripts.js';
 import { getBoardStore } from './tools/board-store.js';
@@ -946,7 +946,9 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     || args.resourceGroup
     || (hasExplicitRuntimeRoute ? null : agentDef?.resourceGroup)
     || null;
-  const resourceGroup = resourceGroupName ? getGroup(cwd, resourceGroupName) : null;
+  const rawResourceGroup = resourceGroupName ? getGroup(cwd, resourceGroupName) : null;
+  const resourceGroupRole = args.stage || args.role || args.agent || args.agent_slug || null;
+  const resourceGroup = rawResourceGroup ? resolveGroupRole(rawResourceGroup, resourceGroupRole) : null;
   const resourceProfile = resourceGroupName && resourceGroup
     ? getGroupNextProfile(cwd, resourceGroupName, resourceGroup)
     : { provider: null, model: null, profile: null };
@@ -2033,6 +2035,7 @@ function handleCreateGroup(args) {
     provider: args.provider,
     model: args.model,
     profiles: args.profiles,
+    roles: args.roles,
     runner: args.runner,
     skill: args.skill,
     policy: args.policy,

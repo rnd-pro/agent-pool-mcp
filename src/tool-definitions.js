@@ -670,6 +670,34 @@ export function getToolDefinitions(ctx = {}) {
           },
           description: 'Ordered provider/model profiles for this resource group. First profile is used by default; round_robin rotates.',
         },
+        roles: {
+          type: 'object',
+          additionalProperties: {
+            type: 'object',
+            properties: {
+              provider: { type: 'string', enum: ['codex', 'antigravity', 'opencode', 'claude'] },
+              model: { type: 'string' },
+              profiles: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    provider: { type: 'string', enum: ['codex', 'antigravity', 'opencode', 'claude'] },
+                    model: { type: 'string' },
+                    ...PROVIDER_REASONING_EFFORT_PROPERTY,
+                    ...PROVIDER_SERVICE_TIER_PROPERTY,
+                    allowed_tools: { type: 'array', items: { type: 'string' } },
+                  },
+                },
+              },
+              approval_mode: { type: 'string', enum: ['yolo', 'auto_edit', 'plan'] },
+              max_agents: { type: 'number' },
+              timeout: { type: 'number' },
+              rotation_mode: { type: 'string', enum: ['error_fallback', 'round_robin'] },
+            },
+          },
+          description: 'Per-role provider/model/fallback bindings inside this resource group (e.g. main, orchestrate, execute, audit, consult).',
+        },
         runner: { type: 'string', description: 'Default runner for agents in this group.' },
         skill: { type: 'string', description: 'Default skill activated for all agents in this group.' },
         policy: { type: 'string', description: 'Default policy restricting agent permissions.' },
