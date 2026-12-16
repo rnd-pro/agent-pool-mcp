@@ -13,9 +13,11 @@ import {
   claudeRunGuard,
   countGuardRefusals,
   decideToolUse,
+  isReadOnlyCheckCommand,
   isReadOnlyCommand,
 } from '../src/runner/claude-run-guard.js';
 import { clearWakes, requestWake } from '../src/runner/run-wakes.js';
+import { gitHistoryWrite } from '../src/runner/read-only-calls.js';
 
 const policy = builtInModelRouting();
 const admitted = () => ({
@@ -909,5 +911,231 @@ describe('live wakes of a running task', () => {
     requestWake(controlFile, { wakeId: 'w4', message: 'Too late.' });
     clearWakes(controlFile);
     assert.equal(fs.readdirSync(tmp).filter(name => name.startsWith('wake-clear.wake-')).length, 0);
+  });
+});
+
+describe('read-only shell parser', () => {
+  let refusedByBoth = [
+    String.raw`echo \" > f \"`,
+    "ls # ' \nrm x",
+    'echo x > /dev/nullx',
+    'echo x >&1file',
+    'echo x >&file',
+    'echo x >|f',
+    'echo x 2>>f',
+    'cat <<EOF\nx\nEOF',
+    'cat <(rm x)',
+    'echo $(rm x)',
+    'echo "$(rm x)"',
+    'echo "`rm x`"',
+    'find . -fprint0 out',
+    'find . "-delete"',
+    'find . -exec rm {} \\;',
+    'sort -o out.txt in.txt',
+    'sort --output=out.txt in.txt',
+    'sort --out=out in',
+    'sort -ro out in',
+    'sort --compress-program=sh in',
+    'echo x | sort -ofile',
+    'uniq in out',
+    'tree -o out.txt',
+    'rg --pre cmd pattern',
+    'git diff --output=f',
+    'git log --output f',
+    'git show --output=f HEAD',
+    'git branch newref',
+    'git branch -D x',
+    'git branch -m a b',
+    'git branch --set-upstream-to=origin/x',
+    'uniq src/a*.js',
+    'uniq src/?.txt',
+    'uniq src/[ab].txt',
+    'uniq -c src/a*.js',
+    'git branch --sort x*',
+    'date -r src/*',
+    'git remote add x url',
+    'git remote set-url x url',
+    'git remote remove x',
+    'date -s "2020-01-01"',
+    'date --set=x',
+    "sed 's/a/b/w out' f",
+    "sed 'w out' f",
+    'sed e f',
+    "sed 's/a/b/e' f",
+    'sed -f script f',
+    'sed -i s/a/b/ f',
+    'file -C',
+    "sed -n '1,5p;w out' x",
+    'find . -fls out',
+    'echo x | sort -o f',
+    'node --test --test-reporter=spec --test-update-snapshots tests/a.test.js',
+    'git branch --contains HEAD newbr',
+    'file --compile x',
+    'git -c core.fsmonitor="rm -rf x" status',
+    'git --exec-path=/tmp/x log',
+    'node --test --test-reporter-destination=out.txt tests/a.test.js',
+    'node --test --test-reporter-destination out.txt tests/a.test.js',
+    'node --test --test-update-snapshots tests/a.test.js',
+    'node --import data:text/javascript,x --test tests/a.test.js',
+    'node --import ../x.js --test tests/a.test.js',
+    'node --import /abs/x.js --test tests/a.test.js',
+    'node --import ./a.js tests/a.test.js',
+    'npm --prefix ../other test',
+    'npm --prefix /abs test',
+    'node scripts/other.js',
+    'node scripts/fail-at-base.js tests/a.test.js',
+    'node scripts/fail-at-base.js --base -x tests/a.test.js',
+    'node scripts/fail-at-base.js --base x ../a.test.js',
+    'node scripts/fail-at-base.js --base x /etc/a.test.js',
+    'node scripts/fail-at-base.js --base x',
+    'sort -oout.txt in',
+    'sort -ro out in',
+    'sort -T dir in',
+    'sort {-o,out} in',
+    'sort ${x:--oout} in',
+    'sort $x in',
+    'git diff $x',
+    'git show "$x"',
+    'date -s2020-01-01',
+    'date -s@0',
+    'date 010100002027',
+    'date -u 010100002027',
+    'tree -oout.txt',
+    'tree -RH src',
+    'rg {--pre=rm,x} .',
+    'sed {-i,s/a/b/} f',
+    'echo {a..b}',
+    'git branch --abbrev newb',
+    'git grep -O vim x',
+    'git grep -nO vim x',
+    'git grep --open-files-in-pager=vim x',
+    'npm test -- --test-reporter-destination=out.txt',
+    'npm --prefix packages/x run check:types -- --out x',
+    'npx eslint --cache src',
+    'npx eslint --cache-location x src',
+    'echo \'touch x\' | sed -ee -',
+    'echo \'touch x\' | sed -e e -',
+    'echo a | uniq - out',
+    'uniq -- -a out',
+    String.raw`sort {\},-o/tmp/x} in`,
+    'sort {x{}y,-o/tmp/x} in',
+    'sort {"}",-o/tmp/x} in',
+    'sort {"a b",-o/tmp/x} in',
+    'git branch "1">/dev/null',
+    'uniq a "1">/dev/null',
+    'node --test --test-reporter=data:text/javascript,x tests/a.test.js',
+    'node --test --test-reporter data:text/javascript,x tests/a.test.js',
+    'node --test --test-reporter=/tmp/reporter.js tests/a.test.js',
+    'node --test /tmp/x.test.js',
+    'npm test -- --import=data:text/javascript,x',
+    'npm test -- --test-reporter=data:text/javascript,x',
+    'npm run test:unit -- --require ./x.js',
+    String.raw`npm test '--node-options=--import=data:text/javascript,import("node:fs")'`,
+    'npm test --script-shell=./x',
+    'npm test --prefix=/abs',
+    'npm run test:unit --node-options=x',
+    'npm run lint -- --fix',
+    'npm test -- --env-file=x',
+    'npm test -- --test-update-snapshots',
+    "npm --prefix packages/x test '--node-options=x'",
+    'pnpm test --script-shell=./x',
+    'yarn test --node-options=x',
+  ];
+  let allowed = [
+    String.raw`echo \" hi`,
+    'ls # hi',
+    'echo x > /dev/null',
+    'echo x 2> /dev/null',
+    'echo x 2>&1',
+    'echo x >&2',
+    'cat f 2>/dev/null',
+    String.raw`grep "\$(" f`,
+    String.raw`grep -n "\`x\`" f`,
+    "grep -n '`x`' f",
+    'grep -A 3 "\\`x\\`" f',
+    "grep -B2 -C1 '$(' f",
+    'sed -n 1,40p src/a.js',
+    "sed -n '/some/p' f",
+    "sed -n '$p' f",
+    'sort -rn in',
+    'uniq -f 1 in',
+    'tree -L 2 src',
+    'rg -o pattern',
+    'git branch --list "feat*"',
+    'git branch -a',
+    'git branch --show-current',
+    'uniq -c src/a.txt',
+    'cat x | uniq -c',
+    "uniq 'src/a*.js'",
+    String.raw`uniq src/a\*.js`,
+    'git branch --list "feat/*"',
+    'ls src/*.js',
+    'grep x src/*.js',
+    'node --test tests/*.test.js',
+    'git remote -v',
+    'git remote show origin',
+    'git diff --stat',
+    'git log --oneline -5',
+    'date +%Y',
+    'file -b x',
+    'date -Iseconds',
+    'date -u +%Y-%m-%d',
+    'date -v+1d +%F',
+    'git show stash@{0}',
+    'git show HEAD@{1}',
+    'git log stash@{0}..HEAD',
+    'sed -n -e 1p src/a.js',
+    'uniq -s 1 in',
+    'node --test --test-reporter spec tests/a.test.js',
+    'node --test --test-reporter=junit tests/a.test.js',
+    'git grep -e -O x',
+    'cat "$HOME/f"',
+    'echo $HOME',
+    'node --import ./tests/_ledger-setup.js --test tests/a.test.js',
+    'node --import ./a.js --import ./b.js --test --test-reporter=spec tests/a.test.js',
+    'node --test --test-reporter-destination=stdout tests/a.test.js',
+    'npm --prefix packages/agent-pool-mcp test',
+    'npm --prefix packages/x run check:types',
+    'node scripts/fail-at-base.js --base a960438 tests/claude-run-guard.test.js',
+    'node packages/agent-pool-mcp/scripts/fail-at-base.js --base HEAD~1 packages/agent-pool-mcp/tests/a.test.js',
+    'npm test',
+    'npm run lint',
+    'npm run test:unit -- --grep x',
+    'npm test -- --grep=x --test-name-pattern "a b"',
+    'npm run test:unit -- --test-concurrency=1 --test-timeout 5000 --test-only',
+  ];
+  let readOnlyOnly = [
+    'node --import ./tests/_ledger-setup.js --test tests/a.test.js',
+    'npm --prefix packages/x test',
+    'node --test --test-reporter-destination=stdout tests/a.test.js',
+    'node scripts/fail-at-base.js --base a960438 tests/claude-run-guard.test.js',
+    'node packages/agent-pool-mcp/scripts/fail-at-base.js --base HEAD~1 packages/agent-pool-mcp/tests/a.test.js',
+  ];
+
+  it('refuses writes hidden by escapes, comments, redirections, substitutions and flags', () => {
+    for (let command of refusedByBoth) {
+      assert.equal(isReadOnlyCheckCommand(command), false, command);
+      assert.equal(isReadOnlyCommand(command), false, command);
+    }
+  });
+
+  it('allows escaped or single-quoted backticks and $( in grep patterns, comments and harmless redirections', () => {
+    for (let command of allowed) {
+      assert.equal(isReadOnlyCheckCommand(command), true, command);
+    }
+  });
+
+  it('names a git history write that a parameter expansion can hide in the subcommand', () => {
+    for (let command of ['git ${x}commit -m a', 'git "$x" commit', 'git $sub push', 'git commit -m a']) {
+      assert.notEqual(gitHistoryWrite(command), null, command);
+    }
+    assert.equal(gitHistoryWrite('git status'), null);
+  });
+
+  it('allows the check forms only for checks, not for the orchestrate read-only commands', () => {
+    for (let command of readOnlyOnly) {
+      assert.equal(isReadOnlyCheckCommand(command), true, command);
+      assert.equal(isReadOnlyCommand(command), false, command);
+    }
   });
 });
