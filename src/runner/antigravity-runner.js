@@ -24,23 +24,31 @@ function withExecutionNotes(prompt, policy, includeDirs) {
   return `[AGENT POOL EXECUTION NOTES]\n${notes.join('\n')}\n[/AGENT POOL EXECUTION NOTES]\n\n${prompt}`;
 }
 
-function buildAntigravityArgs({ prompt, cwd, model, approvalMode, sessionId, policy, includeDirs, teamInstructions, runContext }) {
+function buildAntigravityArgs({ prompt, model, approvalMode, sessionId, policy, includeDirs, teamInstructions, runContext }) {
   let finalPrompt = withExecutionNotes(withTeamInstructions(prompt, {
     teamInstructions,
     runContext,
   }), policy, includeDirs);
   let args = [];
   if (sessionId) args.push('--conversation', sessionId);
-  args.push('-p', finalPrompt);
-  if (cwd) args.push('--cwd', cwd);
+  args.push('-p', finalPrompt, '--output-format', 'stream-json');
+
+  for (let dir of includeDirs ?? []) {
+    if (dir) args.push('--add-dir', dir);
+  }
 
   let effectiveModel = model || loadConfig().defaultModel;
   if (effectiveModel && effectiveModel !== 'default') {
     args.push('--model', effectiveModel);
   }
 
-  if ((approvalMode ?? DEFAULT_APPROVAL_MODE) === 'yolo') {
+  let effectiveApproval = approvalMode ?? DEFAULT_APPROVAL_MODE;
+  if (effectiveApproval === 'yolo') {
     args.push('--dangerously-skip-permissions');
+  } else if (effectiveApproval === 'auto_edit') {
+    args.push('--mode', 'accept-edits');
+  } else if (effectiveApproval === 'plan') {
+    args.push('--mode', 'plan');
   }
   return args;
 }
@@ -58,13 +66,19 @@ function parseJsonEvent(line) {
 }
 
 function extractResponse(events, plainText) {
-  let messages = events.filter((e) => e.type === 'message');
-  let resultEvent = events.find((e) => e.type === 'result');
-  let responseText = messages
-    .filter((m) => m.role === 'assistant')
-    .map((m) => m.content ?? m.text ?? '')
-    .join('\n');
-  return resultEvent?.response ?? (responseText || plainText.trim());
+  let resultEvent = events.find((e) => e.event === 'result' || e.type === 'result');
+  let resultResponse = resultEvent?.result?.response ?? resultEvent?.response;
+  if (resultResponse) return resultResponse.trim();
+
+  let deltas = events
+    .filter((e) => e.event === 'step_update' && e.step_update?.step_type === 'agent_response' && e.step_update?.text_delta)
+    .map((e) => e.step_update.text_delta)
+    .join('');
+  if (deltas.trim()) return deltas.trim();
+
+  let messages = events.filter((e) => e.type === 'message' && e.role === 'assistant');
+  let responseText = messages.map((m) => m.content ?? m.text ?? '').join('\n');
+  return responseText || plainText.trim();
 }
 
 function extractToolCalls(events) {
@@ -88,17 +102,17 @@ function extractToolResults(events) {
 }
 
 function buildRunResult({ events, plainText, stderrData, code, sessionId, softTimeout, timeoutSeconds, stopped }) {
-  let resultEvent = events.find((e) => e.type === 'result');
-  let initEvent = events.find((e) => e.type === 'init');
+  let resultEvent = events.find((e) => e.event === 'result' || e.type === 'result');
+  let initEvent = events.find((e) => e.event === 'init' || e.type === 'init');
   let errors = events
-    .filter((e) => e.type === 'error')
-    .map((e) => e.message || JSON.stringify(e));
+    .filter((e) => e.type === 'error' || (e.event === 'result' && (e.result?.status === 'ERROR' || e.result?.error)))
+    .map((e) => e.result?.error || e.message || JSON.stringify(e));
   if (stderrData && code !== 0) errors.push(stderrData);
 
   return {
-    sessionId: initEvent?.session_id || resultEvent?.session_id || sessionId || null,
+    sessionId: initEvent?.conversation_id || resultEvent?.result?.conversation_id || initEvent?.session_id || resultEvent?.session_id || sessionId || null,
     response: extractResponse(events, plainText),
-    stats: resultEvent?.stats ?? null,
+    stats: resultEvent?.result?.usage ?? resultEvent?.stats ?? null,
     toolCalls: extractToolCalls(events),
     toolResults: extractToolResults(events),
     errors,
@@ -115,7 +129,7 @@ export function runAntigravityStreaming({ prompt, cwd, model, approvalMode, time
     let runner = getRunner(runnerId);
     let isRemote = runner.type === 'ssh';
     let effectiveCwd = cwd ?? process.cwd();
-    let args = buildAntigravityArgs({ prompt, cwd: isRemote ? null : effectiveCwd, model, approvalMode, sessionId, policy, includeDirs, teamInstructions, runContext });
+    let args = buildAntigravityArgs({ prompt, model, approvalMode, sessionId, policy, includeDirs, teamInstructions, runContext });
 
     let config = withRouteHardLimit(loadConfig(), hardTimeoutSeconds);
     let effectiveTimeout = timeout ?? config.limits.timeout;
@@ -258,7 +272,12 @@ export function runAntigravityStreaming({ prompt, cwd, model, approvalMode, time
         let parsed = parseJsonEvent(trimmed);
         if (parsed) {
           events.push(parsed);
-          if (parsed.type === 'result' || (parsed.type === 'message' && parsed.role === 'assistant')) {
+          if (
+            parsed.event === 'result'
+            || (parsed.event === 'step_update' && parsed.step_update?.state === 'DONE' && parsed.step_update?.step_type === 'agent_response')
+            || parsed.type === 'result'
+            || (parsed.type === 'message' && parsed.role === 'assistant')
+          ) {
             stepCount++;
             if (stepCount >= config.limits.maxSteps && child.exitCode === null) {
               console.error(`[antigravity-runner] MAX STEPS (${config.limits.maxSteps}) reached — killing PID ${child.pid}`);
