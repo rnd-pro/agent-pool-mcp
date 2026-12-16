@@ -145,8 +145,8 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
     });
 
     let args = sessionId
-      ? [...CODEX_HEADLESS_APPROVAL_ARGS, 'exec', 'resume', '--json']
-      : [...CODEX_HEADLESS_APPROVAL_ARGS, 'exec', '--json', '-s', sandboxMode(approvalMode)];
+      ? [...CODEX_HEADLESS_APPROVAL_ARGS, 'exec', 'resume', '--json', '--skip-git-repo-check']
+      : [...CODEX_HEADLESS_APPROVAL_ARGS, 'exec', '--json', '--skip-git-repo-check', '-s', sandboxMode(approvalMode)];
 
     let effectiveModel = model && model !== 'default' ? model : null;
     if (effectiveModel) {
