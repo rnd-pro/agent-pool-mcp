@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { trackChild, untrackChild } from './process-manager.js';
 import { withTeamInstructions } from './team-instructions.js';
-import { setTaskPid, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
+import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import {
@@ -151,6 +151,7 @@ export function runKimiStreaming({
 
     trackChild(child.pid, taskId ?? 'streaming', 'kimi-local');
     if (taskId) setTaskPid(taskId, child.pid);
+    if (taskId && sessionId) setTaskSessionId(taskId, sessionId);
 
     let events = [];
     let stderrData = '';
@@ -218,6 +219,7 @@ export function runKimiStreaming({
         try {
           let parsed = JSON.parse(trimmed);
           events.push(parsed);
+          if (taskId && parsed.session_id) setTaskSessionId(taskId, parsed.session_id);
 
           if (taskId) {
             let normalized = normalizeKimiEvent(parsed);

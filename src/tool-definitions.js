@@ -197,6 +197,7 @@ export function getToolDefinitions(ctx = {}) {
         },
         timeout: { type: 'number', description: 'Timeout in seconds. Default: 600 (10 minutes).' },
         session_id: { type: 'string', description: 'Resume an existing provider session/thread by ID. Supported by Antigravity, Codex, OpenCode, and Claude Code where available. Use list_sessions for Antigravity sessions.' },
+        fallback_prompt: { type: 'string', description: 'Full brief sent instead of prompt when the run starts a fresh session: a resumed session with no transcript, or a switch to another provider. Defaults to prompt.' },
         skill: { type: 'string', description: 'Activate a global or active workspace skill by name before executing the task. Use list_skills to see available skills.' },
         runner: { type: 'string', description: 'Runner ID from agent-pool.config.json. Default: "local". Use SSH runners for remote execution.' },
         policy: { type: 'string', description: 'Policy file for tool restrictions. Use built-in template name (e.g. "read-only", "safe-edit") or absolute path to .yaml policy file.' },

@@ -1141,14 +1141,11 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     }
   }
 
-  prompt = buildDelegatePrompt({
-    resolvedMode,
-    modeNotice,
-    scopeNotice,
-    resolvedContextPackage,
-    agentContext,
-    prompt,
-  });
+  const delegatePromptParts = { resolvedMode, modeNotice, scopeNotice, resolvedContextPackage, agentContext };
+  prompt = buildDelegatePrompt({ ...delegatePromptParts, prompt });
+  const fallbackPrompt = isNonEmptyString(args.fallback_prompt)
+    ? buildDelegatePrompt({ ...delegatePromptParts, prompt: args.fallback_prompt })
+    : null;
 
   const provider = primaryRoute.provider;
 
@@ -1223,6 +1220,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   };
   const taskOpts = {
     prompt,
+    fallbackPrompt,
     cwd,
     taskSecret,
     teamInstructions: isNonEmptyString(args.team_instructions) ? args.team_instructions : null,
@@ -1329,13 +1327,15 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
         result = makeProviderFailureResult(`provider ${profile.provider} cooling down after a rate limit until ${new Date(cooling.until).toISOString()}`);
       } else {
         let runFn = selectStreamingRunner(profile.provider, taskId);
+        let switchedProvider = index > 0 && profile.provider !== provider;
         let attemptOpts = {
           ...taskOpts,
+          prompt: switchedProvider ? (taskOpts.fallbackPrompt ?? taskOpts.prompt) : taskOpts.prompt,
           model: profile.model,
           reasoningEffort: profile.reasoningEffort,
           serviceTier: profile.serviceTier,
           allowedTools: mergeStringLists(args.allowedTools, args.allowed_tools, profile.allowedTools, taskOpts.allowedTools),
-          sessionId: index > 0 && profile.provider !== provider ? undefined : taskOpts.sessionId,
+          sessionId: switchedProvider ? undefined : taskOpts.sessionId,
           // The first attempt's native session id is the task id; a retry needs a fresh one.
           newSessionId: index === 0 ? taskId : randomUUID(),
           // The live model check judges every reported model against this attempt's route.

@@ -195,4 +195,22 @@ for (const event of events) console.log(JSON.stringify(event));
     assert.equal(server.url, 'http://portal.test/mcp?chatId=chat-1');
     assert.equal(server.headers['X-Agent-Portal-Task-Secret'], 'secret-1');
   });
+
+  it('reports the session id of a new run on its task when the stream names it, and a resumed id at launch', async () => {
+    let { runKimiStreaming } = await import('../src/runner/kimi-runner.js');
+    let { createTask, removeTask, setNotifyCallback } = await import('../src/tools/results.js');
+    let taskId = '2e8a5f3b-7d4c-4c9f-8a1e-6b0d2c3f4e5a';
+    let notified = [];
+    setNotifyCallback((id, type, data) => {
+      if (id === taskId && type === 'session') notified.push(data.sessionId);
+    });
+    createTask(taskId, 'hello', null, 'yolo', tmpDir, 'impl', null, null, null, null, null, {});
+    try {
+      await runKimiStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5, taskId, sessionId: 'session_abc123' });
+    } finally {
+      setNotifyCallback(null);
+      removeTask(taskId);
+    }
+    assert.deepEqual(notified, ['session_abc123', 'session_test']);
+  });
 });

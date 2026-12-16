@@ -337,6 +337,7 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
     let result = await runCodexStreaming({
       prompt: 'continue',
+      fallbackPrompt: 'FULL-BRIEF',
       cwd: tmpDir,
       sessionId: 'stale-thread',
       timeout: 5,
@@ -349,7 +350,7 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
     assert.deepEqual(args.slice(0, 6), ['-a', 'never', 'exec', '--json', '-s', 'danger-full-access']);
     assert.equal(args.includes('stale-thread'), false);
-    assert.match(args.at(-1), /continue$/);
+    assert.equal(args.at(-1), 'FULL-BRIEF', 'the fresh thread receives the fallback brief');
   });
 
   it('surfaces non-zero exit code and stderr from CLI when invalid/unknown settings are rejected by Codex CLI', async () => {
@@ -383,5 +384,23 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
 
     assert.equal(result.stopped?.reason, 'inactivity');
     assert.equal(result.stopped?.limitSeconds, 1);
+  });
+
+  it('reports the thread id of a new run on its task as the stream names it, and a resumed id at launch', async () => {
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    let { createTask, removeTask, setNotifyCallback } = await import('../src/tools/results.js');
+    let taskId = '1d7f4e29-6c3a-4b8e-9f2d-5a0c1b2e3d4f';
+    let notified = [];
+    setNotifyCallback((id, type, data) => {
+      if (id === taskId && type === 'session') notified.push(data.sessionId);
+    });
+    createTask(taskId, 'hello', null, 'yolo', tmpDir, 'impl', null, null, null, null, null, {});
+    try {
+      await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5, taskId });
+    } finally {
+      setNotifyCallback(null);
+      removeTask(taskId);
+    }
+    assert.deepEqual(notified, ['thread-test']);
   });
 });

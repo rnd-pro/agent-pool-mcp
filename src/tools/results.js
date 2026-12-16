@@ -183,8 +183,9 @@ export function setTaskPid(taskId, pid) {
  */
 export function setTaskSessionId(taskId, sessionId) {
   const entry = taskStore.get(taskId);
-  if (entry && entry.status === 'running') {
+  if (entry && entry.status === 'running' && entry.reportedSessionId !== sessionId) {
     entry.sessionId = sessionId;
+    entry.reportedSessionId = sessionId;
     notifyTask(taskId, 'session', { sessionId, meta: getTaskMeta(taskId) });
   }
 }

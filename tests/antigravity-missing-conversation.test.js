@@ -1,0 +1,113 @@
+import { describe, it, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const MISSING_CONVERSATION_ID = '00000000-0000-4000-8000-00000000dead';
+const FALLBACK_PROMPT = 'FALLBACK BRIEF with the full context';
+
+let oldPath;
+let oldPortalConfigDir;
+let tmpDir;
+let callsLog;
+
+function writeFakeAgy() {
+  let file = path.join(tmpDir, 'agy');
+  fs.writeFileSync(file, `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.AGY_CALLS_LOG, JSON.stringify(args) + '\\n');
+if (process.env.AGY_STDERR) {
+  process.stderr.write(process.env.AGY_STDERR + '\\n');
+  process.exit(1);
+}
+const CONVERSATION = 'fresh-conversation-1';
+if (args.includes('--conversation')) {
+  let id = args[args.indexOf('--conversation') + 1];
+  let message = 'conversation "' + id + '" not found';
+  console.log(JSON.stringify({ event: 'result', result: { conversation_id: id, status: 'ERROR', response: '', error: message, num_turns: 0 } }));
+  process.stderr.write('error: ' + message + '\\n');
+  process.exit(1);
+}
+console.log(JSON.stringify({ event: 'init', conversation_id: CONVERSATION, init: { cwd: process.cwd(), tools: [] } }));
+console.log(JSON.stringify({ event: 'step_update', step_update: { conversation_id: CONVERSATION, step_index: 0, state: 'DONE', step_type: 'user_input' } }));
+console.log(JSON.stringify({ event: 'step_update', step_update: { conversation_id: CONVERSATION, step_index: 1, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'fresh answer' } }));
+console.log(JSON.stringify({ event: 'step_update', step_update: { conversation_id: CONVERSATION, step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: '\\n' } }));
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: CONVERSATION, status: 'SUCCESS', response: 'fresh answer\\n', num_turns: 1 } }));
+`);
+  fs.chmodSync(file, 0o755);
+}
+
+function readCalls() {
+  if (!fs.existsSync(callsLog)) return [];
+  return fs.readFileSync(callsLog, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+}
+
+function runOptions(overrides = {}) {
+  return {
+    prompt: 'original prompt',
+    fallbackPrompt: FALLBACK_PROMPT,
+    cwd: tmpDir,
+    timeout: 10,
+    approvalMode: 'yolo',
+    sessionId: MISSING_CONVERSATION_ID,
+    ...overrides,
+  };
+}
+
+describe('antigravity runs with a missing conversation', () => {
+  beforeEach(() => {
+    oldPath = process.env.PATH;
+    oldPortalConfigDir = process.env.PORTAL_CONFIG_DIR;
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antigravity-missing-conversation-'));
+    callsLog = path.join(tmpDir, 'calls.jsonl');
+    process.env.PORTAL_CONFIG_DIR = tmpDir;
+    process.env.AGY_CALLS_LOG = callsLog;
+    delete process.env.AGY_STDERR;
+    writeFakeAgy();
+    process.env.PATH = `${tmpDir}${path.delimiter}${oldPath}`;
+  });
+
+  afterEach(() => {
+    process.env.PATH = oldPath;
+    delete process.env.AGY_CALLS_LOG;
+    delete process.env.AGY_STDERR;
+    if (oldPortalConfigDir === undefined) {
+      delete process.env.PORTAL_CONFIG_DIR;
+    } else {
+      process.env.PORTAL_CONFIG_DIR = oldPortalConfigDir;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('restarts once in a fresh conversation with the fallback brief', async () => {
+    let { runAntigravityStreaming } = await import('../src/runner/antigravity-runner.js');
+    let result = await runAntigravityStreaming(runOptions());
+
+    let calls = readCalls();
+    assert.equal(calls.length, 2);
+    assert.ok(calls[0].includes('--conversation'));
+    assert.ok(!calls[1].includes('--conversation'));
+    assert.ok(calls[1][calls[1].indexOf('-p') + 1].includes(FALLBACK_PROMPT));
+    assert.match(result.response, /fresh answer/);
+  });
+
+  it('does not restart for a failure that is not a missing conversation', async () => {
+    process.env.AGY_STDERR = 'error: quota exceeded for this account';
+    let { runAntigravityStreaming } = await import('../src/runner/antigravity-runner.js');
+    let result = await runAntigravityStreaming(runOptions());
+
+    assert.equal(readCalls().length, 1);
+    assert.equal(result.exitCode, 1);
+  });
+
+  it('never passes a cwd flag, which the agy CLI does not define', async () => {
+    let { runAntigravityStreaming } = await import('../src/runner/antigravity-runner.js');
+    await runAntigravityStreaming(runOptions({ sessionId: null }));
+
+    let calls = readCalls();
+    assert.equal(calls.length, 1);
+    assert.ok(!calls[0].some(arg => arg === '--cwd' || arg === '-cwd'));
+  });
+});
