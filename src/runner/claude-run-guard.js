@@ -67,7 +67,7 @@ import { accessEnv, deniedIdIn, googleShellRefusal, readAgentAccess } from './ag
 import { exactModel, modelTierOf, readModelRouting } from './model-routing.js';
 import { isModelDisabled } from './model-restrictions.js';
 import { evaluateHostAdmission } from './host-admission.js';
-import { gitHistoryWrite, isCommitDecisionCall, isOwnerAnswerCall, isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall, isRoleChoiceCall } from './read-only-calls.js';
+import { gitHistoryWrite, isCommitDecisionCall, isOwnerAnswerCall, isPlanningRecordCall, isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall } from './read-only-calls.js';
 import { claimSubagentSlot, managedChildReason, MANAGED_CHILD_HINT, routeSubagentCall } from './subagent-routing.js';
 import { consultationBuiltInTools, decideConsultationTool } from './consultation-guard.js';
 import { operationGuardRefusal } from '../operations/command-classes.js';
@@ -342,7 +342,7 @@ export function decideToolUse(event, guard, { admit = () => evaluateHostAdmissio
     return `${orchestrateOnly} Only read-only shell commands run here. ${redirect}`;
   }
   if (tool.startsWith('mcp__') && !isReadOnlyMcpCall(tool, event?.tool_input)
-    && !isRoleChoiceCall(tool, event?.tool_input, guard.workItemId)
+    && !isPlanningRecordCall(tool, event?.tool_input, guard.workItemId)
     && !isOwnerAnswerCall(tool, event?.tool_input, guard.workItemId)
     && !isCommitDecisionCall(tool, event?.tool_input, guard.commitDecisionCardId)) {
     return `${orchestrateOnly} Only reading MCP tools run here. ${redirect}`;

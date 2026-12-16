@@ -383,6 +383,94 @@ describe('orchestrate-only stages', () => {
     }), /Only reading MCP tools/);
   });
 
+  it('admits the planning record on the run card: roleChoice and skillSelections, directly and through the hub call_tool', () => {
+    let guard = claudeRunGuard({
+      stage: 'orchestrate',
+      workItemId: 'card-1',
+    }, policy);
+    let decide = (tool, input) => decideToolUse({
+      tool_name: tool,
+      tool_input: input,
+    }, guard, {
+      admit: admitted,
+    });
+    let skills = {
+      execute: ['frontend-design: layout review'],
+    };
+    let roleChoice = {
+      execute: {
+        agent: 'tooling-engineer',
+        reason: 'Option change in the guard.',
+      },
+    };
+    let skillOnly = {
+      action: 'update_item',
+      cardId: 'card-1',
+      patch: {
+        skillSelections: skills,
+      },
+    };
+    let skillSnake = {
+      action: 'update_item',
+      cardId: 'card-1',
+      patch: {
+        skill_selections: skills,
+      },
+    };
+    let roleAndSkill = {
+      action: 'update_item',
+      cardId: 'card-1',
+      patch: {
+        metadata: { roleChoice },
+        skillSelections: skills,
+      },
+    };
+    assert.equal(decide('mcp__agent-portal__workflow_board', skillOnly), null);
+    assert.equal(decide('mcp__agent-portal__workflow_board', skillSnake), null);
+    assert.equal(decide('mcp__agent-portal__workflow_board', roleAndSkill), null);
+    assert.equal(decide('mcp__agent-portal__call_tool', {
+      name: 'workflow_board',
+      arguments: roleAndSkill,
+    }), null);
+    assert.match(decide('mcp__agent-portal__workflow_board', {
+      ...skillOnly,
+      patch: {
+        skillSelections: skills,
+        status: 'done',
+      },
+    }), /Only reading MCP tools/);
+    assert.match(decide('mcp__agent-portal__call_tool', {
+      name: 'workflow_board',
+      arguments: {
+        ...skillOnly,
+        patch: {
+          skillSelections: skills,
+          title: 'Renamed',
+        },
+      },
+    }), /Only reading MCP tools/);
+    assert.match(decide('mcp__agent-portal__workflow_board', {
+      ...skillOnly,
+      cardId: 'card-2',
+    }), /Only reading MCP tools/);
+    assert.match(decide('mcp__agent-portal__call_tool', {
+      name: 'workflow_board',
+      arguments: {
+        ...roleAndSkill,
+        cardId: 'card-2',
+      },
+    }), /Only reading MCP tools/);
+    let withoutCard = claudeRunGuard({
+      stage: 'orchestrate',
+    }, policy);
+    assert.match(decideToolUse({
+      tool_name: 'mcp__agent-portal__workflow_board',
+      tool_input: skillOnly,
+    }, withoutCard, {
+      admit: admitted,
+    }), /Only reading MCP tools/);
+  });
+
   it('lets an orchestrator read Team Memory through the hub Google tools and refuses their writes', () => {
     let guard = claudeRunGuard({
       stage: 'orchestrate',

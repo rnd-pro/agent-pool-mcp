@@ -58,6 +58,7 @@ const BOARD_READ_OR_DELEGATE_ACTIONS = new Set([
   'decompose',
 ]);
 const HUB_CALL_TOOL = 'call_tool';
+const PLANNING_RECORD_PATCH_KEYS = new Set(['metadata', 'skillSelections', 'skill_selections']);
 const COMMIT_DECISION_ACTIONS = new Set([
   'commit_review',
   'commit_card',
@@ -255,24 +256,26 @@ export function isReadOnlyMcpCall(tool, input = {}) {
 }
 
 /**
- * Whether an MCP call only records the orchestrator's role choice on the card the run works on: `workflow_board`
- * `update_item` for that card, whose patch sets `metadata.roleChoice` and nothing else. The hub's `call_tool` is
- * judged by what it forwards.
+ * Whether an MCP call only records the orchestrator's planning on the card the run works on: `workflow_board`
+ * `update_item` for that card, whose patch holds `metadata.roleChoice` and/or the top-level `skillSelections`
+ * (`skill_selections` too) and nothing else. The hub's `call_tool` is judged by what it forwards.
  *
  * @param {string} tool
  * @param {object} [input]
- * @param {string|null} [workItemId] the card the run works on; no card means no role choice
+ * @param {string|null} [workItemId] the card the run works on; no card means no planning record
  * @returns {boolean}
  */
-export function isRoleChoiceCall(tool, input = {}, workItemId = null) {
+export function isPlanningRecordCall(tool, input = {}, workItemId = null) {
   let target = mcpCallTarget(tool, input);
   if (target.name !== BOARD_TOOL || target.args.action !== 'update_item') return false;
   if (!workItemId || target.args.cardId !== workItemId) return false;
   let patch = target.args.patch && typeof target.args.patch === 'object' ? target.args.patch : {};
-  if (Object.keys(patch).some(key => key !== 'metadata')) return false;
+  let patchKeys = Object.keys(patch);
+  if (patchKeys.length === 0 || patchKeys.some(key => !PLANNING_RECORD_PATCH_KEYS.has(key))) return false;
+  if (!patchKeys.includes('metadata')) return true;
   let metadata = patch.metadata && typeof patch.metadata === 'object' ? patch.metadata : {};
-  let keys = Object.keys(metadata);
-  return keys.length > 0 && keys.every(key => key === 'roleChoice');
+  let metadataKeys = Object.keys(metadata);
+  return metadataKeys.length > 0 && metadataKeys.every(key => key === 'roleChoice');
 }
 
 /**
