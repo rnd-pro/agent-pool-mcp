@@ -24,7 +24,7 @@ function withExecutionNotes(prompt, policy, includeDirs) {
   return `[AGENT POOL EXECUTION NOTES]\n${notes.join('\n')}\n[/AGENT POOL EXECUTION NOTES]\n\n${prompt}`;
 }
 
-function buildAntigravityArgs({ prompt, model, approvalMode, sessionId, policy, includeDirs, teamInstructions, runContext }) {
+function buildAntigravityArgs({ prompt, model, approvalMode, sessionId, policy, includeDirs, teamInstructions, runContext, runGuard = null }) {
   let finalPrompt = withExecutionNotes(withTeamInstructions(prompt, {
     teamInstructions,
     runContext,
@@ -42,13 +42,18 @@ function buildAntigravityArgs({ prompt, model, approvalMode, sessionId, policy, 
     args.push('--model', effectiveModel);
   }
 
-  let effectiveApproval = approvalMode ?? DEFAULT_APPROVAL_MODE;
+  let effectiveApproval = (runGuard?.readOnly || runGuard?.orchestrateOnly)
+    ? 'plan'
+    : (approvalMode ?? DEFAULT_APPROVAL_MODE);
   if (effectiveApproval === 'yolo') {
     args.push('--dangerously-skip-permissions');
   } else if (effectiveApproval === 'auto_edit') {
     args.push('--mode', 'accept-edits');
   } else if (effectiveApproval === 'plan') {
     args.push('--mode', 'plan');
+  }
+  if (runGuard) {
+    args.push('--sandbox');
   }
   return args;
 }
@@ -124,12 +129,12 @@ function buildRunResult({ events, plainText, stderrData, code, sessionId, softTi
   };
 }
 
-export function runAntigravityStreaming({ prompt, cwd, model, approvalMode, timeout, sessionId, taskId, runner: runnerId, policy, includeDirs, chat_id, taskSecret, teamInstructions = null, runContext = null, hardTimeoutSeconds = null }) {
+export function runAntigravityStreaming({ prompt, cwd, model, approvalMode, timeout, sessionId, taskId, runner: runnerId, policy, includeDirs, chat_id, taskSecret, teamInstructions = null, runContext = null, hardTimeoutSeconds = null, runGuard = null }) {
   return new Promise((resolve) => {
     let runner = getRunner(runnerId);
     let isRemote = runner.type === 'ssh';
     let effectiveCwd = cwd ?? process.cwd();
-    let args = buildAntigravityArgs({ prompt, model, approvalMode, sessionId, policy, includeDirs, teamInstructions, runContext });
+    let args = buildAntigravityArgs({ prompt, model, approvalMode, sessionId, policy, includeDirs, teamInstructions, runContext, runGuard });
 
     let config = withRouteHardLimit(loadConfig(), hardTimeoutSeconds);
     let effectiveTimeout = timeout ?? config.limits.timeout;

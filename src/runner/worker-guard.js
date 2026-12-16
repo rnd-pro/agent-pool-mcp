@@ -7,7 +7,7 @@
  * @module agent-pool/runner/worker-guard
  */
 
-export const HOOK_GUARDED_PROVIDERS = Object.freeze(['claude', 'codex', 'opencode']);
+export const HOOK_GUARDED_PROVIDERS = Object.freeze(['claude', 'codex', 'opencode', 'antigravity']);
 
 /**
  * @param {string[]} providers providers the launch may run on (the route and its fallbacks)
