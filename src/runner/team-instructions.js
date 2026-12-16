@@ -17,6 +17,14 @@ import { getGlobalConfigPath } from '../runtime/paths.js';
 
 export const LOCAL_FALLBACK_MARK = '[LOCAL FALLBACK, not from Team Memory]';
 
+export const PORTAL_EXECUTION_MODE_PREAMBLE = [
+  '[AGENT PORTAL EXECUTION MODE]',
+  'You are running inside an automated Agent Portal workflow step, not an interactive IDE chat with a user.',
+  'Interactive IDE startup rituals (mode menus, consultation pickers, asking the user before routine scoped steps) do not apply here.',
+  'Operate strictly within the assigned step role, scoped skills, run context, permissions, and safety/hygiene boundaries below.',
+  '[/AGENT PORTAL EXECUTION MODE]',
+].join('\n');
+
 /**
  * @param {NodeJS.ProcessEnv} [env]
  * @returns {string}
@@ -75,9 +83,11 @@ export function teamInstructions(provided, env = process.env) {
  * @returns {string[]}
  */
 export function instructionParts({ teamInstructions: provided = null, runContext = null } = {}) {
+  let cleanContext = typeof runContext === 'string' ? runContext.trim() : '';
   return [
+    cleanContext ? PORTAL_EXECUTION_MODE_PREAMBLE : '',
     teamInstructions(provided).text,
-    typeof runContext === 'string' ? runContext.trim() : '',
+    cleanContext,
   ].filter(Boolean);
 }
 
