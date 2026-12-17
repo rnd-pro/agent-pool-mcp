@@ -21,7 +21,7 @@
  * @module agent-pool/tools/consult
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { selectStreamingRunner } from '../runner/provider-runners.js';
 import { getTaskSecretStore } from '../runner/task-secret-store.js';
 import { resolveExecutionRoute, routeRefusalResult } from '../runner/execution-route.js';
@@ -216,6 +216,8 @@ export function consultationAnswer(taskId, parentId, grant = null) {
   let structured = {
     taskId,
     parentTaskId: parentId,
+    consultationGrant: task?.result?.consultationGrant ?? null,
+    sessionId: task?.result?.sessionId ?? task?.sessionId ?? null,
     status,
     verdict,
     mode: grant?.mode ?? null,
@@ -344,6 +346,8 @@ function initiatorOf(args) {
  * @param {string[]} [args.resources] - Resources to read, within the granted ones; default: every granted one
  * @param {string} [args.acceptance] - Acceptance criteria of the artifact (review)
  * @param {string} [args.artifacts] - Artifact paths and revisions (review)
+ * @param {string} [args.session_id]
+ * @param {string} [args.consultation_grant]
  * @param {boolean} [args.wait] - Return the verdict when the peer settles, instead of the task id now
  * @param {string} defaultCwd - Default working directory
  * @returns {object|Promise<object>} the MCP result; a promise with `wait`
@@ -406,6 +410,10 @@ export async function consultPeer(args, defaultCwd) {
   });
   const admission = await evaluate();
   const cwd = args.cwd ?? defaultCwd;
+  let grantKey = createHash('sha256').update(JSON.stringify([
+    initiatorScope?.projectId ?? args.project_id, initiatorScope?.workItemId, initiatorScope?.fingerprint,
+    route.provider, route.model, cwd, grant.mode, [...grant.resources].sort(),
+  ])).digest('hex');
   const limits = route.routing.limits ?? { softSeconds: loadConfig().limits.timeout, hardSeconds: loadConfig().limits.hardTimeoutMax };
   const timeout = consultTimeout(args.timeout, {
     timeout: limits.softSeconds,
@@ -450,6 +458,7 @@ export async function consultPeer(args, defaultCwd) {
         taskSecret,
         model: route.model,
         stage: 'consult',
+        ...(parent && args.session_id && args.consultation_grant === grantKey ? { sessionId: args.session_id } : {}),
         runGuard,
         approvalMode,
         timeout,
@@ -462,7 +471,7 @@ export async function consultPeer(args, defaultCwd) {
         failTask(taskId, routeCheck.message ?? result.routeViolation.message, result);
         return;
       }
-      completeTask(taskId, result);
+      completeTask(taskId, { ...result, consultationGrant: grantKey });
       if (parentId) recordConsultation(parentId, taskId, result?.stats);
     })
     .catch((err) => failTask(taskId, err.message));
