@@ -34,6 +34,29 @@ export const BUILTIN_GROUP_IDS = Object.freeze([
 
 const GROUP_NAME_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
+const TOLERANCE_KEYS = [
+  'maxAttempts', 'environmentFailureLimit', 'backoffMs', 'maxBackoffMs', 'orchestratorReturnCap',
+  'auditStartRetries', 'auditStartRetryMs', 'lostTaskResumeLimit', 'runStaleMs', 'heartbeatFreshnessMs', 'columnStaleAgeMs',
+];
+
+/**
+ * The tolerances a resource group (or one of its roles) sets for the work done on its models: how many attempts a
+ * card gets, how many failures of the environment it survives, how long a retry waits, how many returns an orchestrator
+ * gets, how often an audit start is retried, how long a run may be silent. Only positive integers are kept; an unset key leaves the host's default.
+ *
+ * @param {object|null|undefined} value
+ * @returns {{maxAttempts?: number, environmentFailureLimit?: number, backoffMs?: number, maxBackoffMs?: number, orchestratorReturnCap?: number}|null}
+ */
+export function normalizeTolerances(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  let result = {};
+  for (let key of TOLERANCE_KEYS) {
+    let number = Number(value[key]);
+    if (Number.isInteger(number) && number >= 1) result[key] = number;
+  }
+  return Object.keys(result).length > 0 ? result : null;
+}
+
 function normalizeRoleEntry(entry) {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
   let profiles = Array.isArray(entry.profiles) ? entry.profiles : [];
@@ -48,6 +71,7 @@ function normalizeRoleEntry(entry) {
     timeout: entry.timeout ?? null,
     allowed_tools: normalizeStringList(entry.allowed_tools || entry.allowedTools),
     rotation_mode: entry.rotation_mode || 'error_fallback',
+    tolerances: normalizeTolerances(entry.tolerances),
   };
 }
 
@@ -87,6 +111,7 @@ export function resolveGroupRole(group, roleOrStage) {
     timeout: roleEntry.timeout ?? group.timeout ?? null,
     allowed_tools: roleEntry.allowed_tools || group.allowed_tools || null,
     rotation_mode: roleEntry.rotation_mode || group.rotation_mode || 'error_fallback',
+    tolerances: normalizeTolerances({ ...group.tolerances, ...roleEntry.tolerances }),
   };
 }
 
@@ -269,6 +294,7 @@ export function createGroup(cwd, config) {
     model_tier: config.model_tier || null,
     opencode_catalog_override: config.opencode_catalog_override === true || config.opencodeCatalogOverride === true,
     rotation_mode: config.rotation_mode || 'error_fallback',
+    tolerances: normalizeTolerances(config.tolerances),
     created_at: existed ? groups[config.name].created_at : new Date().toISOString(),
     updated_at: new Date().toISOString(),
   };

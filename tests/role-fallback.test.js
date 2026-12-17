@@ -22,3 +22,14 @@ describe('roleFallbackProfiles', () => {
     assert.deepEqual(roleFallbackProfiles(codex, null), []);
   });
 });
+
+describe('group tolerances', () => {
+  it('keeps positive integers only and lets a role override its group', async () => {
+    let { normalizeTolerances, resolveGroupRole } = await import('../src/tools/groups.js');
+    assert.deepEqual(normalizeTolerances({ maxAttempts: 4, backoffMs: -1, bad: 3, maxBackoffMs: '9' }), { maxAttempts: 4, maxBackoffMs: 9 });
+    assert.equal(normalizeTolerances({}), null);
+    let group = { tolerances: { maxAttempts: 3, backoffMs: 1000 }, roles: { orchestrate: { tolerances: { maxAttempts: 8 } } } };
+    assert.deepEqual(resolveGroupRole(group, 'orchestrate').tolerances, { maxAttempts: 8, backoffMs: 1000 });
+    assert.deepEqual(resolveGroupRole(group, 'execute').tolerances, { maxAttempts: 3, backoffMs: 1000 });
+  });
+});
