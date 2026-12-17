@@ -82,3 +82,11 @@ describe('groupRouteReasoningEffort', () => {
     assert.equal(groupRouteReasoningEffort(null, { provider: 'codex' }), null);
   });
 });
+
+describe('the effort of a Portal route', () => {
+  it('keeps the source the Portal named unless the task overrides the effort', () => {
+    let portalRoute = { reasoningEffort: 'low', reasoningEffortSource: 'group team' };
+    assert.equal(reasoningEffortSource({}, { reasoningEffort: 'low' }, null, portalRoute), 'group team');
+    assert.equal(reasoningEffortSource({ reasoningEffort: 'high' }, { reasoningEffort: 'high' }, null, portalRoute), 'task');
+  });
+});

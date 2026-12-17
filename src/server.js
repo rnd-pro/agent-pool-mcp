@@ -44,7 +44,7 @@ import { listSkills, getSkillContent, createSkill, deleteSkill, provisionSkill }
 import { consultPeer } from './tools/consult.js';
 import { addSchedule, listSchedules, removeSchedule, getScheduledResults, getDaemonStatus } from './scheduler/scheduler.js';
 import { createPipeline, listPipelines, runPipeline, getRun, listRuns, cancelRun, signalStepComplete, bounceBack } from './scheduler/pipeline.js';
-import { createGroup, listGroups, getGroup, deleteGroup, getGroupNextProfile, groupRouteReasoningEffort, resolveGroupRole } from './tools/groups.js';
+import { createGroup, listGroups, getGroup, deleteGroup, getGroupNextProfile, resolveGroupRole } from './tools/groups.js';
 import { sendMessage, getMessages } from './tools/messaging.js';
 import { saveScript, listScripts } from './tools/scripts.js';
 import { getBoardStore } from './tools/board-store.js';
@@ -1019,10 +1019,9 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     ? [{
       provider: portalRoute.provider,
       model: portalRoute.model,
-      // The Portal's route has no effort of its own: the active resource group binds it per role.
+      // The Portal resolves the effort with the route (the active group's role binding); a task override wins.
       reasoningEffort: normalizeReasoningEffort(
-        args.reasoningEffort ?? args.reasoning_effort
-          ?? (['codex', 'claude'].includes(portalRoute.provider) ? groupRouteReasoningEffort(resourceGroup, portalRoute) : null),
+        args.reasoningEffort ?? args.reasoning_effort ?? portalRoute.reasoningEffort,
         portalRoute.provider
       ),
       serviceTier: args.serviceTier ?? args.service_tier ?? null,
@@ -1223,7 +1222,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     // resource group, or the group); the effort the runner really used is recorded with the result.
     ...(primaryRoute.reasoningEffort ? {
       reasoningEffort: primaryRoute.reasoningEffort,
-      reasoningEffortSource: reasoningEffortSource(args, primaryRoute, resourceGroup),
+      reasoningEffortSource: reasoningEffortSource(args, primaryRoute, resourceGroup, portalRoute),
     } : {}),
     ...(standing ? {
       reasoningEffort: effort.effort,
