@@ -57,6 +57,12 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
 } else if (process.env.CODEX_RUNNER_MODE === 'silent-after-start') {
   console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thread-test' }));
   setInterval(() => {}, 1000);
+} else if (process.env.CODEX_RUNNER_MODE === 'follow-up-plan') {
+  console.log(JSON.stringify({ type: 'turn.started' }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', phase: 'commentary', text: 'Inspecting' } }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'command_execution', status: 'failed', exit_code: 1 } }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', phase: 'final_answer', text: '{"status":"needs_follow_up","plan":"Delegate implementation"}' } }));
+  console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 2 } }));
 } else if (['structured-error', 'failed-turn', 'missing-turn', 'missing-response', 'unfinished-turn'].includes(process.env.CODEX_RUNNER_MODE)) {
   const mode = process.env.CODEX_RUNNER_MODE;
   console.log(JSON.stringify({ type: 'turn.started' }));
@@ -189,6 +195,22 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
       assert.ok(result.errors.length > 0, mode);
       assert.match(result.errors.join('\n'), /Tool call blocked by PreToolUse hook/, mode);
     }
+  });
+
+  it('accepts a completed follow-up plan after the orchestrate guard denies a command', async () => {
+    process.env.CODEX_RUNNER_MODE = 'follow-up-plan';
+    let guardError = '2026-12-17T00:29:09.120709Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: [agent-pool run guard] The orchestrate stage plans and delegates; it does not execute. Only read-only shell commands run here.';
+    process.env.CODEX_RUNNER_STDERR = guardError + '\nPut the plan in your answer (the execute stage runs it) or create child cards with the workflow_board decompose action.\n';
+
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+    assert.equal(result.exitCode, 0);
+    assert.match(result.response, /needs_follow_up/);
+    assert.deepEqual(result.errors, []);
+
+    process.env.CODEX_RUNNER_STDERR += 'Error: unexpected failure\n';
+    result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+    assert.match(result.errors.join('\n'), /unexpected failure/);
   });
 
   it('fails and kills Codex when bootstrap output never becomes substantive', async () => {

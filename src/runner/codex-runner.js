@@ -537,6 +537,7 @@ function hasCompletedFinalTurn(events) {
 }
 
 function isRecoveredStderr(stderrData) {
+  let guardDiagnostic = false;
   return stderrData.split('\n').every(line => {
     let diagnostic = line.trim();
     if (!diagnostic || diagnostic === 'Reading additional input from stdin...') return true;
@@ -544,7 +545,13 @@ function isRecoveredStderr(stderrData) {
     if (/^\d{4}-\d\d-\d\dT\S+\s+WARN\s+codex_[\w:]+:/.test(diagnostic)) return true;
     diagnostic = diagnostic.replace(/^\d{4}-\d\d-\d\dT\S+\s+(?:ERROR|WARN)\s+codex_[\w:]+:\s*/, '');
     diagnostic = diagnostic.replace(/^(?:Error:|error=)\s*/, '');
-    return /^(?:apply_patch verification failed:|Tool call blocked by PreToolUse hook(?::|$))/.test(diagnostic);
+    if (/^(?:Tool call|Command) blocked by PreToolUse hook(?::|$)/.test(diagnostic)) {
+      guardDiagnostic = true;
+      return true;
+    }
+    if (guardDiagnostic && /^(?:Only read-only shell commands run here\.|Put the plan in your answer \(the execute stage runs it\) or create child cards with the workflow_board decompose action\.)$/.test(diagnostic)) return true;
+    guardDiagnostic = false;
+    return /^apply_patch verification failed:/.test(diagnostic);
   });
 }
 
