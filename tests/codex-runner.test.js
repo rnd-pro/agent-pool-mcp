@@ -295,6 +295,28 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     assert.ok(args.includes('mcp_servers.agent-portal-chat.tools.get_chat_task_result.approval_mode="approve"'));
   });
 
+  it('passes the task secret to the portal MCP server as an env-sourced header, not in argv', async () => {
+    let argsFile = path.join(tmpDir, 'args-chat-secret.json');
+    process.env.CODEX_RUNNER_ARGS_FILE = argsFile;
+    process.env.PORTAL_MCP_URL = 'http://127.0.0.1:52395/mcp?transport=stream';
+
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    await runCodexStreaming({
+      prompt: 'hello',
+      cwd: tmpDir,
+      chat_id: 'chat 123',
+      taskSecret: 'plain-secret-value',
+      timeout: 5,
+    });
+
+    let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
+    assert.ok(args.includes(
+      'mcp_servers.agent-portal-chat={url="http://127.0.0.1:52395/mcp?transport=stream&chatId=chat%20123",'
+      + 'env_http_headers={"X-Agent-Portal-Task-Secret"="AGENT_PORTAL_TASK_SECRET"}}',
+    ));
+    assert.equal(args.some(arg => arg.includes('plain-secret-value')), false);
+  });
+
   it('maps approval modes to Codex sandbox modes', async () => {
     let argsFile = path.join(tmpDir, 'args-plan.json');
     process.env.CODEX_RUNNER_ARGS_FILE = argsFile;

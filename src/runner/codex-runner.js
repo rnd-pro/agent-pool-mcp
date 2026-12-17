@@ -10,6 +10,8 @@ import { createProviderRuntimeEnv } from './provider-config.js';
 import { resolvePortalUrl } from './url-resolver.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
 
+const TASK_SECRET_HEADER = 'X-Agent-Portal-Task-Secret';
+
 function normalizeCodexEvent(ev) {
   if (ev.type === 'item.completed' && ev.item) {
     let item = ev.item;
@@ -173,7 +175,12 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
     let portalUrl = resolvePortalUrl();
     if (portalUrl && chat_id) {
       portalUrl += (portalUrl.includes('?') ? '&' : '?') + 'chatId=' + encodeURIComponent(chat_id);
-      args.push('-c', `mcp_servers.${CODEX_CHAT_MCP_SERVER}={url=${tomlString(portalUrl)}}`);
+      // The secret travels as a header read from the child's environment, never as an argv value,
+      // so the portal can verify the agent slug and grant agent (not intake-floor) capabilities.
+      let secretHeaders = taskSecret
+        ? `,env_http_headers={${tomlString(TASK_SECRET_HEADER)}=${tomlString(TASK_SECRET_ENV)}}`
+        : '';
+      args.push('-c', `mcp_servers.${CODEX_CHAT_MCP_SERVER}={url=${tomlString(portalUrl)}${secretHeaders}}`);
       args.push('-c', 'tools.network_access=true');
       args.push('-c', 'sandbox_workspace_write.network_access=true');
       for (let toolName of CODEX_CHAT_MCP_APPROVED_TOOLS) {
