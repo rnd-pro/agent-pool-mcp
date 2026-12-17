@@ -11,6 +11,7 @@ import { TASK_SECRET_ENV } from './task-secret-store.js';
 
 const TASK_SECRET_HEADER = 'X-Agent-Portal-Task-Secret';
 import { withTeamInstructions } from './team-instructions.js';
+import { effortCheck, readCodexEffectiveEffort } from './codex-effective-effort.js';
 
 function normalizeCodexEvent(ev) {
   if (ev.type === 'item.completed' && ev.item) {
@@ -425,6 +426,8 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
         totalEvents: events.length,
         ...runLimitRecord(watchdog),
       };
+      // The effort the run really used comes from Codex's session file (the JSON stream does not carry it).
+      result.effortCheck = effortCheck(normalizedReasoningEffort, readCodexEffectiveEffort(result.sessionId));
 
       if (!resolved && startFreshSessionOnMissing({
         taskId,

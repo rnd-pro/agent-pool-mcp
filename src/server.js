@@ -25,8 +25,9 @@ import { VALID_PROVIDERS, isValidProvider, unknownProviderMessage } from './runn
 import { defaultProvider, isProviderEnabled, resolveProvider } from './runner/provider-policy.js';
 import { resolveExecutionRoute, routeRefusalResult } from './runner/execution-route.js';
 import { readModelRouting } from './runner/model-routing.js';
-import { CLAUDE_REASONING_EFFORTS, boundedEffort } from './runner/reasoning-effort.js';
+import { CLAUDE_REASONING_EFFORTS, boundedEffort, reasoningEffortSource } from './runner/reasoning-effort.js';
 import { checkAttemptRoute, preflightAttempt } from './runner/launch-preflight.js';
+import { effortCheck } from './runner/codex-effective-effort.js';
 import { claudeRunGuard } from './runner/claude-run-guard.js';
 import { accessOfTaskScope, taskScopeOf } from './runner/agent-access.js';
 import { describeRunLimit } from './runner/timeout-manager.js';
@@ -1213,6 +1214,12 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   const effort = boundedEffort(primaryRoute.reasoningEffort, standing);
   const routingRecord = {
     ...primaryRoute.routing,
+    // The effort the route asks for and where it came from (a task override, the role's profile in the
+    // resource group, or the group); the effort the runner really used is recorded with the result.
+    ...(primaryRoute.reasoningEffort ? {
+      reasoningEffort: primaryRoute.reasoningEffort,
+      reasoningEffortSource: reasoningEffortSource(args, primaryRoute, resourceGroup),
+    } : {}),
     ...(standing ? {
       reasoningEffort: effort.effort,
       ...(effort.lowered ? { requestedReasoningEffort: primaryRoute.reasoningEffort } : {}),
@@ -1356,6 +1363,8 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
           result = makeProviderFailureResult(err.message || 'provider runner failed');
         }
         let routeCheck = checkAttemptRoute(result, profile.routing, runGuard);
+        // Runners that cannot observe their effort leave it null: "not reported", never the requested value.
+        if (result && !result.effortCheck) result.effortCheck = effortCheck(profile.reasoningEffort ?? null, null);
         // A run the live model check stopped reported its violation already (claude-runner.js).
         if (routeCheck.mismatch && !result?.routeViolation) {
           pushTaskEvent(taskId, {
