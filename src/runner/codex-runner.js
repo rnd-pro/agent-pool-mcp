@@ -398,13 +398,22 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
         }
       }
 
+      let errors = extractErrors(events);
+      let stderrErrors = filteredStderrErrors(stderrData);
+      let completedTurn = hasCompletedFinalTurn(events);
+      if (code === 0 && !completedTurn && errors.length === 0) {
+        errors.push('Codex did not complete a turn with a final assistant response.');
+      }
+      if (!(code === 0 && completedTurn && errors.length === 0 && isRecoveredStderr(stderrData))) {
+        errors.push(...stderrErrors);
+      }
       let result = {
         sessionId: extractThreadId(events),
         response: extractResponseText(events),
         stats: extractStats(events),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
-        errors: extractErrors(events).concat(filteredStderrErrors(stderrData)),
+        errors,
         exitCode: code,
         totalEvents: events.length,
         ...runLimitRecord(watchdog),
@@ -504,8 +513,39 @@ function extractToolResults(events) {
 
 function extractErrors(events) {
   return events
-    .filter(e => e.type === 'error')
+    .filter(e => e.type === 'error' || e.type === 'turn.failed')
     .map(e => e.message ?? e.error ?? JSON.stringify(e));
+}
+
+function hasCompletedFinalTurn(events) {
+  let completed = false;
+  let response = false;
+  for (let event of events) {
+    if (event.type === 'turn.started') {
+      completed = false;
+      response = false;
+    } else if (event.type === 'item.completed' && event.item?.type === 'agent_message') {
+      response = typeof event.item.text === 'string' && Boolean(event.item.text.trim())
+        && (!event.item.phase || event.item.phase === 'final_answer');
+    } else if (event.type === 'turn.completed') {
+      completed = response;
+    } else if (event.type === 'turn.failed') {
+      completed = false;
+    }
+  }
+  return completed;
+}
+
+function isRecoveredStderr(stderrData) {
+  return stderrData.split('\n').every(line => {
+    let diagnostic = line.trim();
+    if (!diagnostic || diagnostic === 'Reading additional input from stdin...') return true;
+    // Codex's timestamped startup warnings and known recovered tool diagnostics.
+    if (/^\d{4}-\d\d-\d\dT\S+\s+WARN\s+codex_[\w:]+:/.test(diagnostic)) return true;
+    diagnostic = diagnostic.replace(/^\d{4}-\d\d-\d\dT\S+\s+(?:ERROR|WARN)\s+codex_[\w:]+:\s*/, '');
+    diagnostic = diagnostic.replace(/^(?:Error:|error=)\s*/, '');
+    return /^(?:apply_patch verification failed:|Tool call blocked by PreToolUse hook(?::|$))/.test(diagnostic);
+  });
 }
 
 function filteredStderrErrors(stderrData) {

@@ -57,6 +57,16 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
 } else if (process.env.CODEX_RUNNER_MODE === 'silent-after-start') {
   console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thread-test' }));
   setInterval(() => {}, 1000);
+} else if (['structured-error', 'failed-turn', 'missing-turn', 'missing-response', 'unfinished-turn'].includes(process.env.CODEX_RUNNER_MODE)) {
+  const mode = process.env.CODEX_RUNNER_MODE;
+  console.log(JSON.stringify({ type: 'turn.started' }));
+  if (mode !== 'missing-response') {
+    console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Codex response' } }));
+  }
+  if (mode === 'structured-error') console.log(JSON.stringify({ type: 'error', message: 'Structured failure' }));
+  if (mode === 'failed-turn') console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'Turn failed' } }));
+  else if (mode !== 'missing-turn') console.log(JSON.stringify({ type: 'turn.completed' }));
+  if (mode === 'unfinished-turn') console.log(JSON.stringify({ type: 'turn.started' }));
 } else {
   const events = [
     { type: 'thread.started', thread_id: 'thread-test' },
@@ -148,6 +158,37 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
 
     assert.deepEqual(result.errors, []);
+  });
+
+  it('retains recovered diagnostics without failing a completed turn', async () => {
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    for (let diagnostic of [
+      '2026-12-16T12:00:00.000Z WARN codex_core::shell_snapshot: Failed to create shell snapshot',
+      'Error: apply_patch verification failed: Failed to find expected lines',
+      'Tool call blocked by PreToolUse hook: command denied',
+      '2026-12-16T21:06:44.511794Z ERROR codex_core::tools::router: error=Tool call blocked by PreToolUse hook: command denied',
+      '2026-12-16T21:09:31.564876Z ERROR codex_core::tools::router: error=apply_patch verification failed: Failed to find expected lines',
+    ]) {
+      process.env.CODEX_RUNNER_STDERR = diagnostic + '\n';
+      let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+      assert.equal(result.exitCode, 0);
+      assert.deepEqual(result.errors, []);
+    }
+  });
+
+  it('keeps unexpected stderr and real failures even when diagnostics are recoverable', async () => {
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    process.env.CODEX_RUNNER_STDERR = 'Error: apply_patch verification failed: missing lines\nError: unexpected failure\n';
+    let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+    assert.match(result.errors.join('\n'), /unexpected failure/);
+
+    process.env.CODEX_RUNNER_STDERR = 'Tool call blocked by PreToolUse hook: command denied\n';
+    for (let mode of ['structured-error', 'failed-turn', 'missing-turn', 'missing-response', 'unfinished-turn', 'failure-exit']) {
+      process.env.CODEX_RUNNER_MODE = mode;
+      result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+      assert.ok(result.errors.length > 0, mode);
+      assert.match(result.errors.join('\n'), /Tool call blocked by PreToolUse hook/, mode);
+    }
   });
 
   it('fails and kills Codex when bootstrap output never becomes substantive', async () => {
