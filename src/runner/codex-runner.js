@@ -11,6 +11,7 @@ import { TASK_SECRET_ENV } from './task-secret-store.js';
 
 const TASK_SECRET_HEADER = 'X-Agent-Portal-Task-Secret';
 import { withTeamInstructions } from './team-instructions.js';
+import { readTurnRecords, responseTokens, resumePrompt } from './codex-turn.js';
 import { effortCheck, readCodexEffectiveEffort } from './codex-effective-effort.js';
 
 function normalizeCodexEvent(ev) {
@@ -209,6 +210,7 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
     if (sessionId) {
       args.push(sessionId);
     }
+    if (sessionId && runContext) finalPrompt = resumePrompt(finalPrompt, readTurnRecords(sessionId));
     args.push(finalPrompt);
 
     let config = withRouteHardLimit(loadConfig(), hardTimeoutSeconds);
@@ -217,6 +219,7 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
     let effectiveCwd = cwd ?? process.cwd();
 
     let currentDepth = parseInt(process.env.AGENT_POOL_DEPTH ?? '0');
+    let startedAt = Date.now();
     let child = spawn('codex', args, {
       cwd: effectiveCwd,
       env: createProviderRuntimeEnv({
@@ -262,7 +265,7 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
       resolve({
         sessionId: extractThreadId(events),
         response: responseText || '[WAIT] Agent is still working (soft inactivity timeout reached). Partial results returned.',
-        stats: extractStats(events),
+        stats: extractStats(events, startedAt, sessionId),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
         errors: [],
@@ -305,7 +308,7 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
       resolve({
         sessionId: extractThreadId(events),
         response: '',
-        stats: extractStats(events),
+        stats: extractStats(events, startedAt, sessionId),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
         errors: [errMsg].concat(filteredStderrErrors(stderrData)),
@@ -418,7 +421,7 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
       let result = {
         sessionId: extractThreadId(events),
         response: extractResponseText(events),
-        stats: extractStats(events),
+        stats: extractStats(events, startedAt, sessionId),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
         errors,
@@ -483,7 +486,10 @@ function extractThreadId(events) {
   return threadEvent?.thread_id ?? null;
 }
 
-function extractStats(events) {
+function extractStats(events, startedAt, sessionId) {
+  let tokens = responseTokens(readTurnRecords(extractThreadId(events) ?? sessionId), startedAt);
+  if (tokens) return { tokens };
+  if (sessionId) return null;
   let completed = events.find(e => e.type === 'turn.completed' && e.usage);
   if (!completed) return null;
   return {
