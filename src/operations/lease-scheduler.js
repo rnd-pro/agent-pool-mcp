@@ -62,6 +62,9 @@ const DIMENSION_LABELS = {
   diskMb: 'disk',
 };
 
+/** macOS pressure level of a warning: the system compresses or swaps, but may still have available pages. */
+const PRESSURE_WARNING_LEVEL = 2;
+
 /** Load per CPU from which the light lane holds too (the host is constrained). */
 const CONSTRAINED_LOAD_RATIO = 1.5;
 
@@ -82,7 +85,8 @@ const CONSTRAINED_LOAD_RATIO = 1.5;
 
 /**
  * Why memory is constrained beyond the available-pages figure (pressure level or used swap), or null.
- * The pressure threshold applies to the macOS level signal only.
+ * The pressure threshold applies to the macOS level signal only. Below it the available-pages figure decides;
+ * without that figure the warning level constrains too.
  *
  * @param {HostSignals} signals
  * @param {{pressureHighLevel: number, swapHighRatio: number}} policy
@@ -90,7 +94,10 @@ const CONSTRAINED_LOAD_RATIO = 1.5;
  */
 export function memoryConstraint(signals, policy) {
   let pressure = signals.memory.pressureLevel;
-  if (isKnown(pressure) && pressure.unit === 'level' && pressure.value >= policy.pressureHighLevel) {
+  let threshold = isKnown(signals.memory.availableMb)
+    ? policy.pressureHighLevel
+    : Math.min(policy.pressureHighLevel, PRESSURE_WARNING_LEVEL);
+  if (isKnown(pressure) && pressure.unit === 'level' && pressure.value >= threshold) {
     return `memory pressure level ${pressure.value}`;
   }
   let swap = signals.swap.usedRatio;

@@ -157,7 +157,7 @@ export const BUILT_IN_HOST_POLICY = Object.freeze({
   rampMs: 60_000,
   gpuBusyPct: 85,
   swapHighRatio: 0.9,
-  pressureHighLevel: 2,
+  pressureHighLevel: 4,
   historyLimit: 200,
   agentAdmission: 'cpu',
 });

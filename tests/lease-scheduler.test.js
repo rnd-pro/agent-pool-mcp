@@ -219,6 +219,15 @@ describe('operation admission with injected metrics', () => {
     assert.equal(capacity.laneFree.cpu, 2);
   });
 
+  it('a memory pressure warning leaves the decision to the available memory; a critical level holds', () => {
+    let policy = policyWith();
+    let waitOf = signals => Object.values(planGrants([lease(policy, 'heavy-test')], injectedSignals({ ...AMPLE, ...signals }), policy, 0).waits)[0];
+    assert.equal(waitOf({ pressureLevel: 2 }), undefined);
+    assert.equal(waitOf({ pressureLevel: 2, availableMb: 5000 }).reason, 'host_memory');
+    assert.equal(waitOf({ pressureLevel: 2, availableMb: null }).detail, 'memory pressure level 2');
+    assert.equal(waitOf({ pressureLevel: 4 }).detail, 'memory pressure level 4');
+  });
+
   it('measured external load reduces the CPU budget and the reason names it', () => {
     let policy = policyWith();
     let plan = planGrants([lease(policy, 'build')], injectedSignals({ ...AMPLE, load1m: 9 }), policy, 0);
