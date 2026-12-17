@@ -277,6 +277,26 @@ function needOf(lease, budget) {
   };
 }
 
+/**
+ * The need of a waiter past the aging limit while no main-lane lease runs and the load is below the CPU count:
+ * external load alone cannot keep it waiting, so it takes the free cores it finds. Memory, disk, GPU and
+ * exclusive keys still have to fit.
+ * @param {ReturnType<typeof needOf>} need
+ * @param {{cpu: number}} free
+ * @param {ReturnType<typeof computeCapacity>} capacity
+ * @param {object[]} activeLeases
+ * @param {boolean} starving
+ * @returns {ReturnType<typeof needOf>}
+ */
+function relaxCpuNeed(need, free, capacity, activeLeases, starving) {
+  let alone = !activeLeases.some(lease => lease.lane !== 'light');
+  if (!starving || !alone || capacity.loadRatio === null || capacity.loadRatio >= 1) return need;
+  return {
+    ...need,
+    cpu: Math.min(need.cpu, Math.max(0, free.cpu)),
+  };
+}
+
 function blockerOf(lease) {
   return {
     leaseId: lease.leaseId,
@@ -401,7 +421,10 @@ export function planGrants(leases, signals, policy, now) {
     for (let dim of DIMENSIONS) pool[dim] -= need[dim];
     if (lane === 'light') free.diskMb -= need.diskMb;
     for (let key of lease.vector?.exclusive ?? []) capacity.held.set(key, lease);
-    activeLeases.push(lease);
+    activeLeases.push({
+      ...lease,
+      lane,
+    });
   };
   let position = 0;
   let remaining = waiters;
@@ -415,6 +438,7 @@ export function planGrants(leases, signals, policy, now) {
       grant(lease, 'light', need);
       continue;
     }
+    need = relaxCpuNeed(need, free, capacity, activeLeases, now - lease.requestedAt >= policy.agingMs);
     let problem = misfit(lease, need, free, capacity, activeLeases);
     if (!problem && (!head || !headStarving || !takesFromHead(need, lease, headNeed, head, free))) {
       grant(lease, 'main', need);

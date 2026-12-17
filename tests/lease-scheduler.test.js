@@ -236,6 +236,21 @@ describe('operation admission with injected metrics', () => {
     assert.match(wait.detail, /4 cores needed, 1 cores free/);
   });
 
+  it('external load does not hold an aged request that would run alone below the CPU count', () => {
+    let policy = policyWith();
+    let grantsAt = (now, load1m, others = []) => planGrants(
+      [lease(policy, 'heavy-test'), ...others],
+      injectedSignals({ ...AMPLE, cpuCount: 8, load1m }),
+      policy,
+      now,
+    ).grants.length;
+    let running = { ...lease(policy, 'dev-server'), state: 'running', lane: 'main', grantedAt: 0, startedAt: 0 };
+    assert.equal(grantsAt(0, 3), 0, 'a fresh request waits for its cores');
+    assert.equal(grantsAt(policy.agingMs, 3), 1);
+    assert.equal(grantsAt(policy.agingMs, 8), 0, 'a loaded host still holds it');
+    assert.equal(grantsAt(policy.agingMs, 3, [running]), 0, 'it does not join another main-lane lease');
+  });
+
   it('clamps a request larger than the budget, so it runs alone instead of never', () => {
     let policy = policyWith();
     let big = lease(policy, 'build', { overrides: { parallel: 64 } });
