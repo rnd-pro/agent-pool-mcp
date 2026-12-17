@@ -2086,6 +2086,7 @@ function handleCreateGroup(args) {
     include_dirs: args.include_dirs,
     allowed_tools: args.allowed_tools || args.allowedTools,
     rotation_mode: args.rotation_mode,
+    tolerances: args.tolerances,
     model_tier: args.model_tier,
     opencode_catalog_override: args.opencode_catalog_override,
   });

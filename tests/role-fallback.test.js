@@ -33,3 +33,21 @@ describe('group tolerances', () => {
     assert.deepEqual(resolveGroupRole(group, 'execute').tolerances, { maxAttempts: 3, backoffMs: 1000 });
   });
 });
+
+describe('create_group tolerances', () => {
+  it('keeps the tolerances of a group and of its roles in the stored group', async () => {
+    let fs = await import('node:fs');
+    let os = await import('node:os');
+    let path = await import('node:path');
+    let home = fs.mkdtempSync(path.join(os.tmpdir(), 'tolerances-'));
+    process.env.AGENT_PORTAL_CONFIG_DIR = home;
+    let { createGroup, getGroup } = await import('../src/tools/groups.js');
+    createGroup(home, {
+      name: 'fast-team', provider: 'codex', model: 'm', tolerances: { maxAttempts: 4, junk: 1 },
+      roles: { orchestrate: { provider: 'codex', model: 'm', tolerances: { backoffMs: 5000 } } },
+    });
+    let group = getGroup(home, 'fast-team');
+    assert.deepEqual(group.tolerances, { maxAttempts: 4 });
+    assert.deepEqual(group.roles.orchestrate.tolerances, { backoffMs: 5000 });
+  });
+});
