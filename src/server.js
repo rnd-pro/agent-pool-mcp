@@ -44,7 +44,7 @@ import { listSkills, getSkillContent, createSkill, deleteSkill, provisionSkill }
 import { consultPeer } from './tools/consult.js';
 import { addSchedule, listSchedules, removeSchedule, getScheduledResults, getDaemonStatus } from './scheduler/scheduler.js';
 import { createPipeline, listPipelines, runPipeline, getRun, listRuns, cancelRun, signalStepComplete, bounceBack } from './scheduler/pipeline.js';
-import { createGroup, listGroups, getGroup, deleteGroup, getGroupNextProfile, resolveGroupRole } from './tools/groups.js';
+import { createGroup, listGroups, getGroup, deleteGroup, getGroupNextProfile, resolveGroupRole, roleFallbackProfiles } from './tools/groups.js';
 import { sendMessage, getMessages } from './tools/messaging.js';
 import { saveScript, listScripts } from './tools/scripts.js';
 import { getBoardStore } from './tools/board-store.js';
@@ -600,13 +600,14 @@ function buildRuntimeFallbackProfiles(args, resourceGroup, resourceProfile) {
     return profiles.map(applyOverrides);
   }
 
-  return [applyOverrides({
+  let primary = applyOverrides({
     provider: args.provider || resourceProfile.provider || resourceGroup?.provider || null,
     model: args.model ?? resourceProfile.model ?? resourceGroup?.model ?? null,
     reasoningEffort: resourceProfile.profile?.reasoningEffort ?? resourceProfile.profile?.reasoning_effort ?? null,
     serviceTier: resourceProfile.profile?.serviceTier ?? resourceProfile.profile?.service_tier ?? null,
     profile: resourceProfile.profile || null,
-  })];
+  });
+  return [primary, ...roleFallbackProfiles(primary, resourceGroup)];
 }
 
 
@@ -1025,7 +1026,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
         portalRoute.provider
       ),
       serviceTier: args.serviceTier ?? args.service_tier ?? null,
-    }]
+    }, ...roleFallbackProfiles(portalRoute, resourceGroup)]
     : buildRuntimeFallbackProfiles(args, resourceGroup, resourceProfile);
   const routed = routeRuntimeProfiles(runtimeProfiles, resourceGroup, agentDef, {
     source: 'delegate_task',

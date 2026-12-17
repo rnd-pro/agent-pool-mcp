@@ -91,6 +91,25 @@ export function resolveGroupRole(group, roleOrStage) {
 }
 
 /**
+ * The profiles of the resolved role that follow a primary route already chosen by the caller (the Portal's route or an
+ * explicit provider and model). They are tried only after the primary fails. Only when the primary is one of the role's
+ * own profiles and the role rotates on error; an unrelated explicit target gets no fallback.
+ *
+ * @param {{provider?: string|null, model?: string|null}} primary
+ * @param {object|null} resourceGroup a group already resolved for its role
+ * @returns {object[]}
+ */
+export function roleFallbackProfiles(primary, resourceGroup) {
+  if ((resourceGroup?.rotation_mode || 'error_fallback') !== 'error_fallback') return [];
+  let profiles = Array.isArray(resourceGroup?.profiles)
+    ? resourceGroup.profiles.filter(profile => profile?.provider)
+    : [];
+  let sameRoute = (a, b) => a.provider === b.provider && (a.model ?? null) === (b.model ?? null);
+  if (!profiles.some(profile => sameRoute(profile, primary))) return [];
+  return profiles.filter(profile => !sameRoute(profile, primary)).map(profile => ({ ...profile }));
+}
+
+/**
  * The reasoning effort a resource group binds to a route: the effort of its role profile that runs the same
  * provider and model, else the effort the role or the group sets itself. Null when none is bound.
  *
