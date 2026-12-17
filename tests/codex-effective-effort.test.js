@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { effortCheck, readCodexEffectiveEffort } from '../src/runner/codex-effective-effort.js';
+import { groupRouteReasoningEffort } from '../src/tools/groups.js';
 import { reasoningEffortSource } from '../src/runner/reasoning-effort.js';
 
 const THREAD = '01a280a8-6ac2-7562-a0ec-ef8b968cd62e';
@@ -57,5 +58,27 @@ describe('reasoningEffortSource', () => {
     assert.equal(reasoningEffortSource({}, { provider: 'codex', model: 'm1', reasoningEffort: 'high' }, group), 'profile');
     assert.equal(reasoningEffortSource({}, { provider: 'codex', model: 'm2', reasoningEffort: 'medium' }, group), 'group');
     assert.equal(reasoningEffortSource({ reasoningEffort: 'low' }, { provider: 'codex', reasoningEffort: 'low' }, group), 'task');
+  });
+});
+
+describe('groupRouteReasoningEffort', () => {
+  let group = {
+    reasoningEffort: 'medium',
+    profiles: [
+      { provider: 'codex', model: 'm-high', reasoningEffort: 'high' },
+      { provider: 'codex', model: 'm-low', reasoningEffort: 'low' },
+      { provider: 'claude', model: 'c1' },
+    ],
+  };
+
+  it('binds the effort of the role profile that runs the route', () => {
+    assert.equal(groupRouteReasoningEffort(group, { provider: 'codex', model: 'm-low' }), 'low');
+    assert.equal(groupRouteReasoningEffort(group, { provider: 'codex', model: 'm-high' }), 'high');
+  });
+
+  it('falls back to the group effort and to null', () => {
+    assert.equal(groupRouteReasoningEffort(group, { provider: 'claude', model: 'c1' }), 'medium');
+    assert.equal(groupRouteReasoningEffort({ profiles: [] }, { provider: 'codex', model: 'x' }), null);
+    assert.equal(groupRouteReasoningEffort(null, { provider: 'codex' }), null);
   });
 });

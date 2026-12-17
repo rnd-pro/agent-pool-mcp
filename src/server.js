@@ -44,7 +44,7 @@ import { listSkills, getSkillContent, createSkill, deleteSkill, provisionSkill }
 import { consultPeer } from './tools/consult.js';
 import { addSchedule, listSchedules, removeSchedule, getScheduledResults, getDaemonStatus } from './scheduler/scheduler.js';
 import { createPipeline, listPipelines, runPipeline, getRun, listRuns, cancelRun, signalStepComplete, bounceBack } from './scheduler/pipeline.js';
-import { createGroup, listGroups, getGroup, deleteGroup, getGroupNextProfile, resolveGroupRole } from './tools/groups.js';
+import { createGroup, listGroups, getGroup, deleteGroup, getGroupNextProfile, groupRouteReasoningEffort, resolveGroupRole } from './tools/groups.js';
 import { sendMessage, getMessages } from './tools/messaging.js';
 import { saveScript, listScripts } from './tools/scripts.js';
 import { getBoardStore } from './tools/board-store.js';
@@ -1019,7 +1019,12 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     ? [{
       provider: portalRoute.provider,
       model: portalRoute.model,
-      reasoningEffort: args.reasoningEffort ?? args.reasoning_effort ?? null,
+      // The Portal's route has no effort of its own: the active resource group binds it per role.
+      reasoningEffort: normalizeReasoningEffort(
+        args.reasoningEffort ?? args.reasoning_effort
+          ?? (['codex', 'claude'].includes(portalRoute.provider) ? groupRouteReasoningEffort(resourceGroup, portalRoute) : null),
+        portalRoute.provider
+      ),
       serviceTier: args.serviceTier ?? args.service_tier ?? null,
     }]
     : buildRuntimeFallbackProfiles(args, resourceGroup, resourceProfile);

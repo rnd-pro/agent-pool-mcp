@@ -91,6 +91,23 @@ export function resolveGroupRole(group, roleOrStage) {
 }
 
 /**
+ * The reasoning effort a resource group binds to a route: the effort of its role profile that runs the same
+ * provider and model, else the effort the role or the group sets itself. Null when none is bound.
+ *
+ * @param {object|null|undefined} group a group already resolved for its role (resolveGroupRole)
+ * @param {{provider?: string|null, model?: string|null}} route
+ * @returns {string|null}
+ */
+export function groupRouteReasoningEffort(group, route) {
+  if (!group || typeof group !== 'object') return null;
+  let effortOf = entry => entry?.reasoningEffort ?? entry?.reasoning_effort ?? null;
+  let profiles = Array.isArray(group.profiles) ? group.profiles : [];
+  let match = profiles.find(profile => profile?.provider === route?.provider && (profile.model ?? null) === (route?.model ?? null))
+    ?? profiles.find(profile => profile?.provider === route?.provider && !profile.model);
+  return effortOf(match) ?? effortOf(group) ?? null;
+}
+
+/**
  * Get path to group-states.json for a project.
  *
  * @param {string} cwd - Project directory
