@@ -543,7 +543,12 @@ function isRecoveredStderr(stderrData) {
     if (!diagnostic || diagnostic === 'Reading additional input from stdin...') return true;
     // Codex's timestamped startup warnings and known recovered tool diagnostics.
     if (/^\d{4}-\d\d-\d\dT\S+\s+WARN\s+codex_[\w:]+:/.test(diagnostic)) return true;
-    diagnostic = diagnostic.replace(/^\d{4}-\d\d-\d\dT\S+\s+(?:ERROR|WARN)\s+codex_[\w:]+:\s*/, '');
+    // The router reports tool failures even when the agent subsequently completes the turn.
+    if (/^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+codex_core::tools::router:\s*error=/.test(diagnostic)) {
+      guardDiagnostic = /error=(?:Tool call|Command) blocked by PreToolUse hook(?::|$)/.test(diagnostic);
+      return true;
+    }
+    if (/^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+/.test(diagnostic)) return false;
     diagnostic = diagnostic.replace(/^(?:Error:|error=)\s*/, '');
     if (/^(?:Tool call|Command) blocked by PreToolUse hook(?::|$)/.test(diagnostic)) {
       guardDiagnostic = true;

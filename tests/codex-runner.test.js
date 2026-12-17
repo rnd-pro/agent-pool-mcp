@@ -174,11 +174,29 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
       'Tool call blocked by PreToolUse hook: command denied',
       '2026-12-16T21:06:44.511794Z ERROR codex_core::tools::router: error=Tool call blocked by PreToolUse hook: command denied',
       '2026-12-16T21:09:31.564876Z ERROR codex_core::tools::router: error=apply_patch verification failed: Failed to find expected lines',
+      '2026-12-17T00:35:09.019604Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: "Rejected(permission denied)" }',
     ]) {
       process.env.CODEX_RUNNER_STDERR = diagnostic + '\n';
       let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
       assert.equal(result.exitCode, 0);
       assert.deepEqual(result.errors, []);
+    }
+  });
+
+  it('only recovers router diagnostics for successful final turns', async () => {
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    let routerError = '2026-12-17T00:35:09.019604Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: "Rejected(permission denied)" }';
+    let otherError = '2026-12-17T00:35:09.019604Z ERROR codex_core::session: error=Tool call blocked by PreToolUse hook: unexpected failure';
+    process.env.CODEX_RUNNER_STDERR = `${routerError}\n${otherError}\n`;
+    let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+    assert.match(result.errors.join('\n'), /unexpected failure/);
+
+    process.env.CODEX_RUNNER_STDERR = routerError + '\n';
+    for (let mode of ['structured-error', 'failed-turn', 'unfinished-turn', 'failure-exit']) {
+      process.env.CODEX_RUNNER_MODE = mode;
+      result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+      assert.match(result.errors.join('\n'), /exec_command failed/, mode);
+      assert.ok(result.errors.length > 0, mode);
     }
   });
 
