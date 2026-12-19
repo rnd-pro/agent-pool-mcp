@@ -47,10 +47,24 @@ if (process.env.CODEX_RUNNER_ENV_FILE) {
 if (process.env.CODEX_RUNNER_STDERR) {
   process.stderr.write(process.env.CODEX_RUNNER_STDERR);
 }
+const missingSessionError = 'Error: thread/resume: thread/resume failed: '
+  + 'no rollout found for thread id stale-thread (code -32600)';
 if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
   process.exit(2);
-} else if (process.env.CODEX_RUNNER_MODE === 'missing-rollout-on-resume' && process.argv.includes('resume')) {
-  process.stderr.write('Error: thread/resume: thread/resume failed: no rollout found for thread id stale-thread (code -32600)\\n');
+} else if (process.env.CODEX_RUNNER_MODE === 'missing-rollout-on-resume'
+  && process.argv.includes('resume')) {
+  process.stderr.write(missingSessionError);
+  process.exit(1);
+} else if (['resume-other-error', 'resume-tool-before-error']
+  .includes(process.env.CODEX_RUNNER_MODE)) {
+  if (process.env.CODEX_RUNNER_MODE === 'resume-tool-before-error') {
+    console.log(JSON.stringify({
+      type: 'item.started', item: { type: 'command_execution', command: 'pwd' },
+    }));
+    process.stderr.write(missingSessionError);
+  } else {
+    process.stderr.write('Error: unexpected failure');
+  }
   process.exit(1);
 } else if (process.env.CODEX_RUNNER_MODE === 'bootstrap-stall') {
   console.log(JSON.stringify({ type: 'session_meta', payload: {} }));
@@ -482,16 +496,40 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     assert.deepEqual(args.slice(0, 7), ['-a', 'never', 'exec', '--json', '--skip-git-repo-check', '-s', 'workspace-write']);
   });
 
-  it('uses codex exec resume when sessionId is provided', async () => {
-    let argsFile = path.join(tmpDir, 'args-resume.json');
+  it('preserves the selected sandbox on resume without changing approval policy', async () => {
+    let argsFile = path.join(tmpDir, 'args-resume-sandbox.json');
     process.env.CODEX_RUNNER_ARGS_FILE = argsFile;
-
     let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
-    await runCodexStreaming({ prompt: 'continue', cwd: tmpDir, sessionId: 'thread-test', timeout: 5 });
+    for (let [approvalMode, sandbox] of [['plan', 'read-only'], ['auto_edit', 'workspace-write']]) {
+      await runCodexStreaming({
+        prompt: 'continue', cwd: tmpDir, sessionId: 'thread-test', approvalMode, timeout: 5,
+      });
+      let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
+      assert.deepEqual(args.slice(0, 8), [
+        '-a', 'never', 'exec', 'resume', '--json', '--skip-git-repo-check',
+        '-c', `sandbox_mode="${sandbox}"`,
+      ]);
+      assert.equal(args[8], 'thread-test');
+      assert.match(args.at(-1), /continue$/);
+      assert.equal(args.includes('--dangerously-bypass-approvals-and-sandbox'), false);
+    }
+  });
 
-    let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
-    assert.deepEqual(args.slice(0, 7), ['-a', 'never', 'exec', 'resume', '--json', '--skip-git-repo-check', 'thread-test']);
-    assert.match(args.at(-1), /continue$/);
+  it('does not retry a resume after another failure or tool activity', async () => {
+    let argsFile = path.join(tmpDir, 'args-resume-failure.json');
+    process.env.CODEX_RUNNER_ARGS_FILE = argsFile;
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    for (let mode of ['resume-other-error', 'resume-tool-before-error']) {
+      process.env.CODEX_RUNNER_MODE = mode;
+      let result = await runCodexStreaming({
+        prompt: 'continue', cwd: tmpDir, sessionId: 'stale-thread',
+        approvalMode: 'auto_edit', timeout: 5,
+      });
+      let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
+      assert.equal(args[3], 'resume');
+      assert.notEqual(result.exitCode, 0);
+      assert.ok(result.errors.length > 0);
+    }
   });
 
   it('falls back to a fresh Codex thread when resume rollout is missing', async () => {
@@ -510,6 +548,7 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
       chat_id: 'chat-recovery',
       taskSecret: 'fixture-task-identity',
       sessionId: 'stale-thread',
+      approvalMode: 'auto_edit',
       timeout: 5,
     });
 
@@ -518,11 +557,15 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     assert.equal(result.response, 'Codex response');
 
     let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
-    assert.deepEqual(args.slice(0, 7), ['-a', 'never', 'exec', '--json', '--skip-git-repo-check', '-s', 'danger-full-access']);
+    assert.deepEqual(args.slice(0, 7), [
+      '-a', 'never', 'exec', '--json', '--skip-git-repo-check', '-s', 'workspace-write',
+    ]);
     assert.equal(args.includes('stale-thread'), false);
     assert.equal(args.at(-1), 'FULL-BRIEF', 'the fresh thread receives the fallback brief');
     assert.equal(JSON.parse(fs.readFileSync(envFile, 'utf8')).taskIdentityPreserved, true);
-    assert.ok(args.some(arg => arg.includes('env_http_headers={"X-Agent-Portal-Task-Secret"="AGENT_PORTAL_TASK_SECRET"}')));
+    assert.ok(args.some(arg => arg.includes(
+      'env_http_headers={"X-Agent-Portal-Task-Secret"="AGENT_PORTAL_TASK_SECRET"}',
+    )));
     assert.equal(args.some(arg => arg.includes('fixture-task-identity')), false);
   });
 
