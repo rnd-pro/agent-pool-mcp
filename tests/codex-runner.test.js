@@ -4,6 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { resetConfig } from '../src/runner/config.js';
+import { codexTurnDiagnostics } from '../src/runner/codex-stream-events.js';
+
+const CATALOG_FAILURE = '2026-12-19T10:51:23.880996Z ERROR codex_models_manager::manager: '
+  + 'failed to refresh available models: unexpected status 401 Unauthorized: expired, url: private';
 
 let oldPath;
 let oldArgsFile;
@@ -136,7 +140,8 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     assert.equal(result.sessionId, 'thread-test');
     assert.equal(result.response, 'Codex response');
     assert.equal(result.stats.tokens.total, 3);
-    assert.deepEqual(result.toolCalls, [{ name: 'shell', args: { command: 'pwd' } }]);
+    assert.deepEqual(result.toolCalls, [{ id: 'codex-event-1', name: 'shell', args: { command: 'pwd' } }]);
+    assert.equal(result.toolResults[0].id, result.toolCalls[0].id);
 
     let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
     assert.deepEqual(args.slice(0, 7), ['-a', 'never', 'exec', '--json', '--skip-git-repo-check', '-s', 'danger-full-access']);
@@ -165,6 +170,40 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
 
     assert.deepEqual(result.errors, []);
+  });
+
+  it('keeps the follow-up answer and a safe warning after a recovered catalog 401', async () => {
+    process.env.CODEX_RUNNER_MODE = 'follow-up-plan';
+    process.env.CODEX_RUNNER_STDERR = `${CATALOG_FAILURE}\nReading additional input from stdin...\n`;
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+    assert.equal(result.exitCode, 0);
+    assert.deepEqual(result.errors, []);
+    assert.match(result.response, /needs_follow_up/);
+    assert.match(result.warnings[0], /catalog.*401/);
+    assert.doesNotMatch(JSON.stringify(result), /private/);
+  });
+
+  it('never uses the catalog exception for failed, incomplete or unrelated diagnostics', () => {
+    let answer = { type: 'item.completed', item: { type: 'agent_message', text: 'Done' } };
+    let complete = { type: 'turn.completed' };
+    let success = [answer, complete];
+    for (let [events, code, stderr] of [
+      [success, 1, CATALOG_FAILURE],
+      [success, null, CATALOG_FAILURE],
+      [[answer], 0, CATALOG_FAILURE],
+      [[complete], 0, CATALOG_FAILURE],
+      [[{ ...answer, item: { ...answer.item, phase: 'commentary' } }, complete], 0, CATALOG_FAILURE],
+      [[answer, { type: 'turn.failed' }], 0, CATALOG_FAILURE],
+      [[...success, { type: 'error', message: 'denied' }], 0, CATALOG_FAILURE],
+      [success, 0, `${CATALOG_FAILURE}\n401 Unauthorized`],
+      [success, 0, CATALOG_FAILURE.replace('models_manager::manager', 'core::session')],
+      [success, 0, CATALOG_FAILURE.replace('401', '403')],
+    ]) {
+      let result = codexTurnDiagnostics(events, stderr, code);
+      assert.ok(result.errors.length, JSON.stringify({ events, code, stderr }));
+      assert.equal(result.warnings, undefined);
+    }
   });
 
   it('retains recovered diagnostics without failing a completed turn', async () => {
@@ -226,6 +265,8 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     assert.equal(result.exitCode, 0);
     assert.match(result.response, /needs_follow_up/);
     assert.deepEqual(result.errors, []);
+    assert.match(result.warnings[0], /blocked a tool request before execution/);
+    assert.equal(result.toolCalls.length, 1, 'the blocked request is separate from the executed command');
 
     process.env.CODEX_RUNNER_STDERR += 'Error: unexpected failure\n';
     result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });

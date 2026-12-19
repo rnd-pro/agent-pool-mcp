@@ -10,7 +10,12 @@ import { resolvePortalUrl } from './url-resolver.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { withTeamInstructions } from './team-instructions.js';
 import { readTurnRecords, resumePrompt } from './codex-turn.js';
-import { codexSnapshot, codexTurnErrors, filteredStderrErrors, normalizeCodexEvent } from './codex-stream-events.js';
+import {
+  codexSnapshot,
+  codexTurnDiagnostics,
+  filteredStderrErrors,
+  normalizeCodexEvent,
+} from './codex-stream-events.js';
 import { effortCheck, readCodexEffectiveEffort } from './codex-effective-effort.js';
 
 const TASK_SECRET_HEADER = 'X-Agent-Portal-Task-Secret';
@@ -193,6 +198,7 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
 
     let events = [];
     let stderrData = '';
+    let stderrOffset = 0;
     let buffer = '';
     let resolved = false;
     let hasReceivedData = false;
@@ -227,7 +233,8 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
       stopBootstrapWatchdog();
 
       let seconds = Number(config.limits.bootstrapTimeout ?? 120);
-      let stderrTail = stderrData.trim().split('\n').filter(Boolean).slice(-3).join('\n');
+      let errors = filteredStderrErrors(stderrData);
+      let stderrTail = errors.join('\n').split('\n').slice(-3).join('\n');
       let details = stderrTail ? ` Last stderr:\n${stderrTail}` : '';
       let errMsg = `Codex bootstrap stalled: no substantive JSONL event within ${seconds}s.${details}`;
 
@@ -245,7 +252,7 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
       resolve({
         ...codexSnapshot(events, startedAt, sessionId),
         response: '',
-        errors: [errMsg].concat(filteredStderrErrors(stderrData)),
+        errors: [errMsg, ...errors],
         exitCode: -1,
         softTimeout: false,
         bootstrapStalled: true,
@@ -281,6 +288,27 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
       });
     });
 
+    function receiveLine(line) {
+      if (!line.trim()) return;
+      let parsed;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        parsed = null;
+      }
+      if (typeof parsed?.type !== 'string') {
+        parsed = { type: 'error', message: 'Codex CLI emitted invalid JSONL.' };
+      }
+      let index = events.length;
+      events.push(parsed);
+      if (isBootstrapProgressEvent(parsed)) stopBootstrapWatchdog();
+      if (!taskId) return;
+      if (parsed.type === 'thread.started' && parsed.thread_id) setTaskSessionId(taskId, parsed.thread_id);
+      let notifications = normalizeCodexEvent(parsed, index);
+      if (!notifications) return;
+      for (let event of [notifications].flat()) pushTaskEvent(taskId, event);
+    }
+
     child.stdout.on('data', (chunk) => {
       if (watchdog) watchdog.kick();
       if (!hasReceivedData && taskId) {
@@ -296,37 +324,20 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
       let lines = buffer.split('\n');
       buffer = lines.pop();
 
-      for (let line of lines) {
-        let trimmed = line.trim();
-        if (!trimmed) continue;
-        try {
-          let parsed = JSON.parse(trimmed);
-          events.push(parsed);
-          if (taskId && parsed.type === 'thread.started' && parsed.thread_id) setTaskSessionId(taskId, parsed.thread_id);
-          if (isBootstrapProgressEvent(parsed)) stopBootstrapWatchdog();
-
-          if (taskId) {
-            let normalized = normalizeCodexEvent(parsed);
-            if (normalized) {
-              if (Array.isArray(normalized)) {
-                normalized.forEach(n => pushTaskEvent(taskId, n));
-              } else {
-                pushTaskEvent(taskId, normalized);
-              }
-            }
-          }
-        } catch (err) {
-          console.error('[codex-runner] Failed to parse JSON:', trimmed, err.message);
-        }
-      }
+      for (let line of lines) receiveLine(line);
     });
 
     child.stderr.on('data', (chunk) => {
       // Stderr can contain repeated diagnostics while Codex is otherwise stalled.
       // Only JSONL stdout events count as substantive progress for the inactivity watchdog.
-      let text = chunk.toString();
-      stderrData += text;
-      if (taskId) pushTaskStderr(taskId, text);
+      stderrData += chunk.toString();
+      // Wait for whole lines so a split catalog diagnostic never exposes its URL or body.
+      let end = stderrData.lastIndexOf('\n') + 1;
+      if (!taskId || end <= stderrOffset) return;
+      for (let message of filteredStderrErrors(stderrData.slice(stderrOffset, end))) {
+        pushTaskStderr(taskId, message + '\n');
+      }
+      stderrOffset = end;
     });
 
     child.on('close', (code) => {
@@ -334,20 +345,19 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
       stopBootstrapWatchdog();
       untrackChild(child.pid);
 
-      if (buffer.trim()) {
-        try {
-          events.push(JSON.parse(buffer.trim()));
-        } catch (err) {
-          console.error('[codex-runner] Failed to parse JSON:', buffer.trim(), err.message);
-        }
-      }
+      receiveLine(buffer);
 
       let result = {
         ...codexSnapshot(events, startedAt, sessionId),
-        errors: codexTurnErrors(events, stderrData, code),
+        ...codexTurnDiagnostics(events, stderrData, code),
         exitCode: code,
         ...runLimitRecord(watchdog),
       };
+      if (taskId) {
+        for (let content of result.warnings ?? []) {
+          pushTaskEvent(taskId, { type: 'runner_warning', content });
+        }
+      }
       // The effort the run really used comes from Codex's session file (the JSON stream does not carry it).
       result.effortCheck = effortCheck(normalizedReasoningEffort, readCodexEffectiveEffort(result.sessionId));
 

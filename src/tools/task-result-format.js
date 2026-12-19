@@ -17,7 +17,7 @@ function sessionResult(taskId, entry) {
   let result = {};
   if (entry?.result && ['done', 'error'].includes(status)) {
     for (let key of [
-      'response', 'errors', 'exitCode', 'toolCalls', 'toolResults', 'stats', 'effortCheck',
+      'response', 'errors', 'warnings', 'exitCode', 'toolCalls', 'toolResults', 'stats', 'effortCheck',
       'routeViolation', 'routeCheck', 'suspended', 'projectTransactions',
     ]) {
       if (entry.result[key] !== undefined) result[key] = entry.result[key];
@@ -63,8 +63,8 @@ export function formatTaskResult(taskId, { structured = false } = {}) {
   }
 
   if (entry.status === 'error') {
-    const errorText = entry.error ?? 'Unknown error';
-    const retryHint = classifyError(errorText);
+    let errorText = entry.error ?? 'Unknown error';
+    let retryHint = classifyError(errorText, entry.result?.provider ?? entry.provider);
     return {
       content: [
         { type: 'text', text: `❌ Task failed: ${errorText}\n\n${retryHint}` },
@@ -111,10 +111,10 @@ function formatRunningTaskResult(entry) {
           shortDetail = ` → ${display}`;
         }
 
-        // Find matching tool_result by tool_id
         let resultInfo = '';
-        if (t.tool_id) {
-          const result = toolResults.find((r) => r.tool_id === t.tool_id);
+        let id = t.id ?? t.tool_id;
+        if (id) {
+          let result = toolResults.find(r => (r.tool_use_id ?? r.tool_id) === id);
           if (result) {
             // Calculate duration from timestamps
             if (t.timestamp && result.timestamp) {
@@ -271,8 +271,8 @@ function formatCompletedTaskResult(entry) {
         }
       }
     }
-    const errorSignal = (result.errors ?? []).join(' ');
-    sections.push(`### Recovery\n\n${classifyError(errorSignal || `exit code ${result.exitCode}`)}`);
+    let signal = (result.errors ?? []).join(' ') || `exit code ${result.exitCode}`;
+    sections.push(`### Recovery\n\n${classifyError(signal, result.provider ?? entry.provider)}`);
   }
 
   if (result.response) {
@@ -285,7 +285,8 @@ function formatCompletedTaskResult(entry) {
   if (result.errors?.length > 0 && result.response) {
     sections.push(`## Errors\n\n${result.errors.join('\n')}`);
   }
-  const statParts = [];
+  let statParts = [];
+  for (let warning of result.warnings ?? []) statParts.push(`- Warning: ${warning}`);
   if (entry.approvalMode) statParts.push(`- Mode: ${entry.approvalMode}`);
   if (result.sessionId) statParts.push(`- Session ID: \`${result.sessionId}\``);
   if (entry.provider) statParts.push(`- Provider: ${entry.provider}`);

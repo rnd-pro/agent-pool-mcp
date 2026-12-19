@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 
-import { responseTokens, resumePrompt } from '../src/runner/codex-turn.js';
+import { codexBilling, responseTokens, resumePrompt } from '../src/runner/codex-turn.js';
 import { withTeamInstructions } from '../src/runner/team-instructions.js';
 
 it('counts each response of the current turn once, including requests across compaction', () => {
@@ -24,6 +24,22 @@ it('counts each response of the current turn once, including requests across com
   records.push(response('new', 'b'), { type: 'compacted' }, response('new', 'b'), response('new', 'c'));
   assert.deepEqual(responseTokens(records, 10), { input: 24, cachedInput: 16, output: 6, reasoning: 2, total: 30 });
   assert.equal(responseTokens(records, 5), null);
+});
+
+it('attributes only the current invocation and does not guess a missing or mixed plan', () => {
+  let event = (time, payload) => ({
+    type: 'event_msg', timestamp: new Date(time).toISOString(), payload,
+  });
+  let start = time => event(time, { type: 'task_started' });
+  let count = (time, plan) => event(time, {
+    type: 'token_count', rate_limits: { plan_type: plan },
+  });
+  let prior = [start(1), count(2, 'prolite'), start(4)];
+  assert.equal(codexBilling(prior, 4), 'unknown');
+  assert.equal(codexBilling([...prior, count(5, 'api_key')], 4), 'api');
+  assert.equal(codexBilling([...prior, count(5, 'prolite')], 4), 'subscription');
+  assert.equal(codexBilling([...prior, count(5, 'unknown')], 4), 'unknown');
+  assert.equal(codexBilling([...prior, count(5, 'pro'), count(6, 'api')], 4), 'unknown');
 });
 
 it('reuses only identical instructions still present and never rewrites task text', () => {

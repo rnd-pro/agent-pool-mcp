@@ -8,14 +8,19 @@ import { PORTAL_EXECUTION_MODE_PREAMBLE } from './team-instructions.js';
 const MEMORY_BLOCK = /^\[TEAM MEMORY [^\n]+\]\n[\s\S]*?^\[\/TEAM MEMORY\]$/gm;
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/**
+ * @param {string|null} threadId
+ * @param {string} [home]
+ * @returns {object[]} local records needed to resume or account for a turn
+ */
 export function readTurnRecords(threadId, home = process.env.CODEX_HOME || join(homedir(), '.codex')) {
-  if (!SESSION_ID.test(threadId)) return [];
+  if (!threadId || !SESSION_ID.test(threadId)) return [];
   let file = findCodexSessionFile(threadId, home);
   if (!file) return [];
   try {
     let records = [];
     for (let line of readFileSync(file, 'utf8').split('\n')) {
-      if (!/task_started|token_usage_record|compacted|AGENT PORTAL EXECUTION MODE/.test(line)) continue;
+      if (!/task_started|token_usage_record|token_count|compacted|AGENT PORTAL EXECUTION MODE/.test(line)) continue;
       records.push(JSON.parse(line));
     }
     return records;
@@ -23,6 +28,39 @@ export function readTurnRecords(threadId, home = process.env.CODEX_HOME || join(
     if (error.code !== 'ENOENT') console.warn('[codex] Session evidence unavailable:', error.code ?? error.name);
     return [];
   }
+}
+
+// A resumed thread can span logins. Only a plan reported during this invocation is evidence.
+const ACCOUNT_PLANS = new Set([
+  'free', 'go', 'plus', 'pro', 'prolite', 'team', 'business', 'enterprise', 'edu',
+]);
+
+/**
+ * Classify the login observed in one turn. This does not identify the amount charged.
+ * @param {object[]} records
+ * @param {number} startedAt
+ * @returns {'subscription'|'api'|'unknown'}
+ */
+export function codexBilling(records, startedAt) {
+  let active = false;
+  let mode;
+  for (let { type, timestamp, payload } of records) {
+    if (type !== 'event_msg') continue;
+    let time = Date.parse(timestamp);
+    if (!Number.isFinite(time) || time < startedAt) continue;
+    if (payload?.type === 'task_started') {
+      if (active) return 'unknown';
+      active = true;
+    }
+    if (!active || payload?.type !== 'token_count') continue;
+    let plan = payload.rate_limits?.plan_type;
+    if (!plan) continue;
+    let observed = ACCOUNT_PLANS.has(plan) ? 'subscription' : 'unknown';
+    if (plan === 'api' || plan === 'api_key') observed = 'api';
+    if (mode && mode !== observed) return 'unknown';
+    mode = observed;
+  }
+  return mode ?? 'unknown';
 }
 
 function instructionPrefix(text) {

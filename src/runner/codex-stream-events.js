@@ -2,14 +2,44 @@
  * Task notifications, partial results and final diagnostics from Codex's JSONL event stream.
  * @module agent-pool/runner/codex-stream-events
  */
-import { readTurnRecords, responseTokens } from './codex-turn.js';
+import { codexBilling, readTurnRecords, responseTokens } from './codex-turn.js';
+import { privateSessionField } from '../tools/session-fields.js';
+
+const CATALOG_UNAUTHORIZED = /^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+codex_models_manager::manager:\s+failed to refresh available models: unexpected status 401 Unauthorized(?:[:,\s]|$)/;
+const CATALOG_NOTICE = 'Codex model catalog refresh returned 401. Check Codex sign-in if this persists.';
+const GUARD_NOTICE = 'The run guard blocked a tool request before execution. Check the task permissions.';
+
+// Older JSONL items can lack an id. Use their position in this run in both representations.
+function toolRecord(item, index) {
+  let id = item.id || item.call_id || `codex-event-${index}`;
+  let name;
+  let args;
+  if (item.type === 'command_execution') {
+    name = 'shell';
+    args = { command: item.command ?? '' };
+  } else if (item.type === 'file_change') {
+    name = 'file_change';
+    args = { changes: item.changes ?? [] };
+  } else if (item.type === 'mcp_tool_call') {
+    name = item.tool ?? item.name ?? 'mcp_tool';
+    args = item.arguments ?? item.input ?? {};
+  } else {
+    return null;
+  }
+
+  let failed = item.status === 'failed' || item.status === 'error' || item.error
+    || (Number.isInteger(item.exit_code) && item.exit_code !== 0);
+  let output = item.aggregated_output ?? item.output ?? item.result ?? item.error?.message ?? '';
+  return { id, name, args, output, status: failed ? 'error' : 'success' };
+}
 
 /**
  * Convert a CLI event to task notifications. A tool can emit both a call and a result.
  * @param {object} ev
+ * @param {number} index position in the JSONL event list, also used by codexSnapshot
  * @returns {object|object[]|null}
  */
-export function normalizeCodexEvent(ev) {
+export function normalizeCodexEvent(ev, index) {
   if (ev.type === 'item.completed' && ev.item) {
     let item = ev.item;
     if (item.type === 'agent_message') {
@@ -18,42 +48,12 @@ export function normalizeCodexEvent(ev) {
       return { type: 'message', role: 'assistant', content };
     }
 
-    if (item.type === 'command_execution') {
+    let tool = toolRecord(item, index);
+    if (tool) {
+      let { id, name, args, output, status } = tool;
       return [
-        {
-          type: 'tool_use',
-          name: 'shell',
-          parameters: { command: item.command ?? '' },
-        },
-        {
-          type: 'tool_result',
-          output: item.aggregated_output ?? '',
-          status: item.status ?? 'completed',
-        },
-      ];
-    }
-
-    if (item.type === 'file_change') {
-      let changes = item.changes ?? [];
-      return {
-        type: 'tool_use',
-        name: 'file_change',
-        parameters: { changes },
-      };
-    }
-
-    if (item.type === 'mcp_tool_call') {
-      return [
-        {
-          type: 'tool_use',
-          name: item.name ?? 'mcp_tool',
-          parameters: item.arguments ?? item.input ?? {},
-        },
-        {
-          type: 'tool_result',
-          output: item.output ?? item.result ?? '',
-          status: item.status ?? 'completed',
-        },
+        { type: 'tool_use', id, name, parameters: args },
+        { type: 'tool_result', tool_use_id: id, name, output, status },
       ];
     }
   }
@@ -81,27 +81,31 @@ export function codexSnapshot(events, startedAt, sessionId) {
     sessionId: threadId,
     response: extractResponseText(events),
     stats: extractStats(events, startedAt, sessionId, threadId),
-    toolCalls: extractToolCalls(events),
-    toolResults: extractToolResults(events),
+    ...toolHistory(events),
     totalEvents: events.length,
   };
 }
 
 /**
- * A recovered tool error can be ignored only after a successful final turn.
+ * Only a successful final turn proves that a tool or catalog failure was recovered.
  * @param {object[]} events
  * @param {string} stderrData
  * @param {number|null} code
- * @returns {string[]}
+ * @returns {{errors: string[], warnings?: string[]}}
  */
-export function codexTurnErrors(events, stderrData, code) {
+export function codexTurnDiagnostics(events, stderrData, code) {
   let errors = extractErrors(events);
   let completed = hasCompletedFinalTurn(events);
   if (code === 0 && !completed && !errors.length) {
     errors.push('Codex did not complete a turn with a final assistant response.');
   }
-  if (code === 0 && completed && !errors.length && isRecoveredStderr(stderrData)) return errors;
-  return errors.concat(filteredStderrErrors(stderrData));
+  if (code === 0 && completed && !errors.length) {
+    let warnings = new Set();
+    if (isRecoveredStderr(stderrData, warnings)) {
+      return warnings.size ? { errors, warnings: [...warnings] } : { errors };
+    }
+  }
+  return { errors: errors.concat(filteredStderrErrors(stderrData)) };
 }
 
 function extractResponseText(events) {
@@ -118,8 +122,9 @@ function extractThreadId(events) {
 }
 
 function extractStats(events, startedAt, sessionId, threadId) {
-  let tokens = responseTokens(readTurnRecords(threadId ?? sessionId), startedAt);
-  if (tokens) return { tokens };
+  let records = readTurnRecords(threadId ?? sessionId);
+  let tokens = responseTokens(records, startedAt);
+  if (tokens) return { tokens, billing: codexBilling(records, startedAt) };
   if (sessionId) return null;
   let completed = events.find(e => e.type === 'turn.completed' && e.usage);
   if (!completed) return null;
@@ -134,28 +139,22 @@ function extractStats(events, startedAt, sessionId, threadId) {
   };
 }
 
-function extractToolCalls(events) {
-  return events
-    .filter(e => e.type === 'item.completed' && ['command_execution', 'mcp_tool_call', 'file_change'].includes(e.item?.type))
-    .map(e => {
-      let item = e.item;
-      if (item.type === 'command_execution') {
-        return { name: 'shell', args: { command: item.command ?? '' } };
-      }
-      if (item.type === 'file_change') {
-        return { name: 'file_change', args: { changes: item.changes ?? [] } };
-      }
-      return { name: item.name ?? 'mcp_tool', args: item.arguments ?? item.input ?? {} };
-    });
-}
-
-function extractToolResults(events) {
-  return events
-    .filter(e => e.type === 'item.completed' && ['command_execution', 'mcp_tool_call'].includes(e.item?.type))
-    .map(e => ({
-      name: e.item.type === 'command_execution' ? 'shell' : e.item.name ?? 'mcp_tool',
-      output: (e.item.aggregated_output ?? e.item.output ?? e.item.result ?? '').toString().substring(0, 500),
-    }));
+function toolHistory(events) {
+  let tools = new Map();
+  for (let [index, event] of events.entries()) {
+    if (event.type !== 'item.completed' || !event.item) continue;
+    let record = toolRecord(event.item, index);
+    if (record) tools.set(record.id, record);
+  }
+  let toolCalls = [];
+  let toolResults = [];
+  for (let { id, name, args, output, status } of tools.values()) {
+    toolCalls.push({ id, name, args });
+    let text = typeof output === 'string' ? output
+      : JSON.stringify(output, (key, value) => privateSessionField(key) ? undefined : value);
+    toolResults.push({ id, name, output: text.slice(0, 500), status });
+  }
+  return { toolCalls, toolResults };
 }
 
 function extractErrors(events) {
@@ -183,22 +182,28 @@ function hasCompletedFinalTurn(events) {
   return completed;
 }
 
-function isRecoveredStderr(stderrData) {
+function isRecoveredStderr(stderrData, warnings) {
   let guardDiagnostic = false;
   return stderrData.split('\n').every(line => {
     let diagnostic = line.trim();
     if (!diagnostic || diagnostic === 'Reading additional input from stdin...') return true;
+    if (CATALOG_UNAUTHORIZED.test(diagnostic)) {
+      warnings.add(CATALOG_NOTICE);
+      return true;
+    }
     // Codex's timestamped startup warnings and known recovered tool diagnostics.
     if (/^\d{4}-\d\d-\d\dT\S+\s+WARN\s+codex_[\w:]+:/.test(diagnostic)) return true;
     // The router reports tool failures even when the agent subsequently completes the turn.
     if (/^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+codex_core::tools::router:\s*error=/.test(diagnostic)) {
       guardDiagnostic = /error=(?:Tool call|Command) blocked by PreToolUse hook(?::|$)/.test(diagnostic);
+      if (guardDiagnostic) warnings.add(GUARD_NOTICE);
       return true;
     }
     if (/^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+/.test(diagnostic)) return false;
     diagnostic = diagnostic.replace(/^(?:Error:|error=)\s*/, '');
     if (/^(?:Tool call|Command) blocked by PreToolUse hook(?::|$)/.test(diagnostic)) {
       guardDiagnostic = true;
+      warnings.add(GUARD_NOTICE);
       return true;
     }
     if (guardDiagnostic && /^(?:Only read-only shell commands run here\.|Put the plan in your answer \(the execute stage runs it\) or create child cards with the workflow_board decompose action\.)$/.test(diagnostic)) return true;
@@ -217,6 +222,7 @@ export function filteredStderrErrors(stderrData) {
   let filtered = stderrData
     .split('\n')
     .filter(line => line.trim() !== 'Reading additional input from stdin...')
+    .map(line => CATALOG_UNAUTHORIZED.test(line.trim()) ? CATALOG_NOTICE : line)
     .join('\n')
     .trim();
   return filtered ? [filtered] : [];

@@ -9,10 +9,11 @@
 /**
  * Classify error text and return a retry hint for the calling agent.
  * @param {string} errorText
+ * @param {string|null} [provider] CLI used by the failed attempt
  * @returns {string} Retry instruction
  */
-export function classifyError(errorText) {
-  const lower = errorText.toLowerCase();
+export function classifyError(errorText, provider = null) {
+  let lower = errorText.toLowerCase();
 
   if (lower.includes('bootstrap stalled') || lower.includes('no substantive jsonl event')) {
     return '🔄 **Bootstrap stalled.** Retry the task; if it repeats, inspect Codex CLI auth, stale session state, and the runner stderr.';
@@ -24,14 +25,21 @@ export function classifyError(errorText) {
   if (lower.includes('network') || lower.includes('econnrefused') || lower.includes('econnreset') || lower.includes('etimedout') || lower.includes('fetch failed') || lower.includes('socket hang up')) {
     return '🔄 **Network error.** Check connectivity and retry the task. This is usually transient.';
   }
-  if (lower.includes('401') || lower.includes('403') || lower.includes('unauthenticated') || lower.includes('permission denied') || lower.includes('not authenticated')) {
-    return '🔑 **Authentication error.** Run `agy` in terminal to re-authenticate, then retry.';
+  if (/\b401\b|unauthenticated|not authenticated/.test(lower)) {
+    if (provider === 'codex') {
+      return 'Check `codex login status` in the task profile. If signed out, run `codex login`.';
+    }
+    if (provider === 'antigravity') return 'Run `agy` in the task profile to sign in, then retry.';
+    return 'Check authentication for the selected provider in the task profile before retrying.';
+  }
+  if (/\b403\b|permission denied/.test(lower)) {
+    return 'Check the task permissions and access to the requested resource before retrying.';
   }
   if (lower.includes('enomem') || lower.includes('out of memory') || lower.includes('heap')) {
     return '💾 **Out of memory.** Too many parallel workers. Cancel some tasks with `cancel_task`, then retry.';
   }
   if (lower.includes('spawn') || lower.includes('enoent')) {
-    return '⚙️ **Antigravity CLI not found.** Install: `curl -fsSL https://antigravity.google/cli/install.sh | bash`';
+    return 'Check the selected provider CLI and its PATH in the task profile.';
   }
   return '🔄 **Unexpected error.** You can retry the task with `delegate_task`. If the error persists, try a simpler prompt or check `npx agent-pool-mcp --check`.';
 }

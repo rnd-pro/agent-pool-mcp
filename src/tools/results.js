@@ -215,6 +215,19 @@ export function recordConsultation(parentId, consultTaskId, stats) {
   if (entry.result?.stats) entry.result.stats.consultations = entry.consultations;
 }
 
+// Use the attempt that produced the result, including a provider fallback or late settlement.
+function recordResult(entry, result) {
+  entry.result = result;
+  if (!entry.routing) return;
+  let { billing, observed } = result?.stats ?? {};
+  if (observed?.apiKeySource) {
+    billing = observed.apiKeySource === 'none' ? 'subscription' : 'api';
+    if (observed.rateLimit?.isUsingOverage) billing = 'unknown';
+  }
+  if (billing !== 'subscription' && billing !== 'api') billing = 'unknown';
+  entry.routing = { ...entry.routing, billing };
+}
+
 /**
  * Mark a task as completed with result.
  *
@@ -225,7 +238,7 @@ export function completeTask(taskId, result) {
   const entry = taskStore.get(taskId);
   if (entry) {
     entry.status = 'done';
-    entry.result = result;
+    recordResult(entry, result);
     entry.completedAt = Date.now();
     entry.pid = result?.softTimeout ? entry.pid : null;
     ledgerRelease(entry);
@@ -256,7 +269,7 @@ export function updateTaskResult(taskId, result) {
   }
 
   if (entry && entry.status === 'done' && entry.result?.softTimeout) {
-    entry.result = result;
+    recordResult(entry, result);
     entry.completedAt = Date.now();
     entry.pid = null;
     if (result?.sessionId) entry.sessionId = result.sessionId;
@@ -297,7 +310,7 @@ export function failTask(taskId, errorMessage, result = null) {
   if (entry) {
     entry.status = 'error';
     entry.error = errorMessage;
-    entry.result = result;
+    recordResult(entry, result);
     entry.completedAt = Date.now();
     entry.pid = null;
     ledgerRelease(entry);

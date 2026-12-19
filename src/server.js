@@ -1265,9 +1265,9 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       reasoningEffort: effort.effort,
       ...(effort.lowered ? { requestedReasoningEffort: primaryRoute.reasoningEffort } : {}),
     } : {}),
-    // How the provider is paid for (modelRouting.auth): subscription usage is reported apart from the
-    // API-equivalent cost.
-    billing: readModelRouting().auth?.[primaryRoute.provider]?.mode === 'subscription' ? 'subscription' : 'api',
+    // The admission requirement is not evidence of the login actually used.
+    billingPolicy: readModelRouting().auth?.[primaryRoute.provider]?.mode ?? 'any',
+    billing: 'unknown',
     ...(primaryRoute.provider === 'claude' ? {
       subagentModel: runGuard.subagents?.model ?? null,
       orchestrateOnly: runGuard.orchestrateOnly,
@@ -1397,6 +1397,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
           if (index >= routedProfiles.length - 1) throw err;
           result = makeProviderFailureResult(err.message || 'provider runner failed');
         }
+        if (result) result.provider = profile.provider;
         let routeCheck = checkAttemptRoute(result, profile.routing, runGuard);
         // Runners that cannot observe their effort leave it null: "not reported", never the requested value.
         if (result && !result.effortCheck) result.effortCheck = effortCheck(profile.reasoningEffort ?? null, null);
