@@ -255,6 +255,26 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     }
   });
 
+  it('matches a multiline guard echo to this invocation and keeps unrelated stderr fatal', () => {
+    let events = [
+      { type: 'item.completed', item: { type: 'agent_message', text: 'WORKFLOW_RESULT: needs_follow_up' } },
+      { type: 'turn.completed' },
+    ];
+    let timestamp = '2026-12-19T11:37:20.616Z';
+    let denial = 'Command blocked by PreToolUse hook: [agent-pool run guard] Read only. Command: head a\nhead b';
+    let stderr = timestamp + ' ERROR codex_core::tools::router: error=' + denial;
+    let output = [{ type: 'input_text', text: 'Script error:\n' + denial }];
+    let records = [{ type: 'response_item', timestamp, payload: { type: 'custom_tool_call_output', output } }];
+    let start = Date.parse(timestamp);
+    let result = codexTurnDiagnostics(events, stderr, 0, records, start);
+    assert.deepEqual(result.errors, []);
+    assert.match(result.warnings[0], /blocked a tool request/);
+    assert.ok(codexTurnDiagnostics(events, stderr, 0, records, start + 1).errors.length);
+    assert.ok(codexTurnDiagnostics(events, stderr + 'x', 0, records, start).errors.length);
+    assert.ok(codexTurnDiagnostics(events, stderr + '\nError: failed', 0, records, start).errors.length);
+    assert.ok(codexTurnDiagnostics(events, stderr, 1, records, start).errors.length);
+  });
+
   it('accepts a completed follow-up plan after the orchestrate guard denies a command', async () => {
     process.env.CODEX_RUNNER_MODE = 'follow-up-plan';
     let guardError = '2026-12-17T00:29:09.120709Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: [agent-pool run guard] The orchestrate stage plans and delegates; it does not execute. Only read-only shell commands run here.';

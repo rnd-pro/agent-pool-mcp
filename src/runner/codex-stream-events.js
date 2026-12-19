@@ -73,17 +73,43 @@ export function normalizeCodexEvent(ev, index) {
  * @param {object[]} events
  * @param {number} startedAt
  * @param {string|null} sessionId original thread when resuming
- * @returns {{sessionId: string|null, response: string, stats: object|null, toolCalls: object[], toolResults: object[], totalEvents: number}}
+ * @param {{stderrData: string, code: number|null}} [exit] final invocation only
+ * @returns {{sessionId: string|null, response: string, stats: object|null, toolCalls: object[], toolResults: object[], totalEvents: number, errors?: string[], warnings?: string[]}}
  */
-export function codexSnapshot(events, startedAt, sessionId) {
+export function codexSnapshot(events, startedAt, sessionId, exit) {
   let threadId = extractThreadId(events);
+  let records = readTurnRecords(threadId ?? sessionId);
   return {
     sessionId: threadId,
     response: extractResponseText(events),
-    stats: extractStats(events, startedAt, sessionId, threadId),
+    stats: extractStats(events, startedAt, sessionId, records),
     ...toolHistory(events),
+    ...(exit ? codexTurnDiagnostics(events, exit.stderrData, exit.code, records, startedAt) : {}),
     totalEvents: events.length,
   };
+}
+
+// The router echoes the entire denied command, including newlines. Collapse only the
+// exact echo recorded by the hook in this invocation. Never guess where a command ends.
+function foldGuardEchoes(stderr, records, startedAt) {
+  if (!stderr.includes('blocked by PreToolUse hook')) return stderr;
+  for (let { type, timestamp, payload } of records) {
+    if (type !== 'response_item' || !(Date.parse(timestamp) >= startedAt)) continue;
+    if (payload?.type !== 'custom_tool_call_output' && payload?.type !== 'function_call_output') continue;
+    let output = payload.output;
+    for (let part of Array.isArray(output) ? output : [output]) {
+      let text = typeof part === 'string' ? part : part?.text;
+      if (typeof text !== 'string') continue;
+      let denial = text.replace(/^Script error:\n/, '');
+      if (!denial.startsWith('Command blocked by PreToolUse hook: [agent-pool run guard]')) continue;
+      if (!denial.includes('. Command: ') || !denial.includes('\n')) continue;
+      let echo = 'error=' + denial;
+      let index = stderr.indexOf(echo);
+      if (index < 0 || (index + echo.length < stderr.length && stderr[index + echo.length] !== '\n')) continue;
+      stderr = stderr.replace(echo, 'error=Command blocked by PreToolUse hook: [agent-pool run guard]');
+    }
+  }
+  return stderr;
 }
 
 /**
@@ -91,9 +117,12 @@ export function codexSnapshot(events, startedAt, sessionId) {
  * @param {object[]} events
  * @param {string} stderrData
  * @param {number|null} code
+ * @param {object[]} [records]
+ * @param {number} [startedAt]
  * @returns {{errors: string[], warnings?: string[]}}
  */
-export function codexTurnDiagnostics(events, stderrData, code) {
+export function codexTurnDiagnostics(events, stderrData, code, records = [], startedAt = Infinity) {
+  stderrData = foldGuardEchoes(stderrData, records, startedAt);
   let errors = extractErrors(events);
   let completed = hasCompletedFinalTurn(events);
   if (code === 0 && !completed && !errors.length) {
@@ -121,8 +150,7 @@ function extractThreadId(events) {
   return threadEvent?.thread_id ?? null;
 }
 
-function extractStats(events, startedAt, sessionId, threadId) {
-  let records = readTurnRecords(threadId ?? sessionId);
+function extractStats(events, startedAt, sessionId, records) {
   let tokens = responseTokens(records, startedAt);
   if (tokens) return { tokens, billing: codexBilling(records, startedAt) };
   if (sessionId) return null;

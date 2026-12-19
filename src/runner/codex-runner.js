@@ -12,7 +12,6 @@ import { withTeamInstructions } from './team-instructions.js';
 import { readTurnRecords, resumePrompt } from './codex-turn.js';
 import {
   codexSnapshot,
-  codexTurnDiagnostics,
   filteredStderrErrors,
   normalizeCodexEvent,
 } from './codex-stream-events.js';
@@ -348,8 +347,7 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
       receiveLine(buffer);
 
       let result = {
-        ...codexSnapshot(events, startedAt, sessionId),
-        ...codexTurnDiagnostics(events, stderrData, code),
+        ...codexSnapshot(events, startedAt, sessionId, { stderrData, code }),
         exitCode: code,
         ...runLimitRecord(watchdog),
       };

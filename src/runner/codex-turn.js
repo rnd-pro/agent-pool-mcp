@@ -20,7 +20,7 @@ export function readTurnRecords(threadId, home = process.env.CODEX_HOME || join(
   try {
     let records = [];
     for (let line of readFileSync(file, 'utf8').split('\n')) {
-      if (!/task_started|token_usage_record|token_count|compacted|AGENT PORTAL EXECUTION MODE/.test(line)) continue;
+      if (!/task_started|token_usage_record|token_count|compacted|AGENT PORTAL EXECUTION MODE|blocked by PreToolUse hook/.test(line)) continue;
       records.push(JSON.parse(line));
     }
     return records;
