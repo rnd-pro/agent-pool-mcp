@@ -386,6 +386,27 @@ describe('orchestrate-only stages', () => {
     }), /Only reading MCP tools/);
   });
 
+  it('admits complete_card only for the authorized run card, directly and through the hub', () => {
+    let scope = { stage: 'orchestrate', workItemId: 'card-1' };
+    let guard = claudeRunGuard({ ...scope, commitDecisionCardId: 'card-1' }, policy);
+    let missing = claudeRunGuard(scope, policy);
+    let mismatch = claudeRunGuard({ ...scope, commitDecisionCardId: 'card-2' }, policy);
+    let direct = input => ({ tool_name: 'mcp__agent-portal__workflow_board', tool_input: input });
+    let viaHub = input => ({
+      tool_name: 'mcp__agent-portal__call_tool',
+      tool_input: { name: 'workflow_board', arguments: input },
+    });
+    for (let call of [direct, viaHub]) {
+      let own = call({ action: 'complete_card', cardId: 'card-1' });
+      let other = call({ action: 'complete_card', cardId: 'card-2' });
+      assert.equal(decideToolUse(own, guard), null);
+      assert.match(decideToolUse(other, guard), /Only reading MCP tools/);
+      assert.match(decideToolUse(call({ action: 'complete_card' }), guard), /Only reading MCP tools/);
+      assert.match(decideToolUse(own, missing), /Only reading MCP tools/);
+      assert.match(decideToolUse(other, mismatch), /Only reading MCP tools/);
+    }
+  });
+
   it('admits a transition of the run card only, directly and through the hub call_tool', () => {
     let guard = claudeRunGuard({
       stage: 'orchestrate',

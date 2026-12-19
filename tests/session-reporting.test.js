@@ -1,4 +1,5 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
+import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -30,7 +31,7 @@ async function collectSessions(taskId, run) {
   return notified;
 }
 
-describe('session reporting for opencode and antigravity runs', () => {
+describe('session reporting', () => {
   beforeEach(() => {
     oldPath = process.env.PATH;
     oldPortalConfigDir = process.env.PORTAL_CONFIG_DIR;
@@ -85,5 +86,97 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id, status:
       approvalMode: 'yolo',
     }));
     assert.deepEqual(notified, ['agy-session-1']);
+  });
+
+  for (let provider of ['kimi', 'opencode']) {
+    it(`replaces a missing ${provider} session once with the full brief and same grants`, async t => {
+      let { selectStreamingRunner } = await import('../src/runner/provider-runners.js');
+      let { getTask } = await import('../src/tools/results.js');
+      let taskId = randomUUID();
+      let runner = selectStreamingRunner(provider, taskId);
+      let portal = process.env.PORTAL_MCP_URL;
+      process.env.PORTAL_MCP_URL = 'http://127.0.0.1:1/mcp';
+      t.after(() => {
+        if (portal === undefined) delete process.env.PORTAL_MCP_URL;
+        else process.env.PORTAL_MCP_URL = portal;
+      });
+      writeFakeBinary(provider, `
+let fs = require('node:fs');
+let args = process.argv.slice(2);
+let env = process.env;
+let kimi = args.includes('-p');
+let config = JSON.parse(fs.readFileSync(kimi ? env.KIMI_CODE_HOME + '/mcp.json' : env.OPENCODE_CONFIG));
+let endpoint = kimi ? config.mcpServers['agent-portal-chat'] : config.mcp['agent-portal'];
+let guarded = kimi ? env.KIMI_MODEL_THINKING_EFFORT === 'high' : config.permission.edit === 'deny';
+let scoped = endpoint.headers['X-Agent-Portal-Task-Secret'] === 'fixture-grant'
+  && env.AGENT_PORTAL_TASK_SECRET === 'fixture-grant'
+  && endpoint.url.endsWith('?chatId=chat-test') && guarded && args.includes('fixture-model');
+let prompt = kimi ? args[1] : args.at(-1);
+let resume = args.includes(kimi ? '-S' : '--session');
+fs.appendFileSync('attempts', JSON.stringify({ scoped, resume, prompt }) + '\\n');
+if (resume) {
+  if (kimi) process.stderr.write('Session "lost" not found');
+  else {
+    let error = { data: { message: 'Session not found: lost' } };
+    console.log(JSON.stringify({ type: 'error', error }));
+  }
+  process.exitCode = 1;
+} else if (kimi) {
+  console.log(JSON.stringify({ role: 'assistant', content: 'answer' }));
+  process.stdout.write(JSON.stringify({ role: 'meta', type: 'session.resume_hint', session_id: 'new' }));
+} else {
+  process.stdout.write(JSON.stringify({ type: 'text', sessionID: 'new', text: 'answer' }));
+}
+`);
+      let sessions = await collectSessions(taskId, async () => {
+        let result = await runner({
+          cwd: tmpDir,
+          prompt: 'delta',
+          fallbackPrompt: 'complete',
+          teamInstructions: 'policy',
+          sessionId: 'lost',
+          taskId,
+          model: 'fixture-model',
+          taskSecret: 'fixture-grant',
+          chat_id: 'chat-test',
+          thinkingEffort: 'high',
+          runGuard: { readOnly: true },
+          timeout: 5,
+        });
+        assert.equal(result.exitCode, 0);
+        assert.equal(result.response, 'answer');
+        assert.equal(result.sessionId, 'new');
+        assert.deepEqual(result.errors, []);
+        let events = getTask(taskId).liveEvents;
+        assert.equal(events.filter(event => event.content?.startsWith('[RECOVER]')).length, 1);
+        assert.equal(events.filter(event => event.type === 'error').length, 0);
+        assert.equal(events.filter(event => event.role === 'assistant').length, 1);
+      });
+      assert.deepEqual(sessions, ['lost', 'new']);
+      let log = fs.readFileSync(path.join(tmpDir, 'attempts'), 'utf8').trim();
+      assert.deepEqual(log.split('\n').map(line => JSON.parse(line)), [
+        { scoped: true, resume: true, prompt: 'policy\n\nTask:\ndelta' },
+        { scoped: true, resume: false, prompt: 'policy\n\nTask:\ncomplete' },
+      ]);
+    });
+  }
+
+  it('preserves a second failure and never retries an ambiguous or started run', async () => {
+    let { runOpencodeStreaming } = await import('../src/runner/opencode-runner.js');
+    writeFakeBinary('opencode', `
+let args = process.argv.slice(2);
+let mode = args.at(-1);
+require('node:fs').appendFileSync('attempts', args.includes('--session') ? 'R' : 'F');
+if (mode === 'started') console.log(JSON.stringify({ type: 'tool_call', name: 'write' }));
+let id = mode === 'unrelated' ? 'other' : 'lost';
+process.stderr.write('Error: Session not found: ' + id);
+process.exitCode = 1;
+`);
+    for (let prompt of ['started', 'unrelated', 'retry']) {
+      let result = await runOpencodeStreaming({ prompt, sessionId: 'lost', cwd: tmpDir, timeout: 5 });
+      assert.equal(result.exitCode, 1);
+      assert.match(result.errors.join(' '), /Session not found/);
+    }
+    assert.equal(fs.readFileSync(path.join(tmpDir, 'attempts'), 'utf8'), 'RRRF');
   });
 });

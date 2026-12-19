@@ -29,6 +29,7 @@ const PLANNING_RECORD_PATCH_KEYS = new Set(['metadata', 'skillSelections', 'skil
 const COMMIT_DECISION_ACTIONS = new Set([
   'commit_review',
   'commit_card',
+  'complete_card',
 ]);
 
 /**
@@ -106,9 +107,6 @@ export function isOwnCardTransitionCall(tool, input = {}, workItemId = null) {
 }
 
 /**
- * Whether an MCP call is the project orchestrator's commit decision on a card: `workflow_board` `commit_review` or
- * `commit_card` for `cardId`. The caller passes the card only while it waits for its commit decision.
- *
  * @param {string} tool
  * @param {object} [input]
  * @param {string|null} [cardId] the card the commit decision is open on; null when none is open
