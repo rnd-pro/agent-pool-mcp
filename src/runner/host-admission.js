@@ -19,13 +19,15 @@
  * `auth_mode` (the provider reported an API key login where the resource policy requires the
  * subscription) and `paid_credits` (it reported drawing paid overage credits).
  *
- * AGENT_POOL_ADMISSION=off disables the host checks (not the cooldown or concurrency limits).
+ * AGENT_POOL_ADMISSION=off disables automatic host checks only at full manual budget.
  *
  * @module agent-pool/runner/host-admission
  */
 import { getRateLimitCooldown, getSystemLoad } from './process-manager.js';
 import { isProviderEnabled, readProviderSettings } from './provider-policy.js';
 import { availabilityRefusal } from './provider-availability.js';
+import { hostBudgetMode, readHostResourcesPolicy } from '../operations/profiles.js';
+import { getSlotLedger } from './slot-ledger.js';
 
 export const ADMISSION_REASONS = [
   'cooldown',
@@ -73,18 +75,45 @@ export const ADMISSION_RECHECK_MS = 15_000;
  */
 
 /**
- * @param {ReturnType<typeof getSystemLoad>|null} load
- * @param {number} runningTaskCount
- * @returns {object|null}
+ * The same manual limit applies to locked agent launches and to the intake and display pre-checks.
+ * @param {object} [options]
+ * @param {number} [options.running] live agent slots including reservations
+ * @param {number} [options.percent]
+ * @param {{state: string, recommendedMaxParallelTasks: number}} [options.capacity]
+ * @returns {{percent: number, mode: ReturnType<typeof hostBudgetMode>, limit: number, available: number, running: number, draining: boolean}}
  */
-function compactLoad(load, runningTaskCount) {
-  if (!load) return null;
+export function hostAgentBudget({
+  running = getSlotLedger().liveCountSync(),
+  percent = readHostResourcesPolicy().budgetPercent,
+  capacity = getSystemLoad({ runningTaskCount: running, scanAgents: false }).capacity,
+} = {}) {
+  let mode = hostBudgetMode(percent);
+  let safe = capacity.recommendedMaxParallelTasks;
+  let limit = 0;
+  if (mode !== 'hold' && capacity.state !== 'constrained' && safe > 0) {
+    limit = mode === 'quiet' ? 1 : Math.max(1, Math.floor(safe * percent / 100));
+  }
+  return {
+    percent,
+    mode,
+    limit,
+    available: Math.max(0, limit - running),
+    running,
+    draining: running > limit,
+  };
+}
+
+/**
+ * @param {ReturnType<typeof getSystemLoad>} load
+ * @param {ReturnType<typeof hostAgentBudget>} budget
+ */
+function compactLoad(load, budget) {
   return {
     cpuCount: load.cpu.count,
     loadRatio1m: Number(load.cpu.loadRatio1m.toFixed(2)),
     availableMemoryBytes: load.memory.availableBytes,
-    runningTasks: runningTaskCount,
-    parallelLimit: load.capacity.recommendedMaxParallelTasks,
+    runningTasks: budget.running,
+    parallelLimit: budget.limit,
     state: load.capacity.state,
   };
 }
@@ -117,6 +146,7 @@ export function admissionRefusal(reason, message, {
  * @param {object} [options]
  * @param {number} [options.runningTaskCount] agent tasks this process already runs
  * @param {number} [options.maxConcurrent] configured limit, 0 = off
+ * @param {number} [options.budgetPercent] current manual share of safe host capacity
  * @param {string|null} [options.provider] provider of the run: it must be enabled, and its 429 cooldown applies
  * @param {() => ReturnType<typeof getSystemLoad>} [options.readLoad] injectable for tests
  * @param {ReturnType<typeof readProviderSettings>} [options.providerSettings]
@@ -126,6 +156,7 @@ export function admissionRefusal(reason, message, {
 export function evaluateHostAdmission({
   runningTaskCount = 0,
   maxConcurrent = 0,
+  budgetPercent = readHostResourcesPolicy().budgetPercent,
   provider = null,
   readLoad = () => getSystemLoad({
     runningTaskCount,
@@ -185,7 +216,7 @@ export function evaluateHostAdmission({
         }),
     };
   }
-  if (process.env.AGENT_POOL_ADMISSION === 'off') {
+  if (process.env.AGENT_POOL_ADMISSION === 'off' && budgetPercent === 100) {
     return {
       admitted: true,
       load: null,
@@ -193,7 +224,21 @@ export function evaluateHostAdmission({
   }
 
   let load = readLoad();
-  let snapshot = compactLoad(load, runningTaskCount);
+  let budget = hostAgentBudget({
+    running: runningTaskCount,
+    percent: budgetPercent,
+    capacity: load.capacity,
+  });
+  let snapshot = compactLoad(load, budget);
+  if (budget.mode === 'hold') {
+    return {
+      admitted: false,
+      ...admissionRefusal('host_processes', 'Host budget is 0%. Task not started; raise the budget to resume.', {
+        load: snapshot,
+        now,
+      }),
+    };
+  }
   let { capacity } = load;
   if (capacity.state === 'constrained') {
     let reason = capacity.reason === 'memory' ? 'host_memory' : 'host_cpu';
@@ -210,11 +255,11 @@ export function evaluateHostAdmission({
         }),
     };
   }
-  if (runningTaskCount >= capacity.recommendedMaxParallelTasks) {
+  if (!budget.available) {
     return {
       admitted: false,
       ...admissionRefusal('host_processes',
-        `⏸️ Host is at its agent limit (${runningTaskCount} running, limit ${capacity.recommendedMaxParallelTasks} at load ${snapshot.loadRatio1m} per CPU). Task not started; it can start when a task ends or the load drops.`,
+        `⏸️ Host is at its agent limit (${runningTaskCount} running, limit ${budget.limit} at ${budget.percent}% budget and load ${snapshot.loadRatio1m} per CPU). Task not started; it can start when capacity is free.`,
         {
           load: snapshot,
           now,

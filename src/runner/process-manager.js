@@ -182,7 +182,12 @@ export function countAgentProcesses(table, agentPath, { exclude = [] } = {}) {
  * The agent limit follows the agent admission mode (profiles.js agentAdmissionMode): `cpu` (default,
  * unchanged) or `memory`, enabled only by the policy flag or AGENT_POOL_AGENT_ADMISSION=memory.
  *
- * @param {{runningTaskCount?: number, scanAgents?: boolean, agentAdmission?: 'cpu'|'memory', readSignals?: () => ReturnType<typeof readHostSignals>}} [options]
+ * @param {object} [options]
+ * @param {number} [options.runningTaskCount]
+ * @param {boolean} [options.scanAgents]
+ * @param {'cpu'|'memory'} [options.agentAdmission]
+ * @param {ReturnType<typeof readHostSignals>} [options.signals] reuse an existing host snapshot
+ * @param {() => ReturnType<typeof readHostSignals>} [options.readSignals]
  * @returns {{total: number, ours: number, external: number, warning: string|null, cpu: object, memory: object, capacity: object}}
  */
 export function getSystemLoad(options = {}) {
@@ -204,12 +209,18 @@ export function getSystemLoad(options = {}) {
 
   const ours = children.size;
   const external = notOurs;
-  const cpuCount = os.cpus().length || 1;
-  const loadAverage = os.loadavg();
-  const loadRatio1m = loadAverage[0] / cpuCount;
-  const totalMemoryBytes = os.totalmem();
-  const freeMemoryBytes = os.freemem();
-  const availableMemoryBytes = getAvailableMemoryBytes(totalMemoryBytes, freeMemoryBytes);
+  let signals = options.signals;
+  let cpuCount = signals?.cpu.count ?? (os.cpus().length || 1);
+  let loadAverage = os.loadavg();
+  let load1m = signals?.cpu.load1m.value ?? loadAverage[0];
+  let loadRatio1m = load1m / cpuCount;
+  let totalMb = signals?.memory.totalMb.value;
+  let availableMb = signals?.memory.availableMb.value;
+  let totalMemoryBytes = totalMb == null ? os.totalmem() : totalMb * MIB;
+  let freeMemoryBytes = os.freemem();
+  let availableMemoryBytes = availableMb == null
+    ? getAvailableMemoryBytes(totalMemoryBytes, freeMemoryBytes)
+    : availableMb * MIB;
   const usedMemoryRatio = totalMemoryBytes > 0
     ? (totalMemoryBytes - availableMemoryBytes) / totalMemoryBytes
     : null;
@@ -223,8 +234,8 @@ export function getSystemLoad(options = {}) {
   );
   const runningTaskCount = nonNegativeInteger(options.runningTaskCount, ours);
   const mode = options.agentAdmission ?? agentAdmissionMode();
-  const memoryConstrained = mode === 'memory'
-    ? memoryConstraint((options.readSignals ?? (() => readHostSignals()))(), readHostResourcesPolicy())
+  let memoryConstrained = mode === 'memory'
+    ? memoryConstraint(signals ?? options.readSignals?.() ?? readHostSignals(), readHostResourcesPolicy())
     : null;
   const capacity = calculateCapacity({
     mode,
@@ -251,7 +262,7 @@ export function getSystemLoad(options = {}) {
     warning,
     cpu: {
       count: cpuCount,
-      loadAvg1m: loadAverage[0],
+      loadAvg1m: load1m,
       loadAvg5m: loadAverage[1],
       loadAvg15m: loadAverage[2],
       loadRatio1m,

@@ -12,6 +12,7 @@ import {
   availabilityRefusal,
   claudeRunObservation,
   observedRouteCheck,
+  readProviderAvailability,
   recordProviderObservation,
 } from '../src/runner/provider-availability.js';
 
@@ -44,6 +45,30 @@ function rateLimit(info = {}) {
     },
   };
 }
+
+it('keeps session and weekly measurements separate and never attributes a reset to a task', () => {
+  let env = { AGENT_POOL_AVAILABILITY_FILE: path.join(TEST_CWD, 'windows.json') };
+  let report = (now, accountId, utilization, resetsAt = 1000) => {
+    let observation = claudeRunObservation([rateLimit({
+      accountId,
+      rateLimitType: 'session',
+      resetsAt,
+      unifiedWindows: {
+        session: { utilization, resetsAt },
+        seven_day: { utilization: 0.9, resetsAt: 3000 },
+      },
+    })]);
+    recordProviderObservation('claude', observation, { env, now });
+    return readProviderAvailability('claude', env).rateLimit;
+  };
+  assert.equal(report(100, 'fixture', 0.25).utilization, 0.25);
+  let measured = report(101, 'fixture', 0.5);
+  assert.equal(JSON.stringify(measured).includes('fixture'), false);
+  assert.deepEqual(measured.windows.map(item => item.units), [25, 0]);
+  assert.equal(report(102, 'fixture', 0.7, 2000).windows[0].units, null);
+  assert.equal(report(103, 'other', 0.8, 2000).windows[0].units, null);
+  assert.equal(report(104, null, 0.85, 2000).windows[0].units, null);
+});
 
 function assistant(model, parent = null) {
   return { type: 'assistant', parent_tool_use_id: parent, message: { id: 'm', model, content: [{ type: 'text', text: 'ok' }] } };
@@ -208,6 +233,34 @@ describe('launch preflight, login and quota, and observed models', () => {
     assert.equal(quota.terminal, false);
     assert.equal(quota.until, resetsAt * 1000);
     assert.equal(availabilityRefusal('claude', { policy, env, now: resetsAt * 1000 + 1 }), null, 'the window has reset');
+  });
+
+  it('keeps a group choice bound to the selected model and stage during admission', async () => {
+    let before = launches().length;
+    let profile = { provider: 'claude', model: HAIKU };
+    for (let route of [portalRoute({ model: SONNET, tier: 'planning' }), portalRoute({ stage: 'consult' })]) {
+      let response = await callTool('delegate_task', {
+        cwd: PROJECT, prompt: 'p', context_mode: 'off', stage: 'execute', resource_group: 'two-claude',
+        resource_group_choice: { ...profile, reasoningEffort: 'default', reason: 'routine edit' },
+        resource_group_routes: [{ ...profile, route }],
+      });
+      assert.equal(response.structuredContent.routing.reason, 'group_changed');
+    }
+    assert.equal(launches().length, before);
+  });
+
+  it('returns the live task on a board retry without launching twice or disclosing it to another project', async () => {
+    script([init(), assistant(HAIKU), result([HAIKU])]);
+    let before = launches().length;
+    let args = { cwd: PROJECT, prompt: 'p', context_mode: 'off', admission_id: 'same-slot', route: portalRoute() };
+    let [first, retry] = await Promise.all([callTool('delegate_task', args), callTool('delegate_task', args)]);
+    assert.ok(first.structuredContent.taskId);
+    assert.equal(retry.structuredContent.taskId, first.structuredContent.taskId);
+    let other = await callTool('delegate_task', { ...args, admission_project: 'unrelated' });
+    assert.equal(other.structuredContent.admission.notStarted, true);
+    assert.doesNotMatch(JSON.stringify(other), new RegExp(first.structuredContent.taskId));
+    await settle(first);
+    assert.equal(launches().length - before, 1);
   });
 
   it('checks a resolved route on launch and on resume, and refuses it once the policy no longer allows it', async () => {

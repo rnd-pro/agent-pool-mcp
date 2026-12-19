@@ -9,7 +9,7 @@
 import fs from 'node:fs';
 import { createSafeJsonFile } from '../isolation/safe-json-file.js';
 import { readStateJson } from '../isolation/state-file.js';
-import { ensureDirFor, getGlobalConfigPath, getPortalStatePath } from '../runtime/paths.js';
+import { ensureDirFor, getGlobalConfigPath, getPortalStatePath, readPortalConfig } from '../runtime/paths.js';
 import { defaultProvider, isProviderEnabled } from '../runner/provider-policy.js';
 
 const GROUPS_FILE = 'resource-groups.json';
@@ -97,15 +97,16 @@ function normalizeGroupRoles(roles) {
 export function resolveGroupRole(group, roleOrStage) {
   if (!group || typeof group !== 'object') return null;
   let key = typeof roleOrStage === 'string' ? roleOrStage.trim().toLowerCase() : '';
-  let roleEntry = key && group.roles && typeof group.roles === 'object' ? group.roles[key] : null;
+  let roleEntry = key && Object.hasOwn(group.roles ?? {}, key) ? group.roles[key] : null;
   if (!roleEntry) return group;
   return {
     ...group,
     provider: roleEntry.provider || group.provider || null,
     model: roleEntry.model || group.model || null,
+    reasoningEffort: roleEntry.reasoningEffort ?? group.reasoningEffort ?? null,
     profiles: Array.isArray(roleEntry.profiles) && roleEntry.profiles.length > 0
       ? roleEntry.profiles
-      : (Array.isArray(group.profiles) ? group.profiles : []),
+      : roleEntry.provider && roleEntry.model ? [] : (Array.isArray(group.profiles) ? group.profiles : []),
     approval_mode: roleEntry.approval_mode || group.approval_mode || null,
     max_agents: roleEntry.max_agents ?? group.max_agents ?? null,
     timeout: roleEntry.timeout ?? group.timeout ?? null,
@@ -113,6 +114,29 @@ export function resolveGroupRole(group, roleOrStage) {
     rotation_mode: roleEntry.rotation_mode || group.rotation_mode || 'error_fallback',
     tolerances: normalizeTolerances({ ...group.tolerances, ...roleEntry.tolerances }),
   };
+}
+
+/**
+ * Prefer the column binding. The workflow stage still controls permissions, skills and tier.
+ * @param {object|null} group
+ * @param {string|null|undefined} column
+ * @param {string|null|undefined} stage
+ * @returns {string|null|undefined}
+ */
+export function groupRoleKey(group, column, stage) {
+  let key = String(column || '').toLowerCase();
+  return key && Object.hasOwn(group?.roles ?? {}, key) ? key : stage;
+}
+
+/**
+ * Resolve the effort used to compare an execute choice with its current group binding.
+ * @param {object} profile
+ * @param {object} binding
+ * @returns {string} The configured effort or the provider default.
+ */
+export function groupProfileEffort(profile, binding) {
+  if (!['codex', 'claude'].includes(profile.provider)) return 'default';
+  return profile.reasoningEffort ?? profile.reasoning_effort ?? binding.reasoningEffort ?? 'default';
 }
 
 /**
@@ -268,7 +292,8 @@ function normalizeStringList(value) {
  */
 export function createGroup(cwd, config) {
   const groups = loadGroups(cwd);
-  const existed = !!groups[config.name];
+  const existed = Object.hasOwn(groups, config.name);
+  if (config.name === 'none') throw new Error('Reserved group name.');
   if (!existed && !(typeof config.name === 'string' && GROUP_NAME_PATTERN.test(config.name))) {
     throw new Error(`Invalid group name "${config.name}". Use kebab-case: lowercase letters and digits separated by single hyphens (e.g. "my-team").`);
   }
@@ -310,7 +335,7 @@ export function assignCloudAgent(cwd, slug, group, column = undefined) {
     if (column !== undefined) {
       if (!group) throw new Error('A column assignment requires a resource group');
       let config = groups[group];
-      if (column && !['main', 'orchestrate', 'execute', 'audit', 'consult'].includes(column)
+      if (column && !DEFAULT_GROUP_ROLES.includes(column)
         && !Object.hasOwn(config.roles ?? {}, column)) throw new Error('Unknown role column');
       config.__agentColumns = { ...config.__agentColumns, [slug]: column };
       return;
@@ -349,7 +374,35 @@ export function listGroups(cwd) {
  */
 export function getGroup(cwd, name) {
   const groups = loadGroups(cwd);
-  return groups[name] || null;
+  return Object.hasOwn(groups, name) ? groups[name] : null;
+}
+
+/**
+ * Copy a group. Agent assignments follow a rename and are omitted from a clone.
+ * @param {string} cwd Project directory
+ * @param {string} from Existing group name
+ * @param {string} to New group name
+ * @param {boolean} [rename] Move the group with its agent assignments.
+ * @returns {void}
+ * @throws {Error} If the source, destination or requested rename is invalid.
+ */
+export function copyGroup(cwd, from, to, rename = false) {
+  groupsFile(cwd).update(groups => {
+    if (!Object.hasOwn(groups, from)) throw new Error('Unknown resource group.');
+    if (typeof to !== 'string' || !GROUP_NAME_PATTERN.test(to) || to === 'none') throw new Error('Use a kebab-case group name.');
+    if (Object.hasOwn(groups, to)) throw new Error('This resource group already exists.');
+    if (rename && BUILTIN_GROUP_IDS.includes(from)) throw new Error('A built-in preset cannot be renamed.');
+    let updated_at = new Date().toISOString();
+    if (rename) {
+      groups[to] = { ...groups[from], updated_at };
+      delete groups[from];
+    } else {
+      let clone = { ...groups[from], created_at: updated_at, updated_at };
+      delete clone.__agentAssignments;
+      delete clone.__agentColumns;
+      groups[to] = clone;
+    }
+  }, { reason: rename ? 'rename group' : 'clone group' });
 }
 
 /**
@@ -361,7 +414,10 @@ export function getGroup(cwd, name) {
  */
 export function deleteGroup(cwd, name) {
   const groups = loadGroups(cwd);
-  if (!groups[name]) return false;
+  if (!Object.hasOwn(groups, name)) return false;
+  if (BUILTIN_GROUP_IDS.includes(name) || readPortalConfig()?.agentPortal?.activeResourceGroup === name) {
+    throw new Error('Built-in and active resource groups cannot be deleted.');
+  }
   delete groups[name];
   saveGroups(cwd, groups);
   return true;

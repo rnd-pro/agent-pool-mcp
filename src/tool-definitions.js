@@ -258,7 +258,7 @@ export function getToolDefinitions(ctx = {}) {
   {
     name: 'consult_peer',
     description: [
-      'Peer consultation for architectural/technical consensus, run on an enabled provider at the architecture tier of the model routing policy.',
+      'Read-only peer consultation at the consult stage. With no explicit target, uses the active group consult binding when configured.',
       'Use during PLANNING phase to validate proposals before implementation.',
       'Supports iterative rounds: send proposal, get feedback, revise, resend until AGREE.',
       'The peer responds with a structured verdict: AGREE, SUGGEST_CHANGES, or DISAGREE.',
@@ -274,7 +274,7 @@ export function getToolDefinitions(ctx = {}) {
         proposal: { type: 'string', description: 'Your technical proposal or architectural decision to review.' },
         previous_rounds: { type: 'string', description: 'Summary of previous discussion rounds (if iterating toward consensus).' },
         cwd: { type: 'string', description: 'Working directory for file access. Defaults to current working directory.' },
-        provider: { type: 'string', enum: ['codex', 'antigravity', 'claude'], description: `Peer provider. ${PROVIDER_DEFAULT_NOTE}` },
+        provider: { type: 'string', enum: ['codex', 'claude'], description: 'Enabled peer provider with consultation tool grants.' },
         model: { type: 'string', description: 'Model override. Default: the routing policy model for the consult stage.' },
         timeout: { type: 'number', description: 'Run time in seconds, at most the hard limit. Default: the run time limit.' },
         parent_task_id: { type: 'string', description: 'Task id of the initiator; the consultation becomes its child and its cost is added to it.' },
@@ -303,6 +303,11 @@ export function getToolDefinitions(ctx = {}) {
       type: 'object',
       properties: {
         task_id: { type: 'string', description: 'Task ID returned by delegate_task, delegate_task_readonly, or consult_peer.' },
+        format: {
+          type: 'string',
+          enum: ['portal-session/v1'],
+          description: 'Return status and settled task effects in structuredContent. Omit for the usual text report.',
+        },
       },
       required: ['task_id'],
     },
@@ -692,6 +697,7 @@ export function getToolDefinitions(ctx = {}) {
             properties: {
               provider: { type: 'string', enum: ['codex', 'antigravity', 'opencode', 'claude'] },
               model: { type: 'string' },
+              ...PROVIDER_REASONING_EFFORT_PROPERTY,
               profiles: {
                 type: 'array',
                 items: {

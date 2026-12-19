@@ -67,6 +67,28 @@ describe('groups.js', () => {
     }
   });
 
+  it('round-trips role effort, the subagent column and assignment ownership across clone and rename', async () => {
+    let { assignCloudAgent, copyGroup, resolveGroupRole } = await import('../src/tools/groups.js');
+    createGroup(TEST_CWD, {
+      name: 'role-source',
+      provider: 'codex',
+      model: 'fixture',
+      reasoningEffort: 'high',
+      roles: { execute: { provider: 'codex', model: 'fixture', reasoningEffort: 'low' } },
+    });
+    assignCloudAgent(TEST_CWD, 'worker', 'role-source', 'subagent');
+    copyGroup(TEST_CWD, 'role-source', 'role-copy');
+    assert.equal(getGroup(TEST_CWD, 'role-copy').__agentColumns, undefined);
+    assert.throws(() => copyGroup(TEST_CWD, 'role-source', 'role-copy'), /exists/);
+    copyGroup(TEST_CWD, 'role-source', 'role-renamed', true);
+    let group = getGroup(TEST_CWD, 'role-renamed');
+    assert.equal(group.__agentColumns.worker, 'subagent');
+    assert.equal(resolveGroupRole(group, 'execute').reasoningEffort, 'low');
+    assert.equal(resolveGroupRole(group, 'audit').reasoningEffort, 'high');
+    deleteGroup(TEST_CWD, 'role-renamed');
+    deleteGroup(TEST_CWD, 'role-copy');
+  });
+
   it('createGroup creates a group with rotation settings', () => {
     const res = createGroup(TEST_CWD, {
       name: 'test-group',

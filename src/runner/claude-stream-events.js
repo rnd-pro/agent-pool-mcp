@@ -20,6 +20,44 @@ const NAME_LIST_LIMIT = 60;
 const SHORT_TEXT_LIMIT = 160;
 
 /**
+ * @param {object[]} events
+ * @returns {string|null}
+ */
+export function extractSessionId(events) {
+  return events.find(event => event.session_id)?.session_id
+    ?? events.find(event => event.message?.id)?.message?.id
+    ?? null;
+}
+
+/**
+ * @param {object[]} events
+ * @param {string[]} errors
+ * @returns {boolean}
+ */
+export function isMissingTranscript(events, errors) {
+  return events.some(event => event.startup_failure_reason === 'resume_target_not_found')
+    || errors.some(error => /no conversation found with session id/i.test(String(error)));
+}
+
+/**
+ * @param {object[]} events
+ * @param {string} stderrData
+ * @returns {string[]}
+ */
+export function extractStreamErrors(events, stderrData) {
+  let errors = events
+    .filter(event => event.type === 'error')
+    .map(event => event.error?.message ?? event.message ?? JSON.stringify(event.error ?? event));
+  let filtered = stderrData
+    .split('\n')
+    .filter(line => line.trim() && !line.includes('MCP server'))
+    .join('\n')
+    .trim();
+  if (filtered) errors.push(filtered);
+  return errors;
+}
+
+/**
  * @param {unknown} value
  * @param {number} [limit]
  * @returns {string|null}

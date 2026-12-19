@@ -44,7 +44,8 @@ export function persistTaskResult(record, { dir = getSlotLedger().dir, now = Dat
  */
 export function readTaskResult(taskId, { dir = getSlotLedger().dir } = {}) {
   try {
-    return JSON.parse(fs.readFileSync(resultPath(dir, taskId), 'utf8'));
+    let record = JSON.parse(fs.readFileSync(resultPath(dir, taskId), 'utf8'));
+    return record?.taskId === taskId ? record : null;
   } catch {
     return null;
   }

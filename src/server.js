@@ -24,7 +24,7 @@ import { getSystemLoad, getRateLimitCooldown, recordRateLimitFromResult } from '
 import { VALID_PROVIDERS, isValidProvider, unknownProviderMessage } from './runner/provider-registry.js';
 import { defaultProvider, isProviderEnabled, resolveProvider } from './runner/provider-policy.js';
 import { resolveExecutionRoute, routeRefusalResult } from './runner/execution-route.js';
-import { readModelRouting } from './runner/model-routing.js';
+import { explicitModel, readModelRouting } from './runner/model-routing.js';
 import { CLAUDE_REASONING_EFFORTS, boundedEffort, reasoningEffortSource } from './runner/reasoning-effort.js';
 import { checkAttemptRoute, preflightAttempt } from './runner/launch-preflight.js';
 import { effortCheck } from './runner/codex-effective-effort.js';
@@ -44,7 +44,7 @@ import { listSkills, getSkillContent, createSkill, deleteSkill, provisionSkill }
 import { consultPeer } from './tools/consult.js';
 import { addSchedule, listSchedules, removeSchedule, getScheduledResults, getDaemonStatus } from './scheduler/scheduler.js';
 import { createPipeline, listPipelines, runPipeline, getRun, listRuns, cancelRun, signalStepComplete, bounceBack } from './scheduler/pipeline.js';
-import { createGroup, listGroups, getGroup, deleteGroup, getGroupNextProfile, resolveGroupRole, roleFallbackProfiles } from './tools/groups.js';
+import { createGroup, listGroups, getGroup, deleteGroup, getGroupNextProfile, groupProfileEffort, groupRoleKey, resolveGroupRole, roleFallbackProfiles } from './tools/groups.js';
 import { sendMessage, getMessages } from './tools/messaging.js';
 import { saveScript, listScripts } from './tools/scripts.js';
 import { getBoardStore } from './tools/board-store.js';
@@ -328,11 +328,8 @@ function guardToolCall(name, args = {}) {
   if (requiresDepthBlock(name, args)) return DEPTH_EXCEEDED_ERROR;
 
   const isDelegateTool = ['delegate_task', 'delegate_task_readonly', 'delegate_to_group'].includes(name);
-  if (name === 'consult_peer') {
-    // consult_peer runs on the policy's provider; a disabled one is refused by consultPeer itself.
-    let peerProvider = args.provider || defaultProvider();
-    return peerProvider && isProviderEnabled(peerProvider) ? providerRequirementError(peerProvider) : null;
-  }
+  // Consultation selects its role profile once and checks that provider before admission.
+  if (name === 'consult_peer') return null;
   if (!isDelegateTool) {
     let antigravity = resolveProvider('antigravity', { source: name });
     if (!antigravity.ok) return routeRefusalResult({ kind: 'provider', ...antigravity });
@@ -498,7 +495,7 @@ function mergeStringLists(...values) {
 
 function resolveRunProfile(profile, resourceGroup, agentDef) {
   let provider = profile?.provider || resourceGroup?.provider || agentDef?.provider || defaultProvider();
-  let reasoningEffort = normalizeReasoningEffort(
+  let reasoningEffort = resourceGroup && !['claude', 'codex'].includes(provider) ? null : normalizeReasoningEffort(
     profileOption(profile, 'reasoningEffort', 'reasoning_effort')
     ?? resourceGroup?.reasoningEffort
     ?? resourceGroup?.reasoning_effort
@@ -548,9 +545,21 @@ function routeRuntimeProfiles(runtimeProfiles, resourceGroup, agentDef, request)
   let skipped = [];
   for (let [index, runtimeProfile] of runtimeProfiles.entries()) {
     let profile = resolveRunProfile(runtimeProfile, resourceGroup, agentDef);
+    let resolved = index === 0 ? request.route : null;
+    if (Array.isArray(request.groupRoutes)) {
+      let model = explicitModel(profile.model);
+      resolved = request.groupRoutes.find(item =>
+        item?.provider === profile.provider && explicitModel(item.model) === model)?.route;
+      // The Portal can fill in an unspecified model, but cannot replace an explicit binding.
+      if (!resolved || (!resolved.refused && (resolved.provider !== profile.provider
+        || (model && resolved.model !== model) || (request.stage && resolved.stage !== request.stage)))) {
+        skipped.push({ kind: 'routing', reason: 'group_changed', message: 'Resource group changed during admission. Retry with the current bindings.' });
+        continue;
+      }
+    }
     let route = resolveExecutionRoute({
       ...request,
-      route: index === 0 ? request.route : null,
+      route: resolved,
       provider: profile.provider,
       model: profile.model,
       source: index === 0 ? request.source : `${request.source} fallback profile ${index + 1}`,
@@ -759,7 +768,7 @@ export function createServer() {
 // ─── Tool Handlers ──────────────────────────────────────────────────
 
 function handleGetTaskResult(args) {
-  return formatTaskResult(args.task_id);
+  return formatTaskResult(args.task_id, { structured: args.format === 'portal-session/v1' });
 }
 
 function handleCancelTask(args) {
@@ -841,7 +850,7 @@ function handleGetBoardState(args) {
 }
 
 function handleConsultPeer(args) {
-  return consultPeer(args, defaultCwd);
+  return consultPeer(args, defaultCwd, { guardProvider: providerRequirementError });
 }
 
 function handleSaveScript(args) {
@@ -969,11 +978,27 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     || (hasExplicitRuntimeRoute ? null : agentDef?.resourceGroup)
     || null;
   const rawResourceGroup = resourceGroupName ? getGroup(cwd, resourceGroupName) : null;
-  const resourceGroupRole = args.stage || args.role || args.agent || args.agent_slug || null;
+  const columnRole = args.resource_group_role;
+  const resourceGroupRole = groupRoleKey(rawResourceGroup, columnRole, args.stage || args.role || args.agent || args.agent_slug);
   const resourceGroup = rawResourceGroup ? resolveGroupRole(rawResourceGroup, resourceGroupRole) : null;
-  const resourceProfile = resourceGroupName && resourceGroup
-    ? getGroupNextProfile(cwd, resourceGroupName, resourceGroup)
-    : { provider: null, model: null, profile: null };
+  // Read the current binding again before spending quota. An old planning record cannot widen it.
+  let choice = args.resource_group_choice;
+  let selectedProfile = null;
+  if (choice) {
+    let profiles = resourceGroup?.profiles?.length ? resourceGroup.profiles : [resourceGroup];
+    selectedProfile = profiles.find(profile => {
+      if (!profile || profile.provider !== choice.provider || profile.model !== choice.model) return false;
+      return choice.reasoningEffort === groupProfileEffort(profile, resourceGroup);
+    });
+    if (!selectedProfile || args.stage !== 'execute' || !isNonEmptyString(choice.reason) || args.route) {
+      return { isError: true, content: [{ type: 'text', text: 'Execute model choice no longer matches this resource group.' }] };
+    }
+  }
+  const resourceProfile = selectedProfile
+    ? { provider: selectedProfile.provider, model: selectedProfile.model, profile: selectedProfile }
+    : resourceGroupName && resourceGroup
+      ? getGroupNextProfile(cwd, resourceGroupName + '/' + resourceGroupRole, resourceGroup)
+      : { provider: null, model: null, profile: null };
 
   if (resourceGroupName && !resourceGroup) {
     console.error(`[agent-pool] Resource group '${resourceGroupName}' not found in local portal resource groups`);
@@ -1027,10 +1052,11 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       ),
       serviceTier: args.serviceTier ?? args.service_tier ?? null,
     }, ...roleFallbackProfiles(portalRoute, resourceGroup)]
-    : buildRuntimeFallbackProfiles(args, resourceGroup, resourceProfile);
+    : selectedProfile ? [selectedProfile] : buildRuntimeFallbackProfiles(args, resourceGroup, resourceProfile);
   const routed = routeRuntimeProfiles(runtimeProfiles, resourceGroup, agentDef, {
     source: 'delegate_task',
     route: portalRoute,
+    groupRoutes: resourceGroup && !portalRoute ? args.resource_group_routes : null,
     stage: portalRoute?.stage ?? args.stage ?? null,
     approvalMode: resolvedMode,
     authorization: args.model_authorization ?? null,
@@ -1075,6 +1101,14 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     durable: !callerQueues,
   };
   const admission = await admitAgent(admissionRequest);
+  if (!admission.admitted && admission.existingTaskId && isNonEmptyString(args.admission_id)) {
+    let existingId = admission.existingTaskId;
+    let routing = getTask(existingId)?.routing;
+    return {
+      content: [{ type: 'text', text: 'Already delegated. **Task ID**: `' + existingId + '`' }],
+      structuredContent: { taskId: existingId, ...(routing ? { routing } : {}) },
+    };
+  }
   if (!admission.admitted && callerQueues) return admissionRefusalResult(admission);
   const ledgerAdmissionId = admissionRequest.admissionId;
 
@@ -1216,7 +1250,9 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   });
   // The standing effort of the stage caps the requested one; the record says what the run gets.
   const standing = primaryRoute.provider === 'claude' ? runGuard.effort ?? null : null;
-  const effort = boundedEffort(primaryRoute.reasoningEffort, standing);
+  let effort = primaryRoute.provider === 'claude'
+    ? boundedEffort(primaryRoute.reasoningEffort, standing)
+    : { effort: primaryRoute.reasoningEffort, lowered: null };
   const routingRecord = {
     ...primaryRoute.routing,
     // The effort the route asks for and where it came from (a task override, the role's profile in the
@@ -1249,13 +1285,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     runGuard,
     hardTimeoutSeconds: routeLimits.hardSeconds,
     model: primaryRoute.model,
-    reasoningEffort: normalizeReasoningEffort(
-      args.reasoningEffort
-      ?? args.reasoning_effort
-      ?? resourceProfile.profile?.reasoningEffort
-      ?? resourceProfile.profile?.reasoning_effort,
-      provider
-    ),
+    reasoningEffort: effort.effort,
     serviceTier: normalizeServiceTier(
       args.serviceTier
       ?? args.service_tier

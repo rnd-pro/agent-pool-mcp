@@ -111,11 +111,20 @@ function upsertWaiter(ledger, request, refusal, holder) {
  * @param {AdmissionRequest} request
  * @param {{pid: number, host: string, generation: string, now: number, isAlive: Function}} holder
  * @param {(runningTaskCount: number) => ReturnType<typeof evaluateHostAdmission>} evaluate
- * @returns {{admitted: true, slot: object, load: object|null} | ({admitted: false, position?: number} & import('./host-admission.js').AdmissionRefusal)}
+ * @returns {{admitted: true, slot: object, load: object|null} | ({admitted: false, position?: number, existingTaskId?: string} & import('./host-admission.js').AdmissionRefusal)}
  */
 export function decideAdmission(ledger, request, holder, evaluate) {
   let existing = ledger.slots[request.admissionId];
   if (existing) {
+    // A board retry has a fresh proposed task id. Only the original task owns the slot.
+    if (request.taskId && existing.taskId !== request.taskId) {
+      let sameProject = (existing.project ?? null) === (request.project ?? null);
+      return {
+        admitted: false,
+        ...admissionRefusal('queued', 'This admission is already in use. Task not started.', { now: holder.now }),
+        ...(sameProject && existing.taskId ? { existingTaskId: existing.taskId } : {}),
+      };
+    }
     delete ledger.waiters[request.admissionId];
     return {
       admitted: true,

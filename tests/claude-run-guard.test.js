@@ -462,7 +462,7 @@ describe('orchestrate-only stages', () => {
       action: 'update_item',
       cardId: 'card-1',
       patch: {
-        metadata: { roleChoice },
+        metadata: { roleChoice, modelChoice: { execute: { provider: 'fixture', model: 'fixture', reason: 'Review' } } },
         skillSelections: skills,
       },
     };

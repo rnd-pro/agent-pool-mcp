@@ -10,6 +10,8 @@
 import { OperationLedger, publicLease } from './operation-ledger.js';
 import { ACTIVE_STATES, computeCapacity } from './lease-scheduler.js';
 import { sandboxBackend } from '../isolation/sandbox/sandbox-backend.js';
+import { hostAgentBudget } from '../runner/host-admission.js';
+import { getSystemLoad } from '../runner/process-manager.js';
 
 function round(value, digits = 1) {
   if (!Number.isFinite(value)) return null;
@@ -41,6 +43,15 @@ export function hostResourcesSnapshot({ operations = new OperationLedger(), hist
     sampledAt: signals.sampledAt,
     host: operations.host,
     signals,
+    budget: hostAgentBudget({
+      running: slots.length,
+      percent: policy.budgetPercent,
+      capacity: getSystemLoad({
+        runningTaskCount: slots.length,
+        scanAgents: false,
+        signals,
+      }).capacity,
+    }),
     policy: {
       reserve: policy.reserve,
       lightLane: policy.lightLane,
@@ -56,6 +67,8 @@ export function hostResourcesSnapshot({ operations = new OperationLedger(), hist
       budget: {
         cpu: round(capacity.budget.cpu),
         ramMb: round(capacity.budget.ramMb, 0),
+        gpu: round(capacity.budget.gpu, 2),
+        diskMb: round(capacity.budget.diskMb, 0),
       },
       free: {
         cpu: round(capacity.free.cpu),

@@ -53,7 +53,7 @@ export function isReadOnlyMcpCall(tool, input = {}) {
 
 /**
  * Whether an MCP call only records the orchestrator's planning on the card the run works on: `workflow_board`
- * `update_item` for that card, whose patch holds `metadata.roleChoice` and/or the top-level `skillSelections`
+ * `update_item` for that card, whose patch holds `metadata.roleChoice`, `metadata.modelChoice` and/or the top-level `skillSelections`
  * (`skill_selections` too) and nothing else. The hub's `call_tool` is judged by what it forwards.
  *
  * @param {string} tool
@@ -71,7 +71,7 @@ export function isPlanningRecordCall(tool, input = {}, workItemId = null) {
   if (!patchKeys.includes('metadata')) return true;
   let metadata = patch.metadata && typeof patch.metadata === 'object' ? patch.metadata : {};
   let metadataKeys = Object.keys(metadata);
-  return metadataKeys.length > 0 && metadataKeys.every(key => key === 'roleChoice');
+  return metadataKeys.length > 0 && metadataKeys.every(key => key === 'roleChoice' || key === 'modelChoice');
 }
 
 /**

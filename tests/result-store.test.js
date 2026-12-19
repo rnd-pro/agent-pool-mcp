@@ -1,14 +1,55 @@
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import { readTaskResult } from '../src/runner/result-store.js';
+import { getSlotLedger } from '../src/runner/slot-ledger.js';
 import { completeTask, createTask, failTask, formatTaskResult, removeTask, setNotifyCallback } from '../src/tools/results.js';
 
 // 4F.8: a finished task's result is durable before anyone is notified, and still answered after the
 // in-memory task is gone (an Agent Pool restart).
 describe('durable task results', () => {
   afterEach(() => setNotifyCallback(null));
+
+  it('returns a typed settlement after restart without exposing the prompt, session or nested credentials', () => {
+    let taskId = randomUUID();
+    createTask(taskId, 'private-prompt', null, 'plan');
+    let read = () => formatTaskResult(taskId, { structured: true });
+    assert.equal(read().structuredContent.status, 'running');
+    completeTask(taskId, {
+      response: 'Answer\n## Stats\nThis belongs to the answer.',
+      sessionId: 'private-handle',
+      stats: { tokens: { total: 42 }, taskSecret: 'private-key' },
+      toolCalls: [{
+        id: 'a', name: 'Read',
+        args: {
+          token: 'private-token', refreshToken: 'private-refresh', provider_session_id: 'private-session',
+          headers: { 'X-API-Key': 'private-key', 'X-Agent-Portal-Task-Secret': 'private-header' },
+        },
+      }],
+    });
+    removeTask(taskId);
+    let report = read();
+    assert.equal(report.structuredContent.status, 'done');
+    assert.equal(report.structuredContent.taskId, taskId);
+    assert.equal(report.structuredContent.result.response, 'Answer\n## Stats\nThis belongs to the answer.');
+    assert.equal(report.structuredContent.result.stats.tokens.total, 42);
+    assert.equal(report.structuredContent.result.toolCalls[0].id, 'a');
+    assert.doesNotMatch(JSON.stringify(report), /private-|__RESULT_JSON__|__EVENTS__/);
+  });
+
+  it('does not attribute another task’s persisted settlement to the requested id', () => {
+    let taskId = randomUUID();
+    let file = path.join(getSlotLedger().dir, 'results', taskId + '.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ taskId: randomUUID(), status: 'done', result: { response: 'unrelated' } }));
+    let report = formatTaskResult(taskId, { structured: true });
+    assert.equal(report.structuredContent.status, 'unknown');
+    assert.deepEqual(report.structuredContent.result, {});
+    assert.equal(formatTaskResult(taskId).isError, true);
+  });
 
   it('persists the result before the notification and answers it after a restart', () => {
     let taskId = randomUUID();

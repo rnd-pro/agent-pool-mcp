@@ -7,18 +7,44 @@
 import { getSystemLoad } from '../runner/process-manager.js';
 import { readTaskResult } from '../runner/result-store.js';
 import { preview, taskStore } from './task-store.js';
+import { privateSessionField } from './session-fields.js';
 import { classifyError, COACHING_HINTS } from './task-error-hints.js';
+
+// The journal consumes settled effects only. Never copy a task record, prompt, CLI environment,
+// working directory, session handle or a running task's raw events into this response.
+function sessionResult(taskId, entry) {
+  let status = entry?.status ?? 'unknown';
+  let result = {};
+  if (entry?.result && ['done', 'error'].includes(status)) {
+    for (let key of [
+      'response', 'errors', 'exitCode', 'toolCalls', 'toolResults', 'stats', 'effortCheck',
+      'routeViolation', 'routeCheck', 'suspended', 'projectTransactions',
+    ]) {
+      if (entry.result[key] !== undefined) result[key] = entry.result[key];
+    }
+  }
+  let data = {
+    schema: 'portal-session/v1', taskId, status, result,
+    ...(entry?.approvalMode ? { mode: entry.approvalMode } : {}),
+    ...(status === 'error' ? { error: entry.error } : {}),
+  };
+  let structuredContent = JSON.parse(JSON.stringify(data, (key, value) =>
+    privateSessionField(key) ? undefined : value));
+  return { content: [{ type: 'text', text: status }], structuredContent };
+}
 
 /**
  * Format task result for MCP response.
  * When task is running, returns coaching hints to encourage parallel work.
  *
  * @param {string} taskId
- * @returns {{content: Array<{type: string, text: string}>, isError?: boolean}}
+ * @param {{structured?: boolean}} [options]
+ * @returns {{content: Array<{type: string, text: string}>, isError?: boolean, structuredContent?: object}}
  */
-export function formatTaskResult(taskId) {
+export function formatTaskResult(taskId, { structured = false } = {}) {
   // A result persisted before an Agent Pool restart is still answered.
-  const entry = taskStore.get(taskId) ?? readTaskResult(taskId);
+  let entry = taskStore.get(taskId) ?? readTaskResult(taskId);
+  if (structured) return sessionResult(taskId, entry);
   if (!entry) {
     return {
       content: [{ type: 'text', text: `❌ Task not found: \`${taskId}\`` }],

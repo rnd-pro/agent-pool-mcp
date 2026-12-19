@@ -27,6 +27,24 @@ export const SHARED_BROWSER_KEY = 'browser:shared';
 export const AGENT_ADMISSION_MODES = Object.freeze(['cpu', 'memory']);
 
 /**
+ * @param {unknown} percent
+ * @returns {percent is number}
+ */
+export function validHostBudget(percent) {
+  return typeof percent === 'number' && Number.isInteger(percent) && percent >= 0 && percent <= 100;
+}
+
+/**
+ * @param {number} percent
+ * @returns {'hold'|'quiet'|'scaled'|'full'}
+ */
+export function hostBudgetMode(percent) {
+  if (percent === 0) return 'hold';
+  if (percent <= 10) return 'quiet';
+  return percent === 100 ? 'full' : 'scaled';
+}
+
+/**
  * @typedef {object} ResourceVector
  * @property {number} cpu
  * @property {number} ramMb
@@ -125,6 +143,7 @@ export const BUILT_IN_PROFILES = Object.freeze({
 
 /**
  * @typedef {object} HostResourcesPolicy
+ * @property {number} budgetPercent manual share of safe host capacity for new work
  * @property {{cpu: number, ramMb: number, diskMb: number}} reserve kept free for the owner and external apps
  * @property {number} cpuLoadTarget cores budget = CPU count x this
  * @property {{cpu: number, ramMb: number}} lightLane bounded slice for light operations
@@ -142,6 +161,7 @@ export const BUILT_IN_PROFILES = Object.freeze({
 
 /** @type {Readonly<Omit<HostResourcesPolicy, 'profiles'>>} */
 export const BUILT_IN_HOST_POLICY = Object.freeze({
+  budgetPercent: 100,
   reserve: Object.freeze({
     cpu: 2,
     ramMb: 4096,
@@ -221,6 +241,7 @@ function profileOf(configured, base = BUILT_IN_PROFILES['light-test']) {
 export function resolveHostResourcesPolicy(configured) {
   let value = isObject(configured) ? configured : {};
   let base = BUILT_IN_HOST_POLICY;
+  let percent = value.budgetPercent === undefined ? base.budgetPercent : value.budgetPercent;
   let reserve = isObject(value.reserve) ? value.reserve : {};
   let lane = isObject(value.lightLane) ? value.lightLane : {};
   let profiles = {};
@@ -229,6 +250,7 @@ export function resolveHostResourcesPolicy(configured) {
     profiles[name] = profileOf(profile, BUILT_IN_PROFILES[name] ?? BUILT_IN_PROFILES['light-test']);
   }
   return {
+    budgetPercent: validHostBudget(percent) ? percent : 0,
     reserve: {
       cpu: nonNegative(reserve.cpu, base.reserve.cpu),
       ramMb: nonNegative(reserve.ramMb, base.reserve.ramMb),
@@ -262,6 +284,9 @@ export function hostResourcesErrors(configured) {
   if (!isObject(configured)) return ['hostResources: must be an object'];
   let value = /** @type {Record<string, any>} */ (configured);
   let errors = [];
+  if (value.budgetPercent !== undefined && !validHostBudget(value.budgetPercent)) {
+    errors.push('budgetPercent: must be a whole number from 0 to 100');
+  }
   let checkNumber = (number, label, { min = 0, max = Infinity, integer = false } = {}) => {
     if (number === undefined) return;
     let parsed = Number(number);

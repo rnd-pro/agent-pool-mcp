@@ -8,71 +8,12 @@ import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import { createProviderRuntimeEnv } from './provider-config.js';
 import { resolvePortalUrl } from './url-resolver.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
-
-const TASK_SECRET_HEADER = 'X-Agent-Portal-Task-Secret';
 import { withTeamInstructions } from './team-instructions.js';
-import { readTurnRecords, responseTokens, resumePrompt } from './codex-turn.js';
+import { readTurnRecords, resumePrompt } from './codex-turn.js';
+import { codexSnapshot, codexTurnErrors, filteredStderrErrors, normalizeCodexEvent } from './codex-stream-events.js';
 import { effortCheck, readCodexEffectiveEffort } from './codex-effective-effort.js';
 
-function normalizeCodexEvent(ev) {
-  if (ev.type === 'item.completed' && ev.item) {
-    let item = ev.item;
-    if (item.type === 'agent_message') {
-      let content = item.text ?? '';
-      if (!content.trim()) return null;
-      return { type: 'message', role: 'assistant', content };
-    }
-
-    if (item.type === 'command_execution') {
-      return [
-        {
-          type: 'tool_use',
-          name: 'shell',
-          parameters: { command: item.command ?? '' },
-        },
-        {
-          type: 'tool_result',
-          output: item.aggregated_output ?? '',
-          status: item.status ?? 'completed',
-        },
-      ];
-    }
-
-    if (item.type === 'file_change') {
-      let changes = item.changes ?? [];
-      return {
-        type: 'tool_use',
-        name: 'file_change',
-        parameters: { changes },
-      };
-    }
-
-    if (item.type === 'mcp_tool_call') {
-      return [
-        {
-          type: 'tool_use',
-          name: item.name ?? 'mcp_tool',
-          parameters: item.arguments ?? item.input ?? {},
-        },
-        {
-          type: 'tool_result',
-          output: item.output ?? item.result ?? '',
-          status: item.status ?? 'completed',
-        },
-      ];
-    }
-  }
-
-  if (ev.type === 'error') {
-    return {
-      type: 'error',
-      message: ev.message ?? ev.error ?? JSON.stringify(ev),
-      error: ev.message ?? ev.error ?? JSON.stringify(ev),
-    };
-  }
-
-  return null;
-}
+const TASK_SECRET_HEADER = 'X-Agent-Portal-Task-Secret';
 
 function sandboxMode(approvalMode) {
   if (approvalMode === 'plan') return 'read-only';
@@ -261,16 +202,12 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
     let watchdog = createProcessWatchdog(timeoutMs, () => {
       resolved = true;
       stopBootstrapWatchdog();
-      let responseText = extractResponseText(events);
+      let snapshot = codexSnapshot(events, startedAt, sessionId);
       resolve({
-        sessionId: extractThreadId(events),
-        response: responseText || '[WAIT] Agent is still working (soft inactivity timeout reached). Partial results returned.',
-        stats: extractStats(events, startedAt, sessionId),
-        toolCalls: extractToolCalls(events),
-        toolResults: extractToolResults(events),
+        ...snapshot,
+        response: snapshot.response || '[WAIT] Agent is still working (soft inactivity timeout reached). Partial results returned.',
         errors: [],
         exitCode: null,
-        totalEvents: events.length,
         softTimeout: true,
         timeoutSeconds: effectiveTimeout,
       });
@@ -306,14 +243,10 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
       }
 
       resolve({
-        sessionId: extractThreadId(events),
+        ...codexSnapshot(events, startedAt, sessionId),
         response: '',
-        stats: extractStats(events, startedAt, sessionId),
-        toolCalls: extractToolCalls(events),
-        toolResults: extractToolResults(events),
         errors: [errMsg].concat(filteredStderrErrors(stderrData)),
         exitCode: -1,
-        totalEvents: events.length,
         softTimeout: false,
         bootstrapStalled: true,
         timeoutSeconds: seconds,
@@ -409,24 +342,10 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
         }
       }
 
-      let errors = extractErrors(events);
-      let stderrErrors = filteredStderrErrors(stderrData);
-      let completedTurn = hasCompletedFinalTurn(events);
-      if (code === 0 && !completedTurn && errors.length === 0) {
-        errors.push('Codex did not complete a turn with a final assistant response.');
-      }
-      if (!(code === 0 && completedTurn && errors.length === 0 && isRecoveredStderr(stderrData))) {
-        errors.push(...stderrErrors);
-      }
       let result = {
-        sessionId: extractThreadId(events),
-        response: extractResponseText(events),
-        stats: extractStats(events, startedAt, sessionId),
-        toolCalls: extractToolCalls(events),
-        toolResults: extractToolResults(events),
-        errors,
+        ...codexSnapshot(events, startedAt, sessionId),
+        errors: codexTurnErrors(events, stderrData, code),
         exitCode: code,
-        totalEvents: events.length,
         ...runLimitRecord(watchdog),
       };
       // The effort the run really used comes from Codex's session file (the JSON stream does not carry it).
@@ -451,12 +370,13 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
           sessionId: null,
           taskId,
           chat_id,
+          taskSecret,
           teamInstructions,
           runContext,
           resumeFallbackAttempted: true,
           hardTimeoutSeconds,
           runGuard,
-        }).then(resolve);
+        }).then(resolve, reject);
         return;
       }
 
@@ -471,117 +391,4 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
 
     child.stdin.end();
   });
-}
-
-function extractResponseText(events) {
-  return events
-    .filter(e => e.type === 'item.completed' && e.item?.type === 'agent_message')
-    .map(e => e.item.text ?? '')
-    .filter(text => text && text.trim().length > 0)
-    .join('\n');
-}
-
-function extractThreadId(events) {
-  let threadEvent = events.find(e => e.type === 'thread.started');
-  return threadEvent?.thread_id ?? null;
-}
-
-function extractStats(events, startedAt, sessionId) {
-  let tokens = responseTokens(readTurnRecords(extractThreadId(events) ?? sessionId), startedAt);
-  if (tokens) return { tokens };
-  if (sessionId) return null;
-  let completed = events.find(e => e.type === 'turn.completed' && e.usage);
-  if (!completed) return null;
-  return {
-    tokens: {
-      input: completed.usage.input_tokens ?? 0,
-      cachedInput: completed.usage.cached_input_tokens ?? 0,
-      output: completed.usage.output_tokens ?? 0,
-      reasoning: completed.usage.reasoning_output_tokens ?? 0,
-      total: (completed.usage.input_tokens ?? 0) + (completed.usage.output_tokens ?? 0),
-    },
-  };
-}
-
-function extractToolCalls(events) {
-  return events
-    .filter(e => e.type === 'item.completed' && ['command_execution', 'mcp_tool_call', 'file_change'].includes(e.item?.type))
-    .map(e => {
-      let item = e.item;
-      if (item.type === 'command_execution') {
-        return { name: 'shell', args: { command: item.command ?? '' } };
-      }
-      if (item.type === 'file_change') {
-        return { name: 'file_change', args: { changes: item.changes ?? [] } };
-      }
-      return { name: item.name ?? 'mcp_tool', args: item.arguments ?? item.input ?? {} };
-    });
-}
-
-function extractToolResults(events) {
-  return events
-    .filter(e => e.type === 'item.completed' && ['command_execution', 'mcp_tool_call'].includes(e.item?.type))
-    .map(e => ({
-      name: e.item.type === 'command_execution' ? 'shell' : e.item.name ?? 'mcp_tool',
-      output: (e.item.aggregated_output ?? e.item.output ?? e.item.result ?? '').toString().substring(0, 500),
-    }));
-}
-
-function extractErrors(events) {
-  return events
-    .filter(e => e.type === 'error' || e.type === 'turn.failed')
-    .map(e => e.message ?? e.error ?? JSON.stringify(e));
-}
-
-function hasCompletedFinalTurn(events) {
-  let completed = false;
-  let response = false;
-  for (let event of events) {
-    if (event.type === 'turn.started') {
-      completed = false;
-      response = false;
-    } else if (event.type === 'item.completed' && event.item?.type === 'agent_message') {
-      response = typeof event.item.text === 'string' && Boolean(event.item.text.trim())
-        && (!event.item.phase || event.item.phase === 'final_answer');
-    } else if (event.type === 'turn.completed') {
-      completed = response;
-    } else if (event.type === 'turn.failed') {
-      completed = false;
-    }
-  }
-  return completed;
-}
-
-function isRecoveredStderr(stderrData) {
-  let guardDiagnostic = false;
-  return stderrData.split('\n').every(line => {
-    let diagnostic = line.trim();
-    if (!diagnostic || diagnostic === 'Reading additional input from stdin...') return true;
-    // Codex's timestamped startup warnings and known recovered tool diagnostics.
-    if (/^\d{4}-\d\d-\d\dT\S+\s+WARN\s+codex_[\w:]+:/.test(diagnostic)) return true;
-    // The router reports tool failures even when the agent subsequently completes the turn.
-    if (/^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+codex_core::tools::router:\s*error=/.test(diagnostic)) {
-      guardDiagnostic = /error=(?:Tool call|Command) blocked by PreToolUse hook(?::|$)/.test(diagnostic);
-      return true;
-    }
-    if (/^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+/.test(diagnostic)) return false;
-    diagnostic = diagnostic.replace(/^(?:Error:|error=)\s*/, '');
-    if (/^(?:Tool call|Command) blocked by PreToolUse hook(?::|$)/.test(diagnostic)) {
-      guardDiagnostic = true;
-      return true;
-    }
-    if (guardDiagnostic && /^(?:Only read-only shell commands run here\.|Put the plan in your answer \(the execute stage runs it\) or create child cards with the workflow_board decompose action\.)$/.test(diagnostic)) return true;
-    guardDiagnostic = false;
-    return /^apply_patch verification failed:/.test(diagnostic);
-  });
-}
-
-function filteredStderrErrors(stderrData) {
-  if (!stderrData) return [];
-  let filtered = stderrData
-    .split('\n')
-    .filter(line => line.trim() !== 'Reading additional input from stdin...')
-    .join('\n')
-    .trim();
-  return filtered ? [filtered] : [];
 }

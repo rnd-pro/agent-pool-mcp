@@ -16,6 +16,7 @@
  * @module agent-pool/runner/provider-availability
  */
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -31,6 +32,8 @@ import { modelTierOf, readModelRouting, tierRank } from './model-routing.js';
  * @property {boolean} isUsingOverage
  * @property {string|null} overageStatus
  * @property {number|null} utilization 0..1 of the reported window
+ * @property {string|null} [accountKey] opaque key for matching adjacent observations only
+ * @property {Array<{window: string, resetsAt: number, utilization: number, units?: number|null}>} [windows]
  *
  * @typedef {object} RunObservation
  * @property {string|null} apiKeySource
@@ -66,15 +69,22 @@ function readStore(env) {
  * @returns {RateLimitReport}
  */
 function rateLimitReport(info = {}) {
-  let windows = Object.values(info.unifiedWindows ?? {});
-  let utilization = windows.map(window => Number(window?.utilization)).filter(Number.isFinite);
+  let account = typeof info.accountId === 'string' ? info.accountId.trim() : '';
+  let windows = [];
+  for (let [window, reading] of Object.entries(info.unifiedWindows ?? {})) {
+    if (!window || !Number.isFinite(reading?.resetsAt) || !Number.isFinite(reading.utilization)) continue;
+    windows.push({ window, resetsAt: reading.resetsAt, utilization: reading.utilization });
+  }
+  let current = windows.find(item => item.window === info.rateLimitType && item.resetsAt === Number(info.resetsAt));
   return {
     status: typeof info.status === 'string' ? info.status : null,
     resetsAt: Number.isFinite(Number(info.resetsAt)) ? Number(info.resetsAt) : null,
     rateLimitType: typeof info.rateLimitType === 'string' ? info.rateLimitType : null,
     isUsingOverage: info.isUsingOverage === true,
     overageStatus: typeof info.overageStatus === 'string' ? info.overageStatus : null,
-    utilization: utilization.length ? Math.max(...utilization) : null,
+    utilization: current?.utilization ?? (Number.isFinite(info.utilization) ? info.utilization : null),
+    accountKey: account ? createHash('sha256').update(account).digest('hex') : null,
+    windows,
   };
 }
 
@@ -116,9 +126,23 @@ export function recordProviderObservation(provider, observation, { env = process
     // A damaged store throws here and is left as it is: this advisory record is skipped, never written over it.
     let store = readStore(env);
     let previous = store[provider] ?? {};
+    let report = observation.rateLimit;
+    let prior = previous.rateLimit;
+    if (report?.windows?.length) {
+      // Compare adjacent reports only. These are shared account deltas, never task costs.
+      let sameAccount = report.accountKey && report.accountKey === prior?.accountKey && now > previous.observedAt;
+      let windows = report.windows.map(sample => {
+        let earlier = sameAccount && prior.windows?.find(item =>
+          item.window === sample.window && item.resetsAt === sample.resetsAt);
+        let units = earlier && sample.resetsAt * 1000 > now && sample.utilization >= earlier.utilization
+          ? 100 * (sample.utilization - earlier.utilization) : null;
+        return { ...sample, units };
+      });
+      report = { ...report, windows };
+    }
     store[provider] = {
       apiKeySource: observation.apiKeySource ?? previous.apiKeySource ?? null,
-      rateLimit: observation.rateLimit ?? previous.rateLimit ?? null,
+      rateLimit: report ?? prior ?? null,
       observedAt: now,
     };
     let file = storeFile(env);

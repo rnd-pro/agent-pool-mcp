@@ -92,6 +92,42 @@ const median = (values) => {
 };
 
 describe('operation admission with injected metrics', () => {
+  it('holds both lanes at zero and lets one independent operation run in Quiet', () => {
+    let policy = policyWith({ budgetPercent: 0 });
+    let requests = ['build', 'browser', 'light-test'].map(profile => lease(policy, profile));
+    let signals = injectedSignals(AMPLE);
+    let held = planGrants(requests, signals, policy, policy.agingMs);
+    assert.deepEqual(held.grants, []);
+    for (let item of requests) assert.match(held.waits[item.leaseId].detail, /0%/);
+    let quiet = planGrants(requests, signals, policyWith({ budgetPercent: 10 }), 0);
+    assert.equal(quiet.grants.length, 1);
+    assert.equal(quiet.grants[0].leaseId, requests[0].leaseId);
+    let full = planGrants(requests, signals, policyWith(), 0);
+    assert.equal(full.grants.length, 3);
+  });
+
+  it('scales reservations after reserves without relaxing physical pressure or write requirements', () => {
+    let policy = policyWith({ budgetPercent: 50 });
+    let capacity = computeCapacity(injectedSignals(AMPLE), policy, [], 0);
+    assert.deepEqual(capacity.budget, {
+      cpu: 5,
+      ramMb: 9728,
+      gpu: 0.5,
+      diskMb: 44880,
+    });
+    let quiet = policyWith({ budgetPercent: 1 });
+    let waitFor = (profile, metrics) => {
+      let item = lease(quiet, profile);
+      let plan = planGrants([item], injectedSignals({ ...AMPLE, ...metrics }), quiet, 0);
+      return plan.waits[item.leaseId]?.reason;
+    };
+    assert.equal(waitFor('build', { availableMb: 6000 }), 'host_memory');
+    assert.equal(waitFor('build', { diskFreeMb: 10800 }), 'disk_space');
+    assert.equal(waitFor('build', { load1m: 9 }), 'host_cpu');
+    assert.equal(waitFor('render', { gpuUtilizationPct: 90 }), 'host_gpu');
+    assert.equal(waitFor('render', {}), undefined);
+  });
+
   it('A1: competing projects progress fairly and light tests keep moving while builds queue', (t) => {
     let policy = policyWith();
     let leases = [];

@@ -28,8 +28,11 @@ import { runControlFile, takeSuspension } from './run-controls.js';
 import { clearWakes } from './run-wakes.js';
 import {
   createClaudeStreamNormalizer,
+  extractSessionId,
+  extractStreamErrors,
   extractToolCalls,
   extractToolResults,
+  isMissingTranscript,
   routeViolationEvent,
 } from './claude-stream-events.js';
 
@@ -370,7 +373,7 @@ export function runClaudeStreaming({
         stats: runStats(events, Boolean(sessionId), runGuard, previousSession, started),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
-        errors: extractErrors(events).concat(filteredStderrErrors(stderrData)),
+        errors: extractStreamErrors(events, stderrData),
         exitCode: code,
         totalEvents: events.length,
         ...(violation ? { routeViolation: violation } : {}),
@@ -472,31 +475,4 @@ function startedSubagents(slotDir) {
   } catch {
     return 0;
   }
-}
-
-function extractSessionId(events) {
-  return events.find(e => e.session_id)?.session_id
-    ?? events.find(e => e.message?.id)?.message?.id
-    ?? null;
-}
-
-function isMissingTranscript(events, errors) {
-  return events.some(e => e.startup_failure_reason === 'resume_target_not_found')
-    || errors.some(error => /no conversation found with session id/i.test(String(error)));
-}
-
-function extractErrors(events) {
-  return events
-    .filter(e => e.type === 'error')
-    .map(e => e.error?.message ?? e.message ?? JSON.stringify(e.error ?? e));
-}
-
-function filteredStderrErrors(stderrData) {
-  if (!stderrData) return [];
-  let filtered = stderrData
-    .split('\n')
-    .filter(line => line.trim() && !line.includes('MCP server'))
-    .join('\n')
-    .trim();
-  return filtered ? [filtered] : [];
 }

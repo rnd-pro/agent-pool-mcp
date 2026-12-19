@@ -36,7 +36,8 @@ if (process.env.CODEX_RUNNER_ARGS_FILE) {
 if (process.env.CODEX_RUNNER_ENV_FILE) {
   fs.writeFileSync(process.env.CODEX_RUNNER_ENV_FILE, JSON.stringify({
     NPM_CONFIG_CACHE: process.env.NPM_CONFIG_CACHE || null,
-    npm_config_cache: process.env.npm_config_cache || null
+    npm_config_cache: process.env.npm_config_cache || null,
+    taskIdentityPreserved: process.env.AGENT_PORTAL_TASK_SECRET === 'fixture-task-identity'
   }));
 }
 if (process.env.CODEX_RUNNER_STDERR) {
@@ -434,7 +435,10 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
 
   it('falls back to a fresh Codex thread when resume rollout is missing', async () => {
     let argsFile = path.join(tmpDir, 'args-missing-rollout.json');
+    let envFile = path.join(tmpDir, 'env-missing-rollout.json');
     process.env.CODEX_RUNNER_ARGS_FILE = argsFile;
+    process.env.CODEX_RUNNER_ENV_FILE = envFile;
+    process.env.PORTAL_MCP_URL = 'http://127.0.0.1:52395/mcp';
     process.env.CODEX_RUNNER_MODE = 'missing-rollout-on-resume';
 
     let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
@@ -442,6 +446,8 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
       prompt: 'continue',
       fallbackPrompt: 'FULL-BRIEF',
       cwd: tmpDir,
+      chat_id: 'chat-recovery',
+      taskSecret: 'fixture-task-identity',
       sessionId: 'stale-thread',
       timeout: 5,
     });
@@ -454,6 +460,9 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     assert.deepEqual(args.slice(0, 7), ['-a', 'never', 'exec', '--json', '--skip-git-repo-check', '-s', 'danger-full-access']);
     assert.equal(args.includes('stale-thread'), false);
     assert.equal(args.at(-1), 'FULL-BRIEF', 'the fresh thread receives the fallback brief');
+    assert.equal(JSON.parse(fs.readFileSync(envFile, 'utf8')).taskIdentityPreserved, true);
+    assert.ok(args.some(arg => arg.includes('env_http_headers={"X-Agent-Portal-Task-Secret"="AGENT_PORTAL_TASK_SECRET"}')));
+    assert.equal(args.some(arg => arg.includes('fixture-task-identity')), false);
   });
 
   it('surfaces non-zero exit code and stderr from CLI when invalid/unknown settings are rejected by Codex CLI', async () => {

@@ -98,9 +98,9 @@ describe('dispatch guards through the tool surface', () => {
 
   it('keeps a peer consultation waiting for capacity instead of starting or failing it', async () => {
     const { recordRateLimit, clearRateLimitCooldown } = await import('../src/runner/process-manager.js');
-    recordRateLimit({ provider: 'antigravity', waitMs: 60_000 });
+    recordRateLimit({ provider: 'codex', waitMs: 60_000 });
     try {
-      const response = await callTool('consult_peer', { cwd: TEST_CWD, provider: 'antigravity', context: 'c', proposal: 'p' });
+      let response = await callTool('consult_peer', { cwd: TEST_CWD, provider: 'codex', context: 'c', proposal: 'p' });
       assert.notEqual(response.isError, true, response.content[0].text);
       assert.match(response.content[0].text, /Peer consultation accepted[\s\S]*Waiting for capacity/);
       const taskId = response.content[0].text.match(/`([0-9a-f-]{36})`/)[1];
