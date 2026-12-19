@@ -676,6 +676,7 @@ export function getToolDefinitions(ctx = {}) {
         name: { type: 'string', description: 'Group name (e.g. "backend-team", "qa-group").' },
         provider: { type: 'string', enum: ['codex', 'antigravity', 'opencode', 'claude'], description: `Default CLI provider for agents in this group. ${PROVIDER_DEFAULT_NOTE}` },
         model: { type: 'string', description: 'Default model for agents in this group. Use "default" for provider default.' },
+        ...PROVIDER_REASONING_EFFORT_PROPERTY,
         profiles: {
           type: 'array',
           items: {

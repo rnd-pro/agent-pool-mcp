@@ -84,6 +84,9 @@ list_sessions({ cwd: "/project" })
 delegate_task({ resource_group: "implementation", prompt: "Continue refactoring", session_id: "sess-xyz", cwd: "/project" })
 
 ## Groups
+
+`create_group` preserves `reasoningEffort` on the group, each role and individual profiles. Portal uses the matching workflow column when configured, otherwise the stage role. Each route in that binding needs an explicit provider and model. An empty binding stops a Portal launch before any quota is used.
+
 Create named agent groups with shared config. Groups are reusable presets — define runner, skill, and policy once, then delegate to the group by name. Use `count` to spawn multiple agents in parallel (fractal orchestration).
 
 **Example:**

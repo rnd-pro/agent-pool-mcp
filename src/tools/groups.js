@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import { createSafeJsonFile } from '../isolation/safe-json-file.js';
 import { readStateJson } from '../isolation/state-file.js';
 import { ensureDirFor, getGlobalConfigPath, getPortalStatePath, readPortalConfig } from '../runtime/paths.js';
+import { explicitModel } from '../runner/model-routing.js';
 import { defaultProvider, isProviderEnabled } from '../runner/provider-policy.js';
 
 const GROUPS_FILE = 'resource-groups.json';
@@ -85,6 +86,19 @@ function normalizeGroupRoles(roles) {
     if (normalized) result[key] = normalized;
   }
   return Object.keys(result).length > 0 ? result : null;
+}
+
+/**
+ * Check the actual binding before applying inherited limits or effort. A partial
+ * fallback chain must not silently drop a route or inherit the group's model.
+ * @param {object|null|undefined} role
+ * @returns {object[]}
+ */
+export function boundRoleProfiles(role) {
+  let profiles = role?.profiles?.length ? role.profiles : [role];
+  let configured = profile => typeof profile?.provider === 'string' && profile.provider.trim()
+    && typeof profile.model === 'string' && explicitModel(profile.model);
+  return Array.isArray(profiles) && profiles.every(configured) ? profiles : [];
 }
 
 /**

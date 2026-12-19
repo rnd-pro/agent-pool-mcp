@@ -44,7 +44,10 @@ import { listSkills, getSkillContent, createSkill, deleteSkill, provisionSkill }
 import { consultPeer } from './tools/consult.js';
 import { addSchedule, listSchedules, removeSchedule, getScheduledResults, getDaemonStatus } from './scheduler/scheduler.js';
 import { createPipeline, listPipelines, runPipeline, getRun, listRuns, cancelRun, signalStepComplete, bounceBack } from './scheduler/pipeline.js';
-import { createGroup, listGroups, getGroup, deleteGroup, getGroupNextProfile, groupProfileEffort, groupRoleKey, resolveGroupRole, roleFallbackProfiles } from './tools/groups.js';
+import {
+  boundRoleProfiles, createGroup, listGroups, getGroup, deleteGroup, getGroupNextProfile,
+  groupProfileEffort, groupRoleKey, resolveGroupRole, roleFallbackProfiles,
+} from './tools/groups.js';
 import { sendMessage, getMessages } from './tools/messaging.js';
 import { saveScript, listScripts } from './tools/scripts.js';
 import { getBoardStore } from './tools/board-store.js';
@@ -980,6 +983,12 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   const rawResourceGroup = resourceGroupName ? getGroup(cwd, resourceGroupName) : null;
   const columnRole = args.resource_group_role;
   const resourceGroupRole = groupRoleKey(rawResourceGroup, columnRole, args.stage || args.role || args.agent || args.agent_slug);
+  if (rawResourceGroup && columnRole && !boundRoleProfiles(rawResourceGroup.roles?.[resourceGroupRole]).length) {
+    return {
+      isError: true,
+      content: [{ type: 'text', text: 'Resource group requires an explicit profile for role ' + resourceGroupRole + '.' }],
+    };
+  }
   const resourceGroup = rawResourceGroup ? resolveGroupRole(rawResourceGroup, resourceGroupRole) : null;
   // Read the current binding again before spending quota. An old planning record cannot widen it.
   let choice = args.resource_group_choice;
@@ -2106,6 +2115,7 @@ function handleCreateGroup(args) {
     name: args.name,
     provider: args.provider,
     model: args.model,
+    reasoningEffort: args.reasoningEffort,
     profiles: args.profiles,
     roles: args.roles,
     runner: args.runner,
