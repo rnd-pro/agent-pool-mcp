@@ -96,9 +96,9 @@ describe('task results', () => {
       role: 'assistant',
       content: 'reviewing the implementation',
     });
-    pushTaskStderr('running-format-task', '429 Too Many Requests retryDelayMs: 42000');
+    pushTaskStderr('running-format-task', 'src/example.js:429:5\n429 Too Many Requests retryDelayMs: 42000');
 
-    const result = formatTaskResult('running-format-task');
+    let result = formatTaskResult('running-format-task');
 
     assert.match(result.content[0].text, /Task is still running/);
     assert.match(result.content[0].text, /full-access/);
@@ -106,7 +106,7 @@ describe('task results', () => {
     assert.match(result.content[0].text, /Tools \(1\)/);
     assert.match(result.content[0].text, /read_file/);
     assert.match(result.content[0].text, /loaded file contents/);
-    assert.match(result.content[0].text, /Rate limited \(429 × 2\)/);
+    assert.match(result.content[0].text, /Rate limited \(×1\).*42s/);
     assert.match(result.content[0].text, /reviewing the implementation/);
     assert.match(result.content[1].text, /^__EVENTS__:/);
   });

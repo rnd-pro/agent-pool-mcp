@@ -305,6 +305,27 @@ export function runClaudeStreaming({
       });
     });
 
+    let receiveLine = line => {
+      if (!line.trim()) return;
+      let parsed;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        parsed = null;
+      }
+      if (typeof parsed?.type !== 'string') {
+        parsed = { type: 'error', message: 'Claude CLI emitted invalid JSONL.' };
+      }
+      events.push(parsed);
+      if (taskId && parsed.type === 'system' && parsed.subtype === 'init' && parsed.session_id) {
+        setTaskSessionId(taskId, parsed.session_id);
+      }
+      watch.observe(parsed);
+      if (taskId && !violation) {
+        for (let normalized of normalizer.normalize(parsed)) pushTaskEvent(taskId, normalized);
+      }
+    };
+
     child.stdout.on('data', (chunk) => {
       if (watchdog) watchdog.kick();
       if (!hasReceivedData && taskId) {
@@ -320,25 +341,7 @@ export function runClaudeStreaming({
       let lines = buffer.split('\n');
       buffer = lines.pop();
 
-      for (let line of lines) {
-        let trimmed = line.trim();
-        if (!trimmed) continue;
-        try {
-          let parsed = JSON.parse(trimmed);
-          events.push(parsed);
-          if (taskId && parsed.type === 'system' && parsed.subtype === 'init' && parsed.session_id) {
-            setTaskSessionId(taskId, parsed.session_id);
-          }
-          // The init report comes before the first model call, and each assistant message names its model.
-          watch.observe(parsed);
-
-          if (taskId && !violation) {
-            for (let normalized of normalizer.normalize(parsed)) pushTaskEvent(taskId, normalized);
-          }
-        } catch (err) {
-          console.error('[claude-runner] Failed to parse JSON:', trimmed, err.message);
-        }
-      }
+      for (let line of lines) receiveLine(line);
     });
 
     child.stderr.on('data', (chunk) => {
@@ -359,13 +362,7 @@ export function runClaudeStreaming({
       let suspended = takeSuspension(controlFile);
       if (taskId && watchdog?.stopped) pushTaskStderr(taskId, describeRunLimit(watchdog.stopped));
 
-      if (buffer.trim()) {
-        try {
-          events.push(JSON.parse(buffer.trim()));
-        } catch (err) {
-          console.error('[claude-runner] Failed to parse JSON:', buffer.trim(), err.message);
-        }
-      }
+      receiveLine(buffer);
 
       let result = {
         sessionId: extractSessionId(events) ?? presetSessionId,
@@ -385,7 +382,8 @@ export function runClaudeStreaming({
         taskId,
         sessionId,
         resumeFallbackAttempted,
-        missing: isMissingTranscript(events, result.errors),
+        result,
+        missing: isMissingTranscript(events, result, sessionId, stderrData),
         notice: `[RECOVER] Claude session ${sessionId} has no transcript; starting a fresh Claude session.`,
       })) {
         resolved = true;

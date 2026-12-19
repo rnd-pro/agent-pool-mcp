@@ -34,7 +34,7 @@ import { createTask, completeTask, failTask, getTask, listAllTasks, recordConsul
 import { loadConfig, runCeilingSeconds } from '../runner/config.js';
 import { readModelRouting } from '../runner/model-routing.js';
 import { effectiveDelegationLimits } from '../runner/delegation-limits.js';
-import { admitAgent } from '../runner/admission-queue.js';
+import { admitAgent, registerAdmission } from '../runner/admission-queue.js';
 import { startWhenAdmitted } from './task-admission.js';
 
 function isNonEmptyString(value) {
@@ -416,11 +416,19 @@ export async function consultPeer(args, defaultCwd, { guardProvider, selectRunne
     timeout: limits.softSeconds,
     hardTimeoutMax: limits.hardSeconds,
   });
-  createTask(taskId, `[peer-${grant.mode}] ${preview(args.proposal, 100)}`, 'Peer is reviewing your proposal. Continue with other work while waiting.', approvalMode, cwd, PEER_SLUG, parentId, null, null, null, null, {
-    provider: route.provider,
-    model: route.model,
-    routing: route.routing,
-    admissionId: taskId,
+  await registerAdmission(taskId, taskId, () => {
+    createTask(
+      taskId,
+      `[peer-${grant.mode}] ${preview(args.proposal, 100)}`,
+      'Peer is reviewing your proposal. Continue with other work while waiting.',
+      approvalMode, cwd, PEER_SLUG, parentId, null, null, null, null,
+      {
+        provider: route.provider,
+        model: route.model,
+        routing: route.routing,
+        admissionId: taskId,
+      },
+    );
   });
 
   const admitted = startWhenAdmitted(taskId, admission, evaluate);

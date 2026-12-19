@@ -29,14 +29,20 @@ export function extractSessionId(events) {
     ?? null;
 }
 
-/**
- * @param {object[]} events
- * @param {string[]} errors
- * @returns {boolean}
- */
-export function isMissingTranscript(events, errors) {
-  return events.some(event => event.startup_failure_reason === 'resume_target_not_found')
-    || errors.some(error => /no conversation found with session id/i.test(String(error)));
+export function isMissingTranscript(events, result, sessionId, stderr) {
+  if (!sessionId || events.length > 1 || !Number.isInteger(result.exitCode)) return false;
+  let failure = events[0];
+  let marker = failure?.startup_failure_reason;
+  if (marker && marker !== 'resume_target_not_found') return false;
+  if (failure && (failure.type !== 'result' || failure.is_error !== true
+    || failure.num_turns || failure.subtype === 'success')) return false;
+  let matches = message => typeof message === 'string'
+    && message.trim().replace(/^Error:\s*/i, '') === `No conversation found with session ID: ${sessionId}`;
+  if (stderr.trim() && !matches(stderr)) return false;
+  if (!result.errors.every(message => matches(message) || (marker && message === marker))) {
+    return false;
+  }
+  return marker === 'resume_target_not_found' || (result.exitCode > 0 && result.errors.length > 0);
 }
 
 /**
@@ -48,6 +54,14 @@ export function extractStreamErrors(events, stderrData) {
   let errors = events
     .filter(event => event.type === 'error')
     .map(event => event.error?.message ?? event.message ?? JSON.stringify(event.error ?? event));
+  for (let event of events) {
+    if (event.type !== 'result' || !event.is_error) continue;
+    if (Array.isArray(event.errors) && event.errors.length) {
+      errors.push(...event.errors);
+    } else {
+      errors.push(event.startup_failure_reason || event.result || 'Claude reported a failed result.');
+    }
+  }
   let filtered = stderrData
     .split('\n')
     .filter(line => line.trim() && !line.includes('MCP server'))

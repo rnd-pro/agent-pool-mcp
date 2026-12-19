@@ -16,6 +16,8 @@ Every agent start passes host admission (`src/runner/host-admission.js`). It che
 
 Set `agentPortal.hostResources.budgetPercent` to a whole number from 0 to 100. Zero holds new agent starts and operation grants. Quiet (1–10%) allows one agent and one independent operation when resources permit. Above 10% the agent limit scales with safe host capacity, rounded down with a minimum of one when capacity exists. Full (100%, the default) uses the available headroom. Lowering the budget lets running work finish. `AGENT_POOL_ADMISSION=off` skips automatic agent host checks only at Full.
 
+The provider cooldown is shared across workers using the same state directory. It starts on a failed run with a rate-limit diagnostic. A retry hint sets the delay, with a default of 60 seconds and a ceiling of 15 minutes (`AGENT_POOL_RATE_LIMIT_MAX_MS`). A source line numbered 429 does not block work.
+
 When capacity runs out, `delegate_task` returns the task id. The task starts automatically when capacity returns. Callers that keep their own queue pass `wait_for_capacity: false` or a board `admission_id` and get `structuredContent.admission` with `reason` and, for a cooldown, `until`. `consult_peer`, pipeline steps and scheduled runs wait the same way.
 
 While a board admission is active, a repeat delegation with the same `admission_id` and project returns the existing task id. A different project cannot take over that reservation.

@@ -3,7 +3,7 @@ import { killGroup, trackChild, untrackChild } from './process-manager.js';
 import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { codexRunControls } from './codex-run-guard.js';
-import { startFreshSessionOnMissing } from './missing-session.js';
+import { sessionDiagnostic, startFreshSessionOnMissing } from './missing-session.js';
 import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import { createProviderRuntimeEnv } from './provider-config.js';
 import { resolvePortalUrl } from './url-resolver.js';
@@ -73,8 +73,13 @@ function bootstrapTimeoutMs(config) {
   return seconds * 1000;
 }
 
-function isMissingRolloutError(errors) {
-  return errors.some(error => /thread\/resume failed: no rollout found|no rollout found for thread id/i.test(String(error)));
+function isMissingRollout(result, sessionId) {
+  if (!sessionId || !(result.exitCode > 0) || result.totalEvents !== 0) return false;
+  if (result.errors.length !== 1) return false;
+  let text = sessionDiagnostic(result.errors[0])
+    .replace(/^(?:thread\/resume: )?thread\/resume failed: /i, '')
+    .replace(/ \(code -32600\)$/, '');
+  return text === `no rollout found for thread id ${sessionId}`;
 }
 
 /**
@@ -363,7 +368,8 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
         taskId,
         sessionId,
         resumeFallbackAttempted,
-        missing: result.exitCode !== 0 && isMissingRolloutError(result.errors),
+        result,
+        missing: isMissingRollout(result, sessionId),
         notice: '[RECOVER] Codex resume session was missing; retrying in a fresh Codex thread.',
       })) {
         resolved = true;

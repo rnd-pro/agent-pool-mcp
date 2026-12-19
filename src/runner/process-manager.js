@@ -11,6 +11,7 @@ import { execFileSync, execSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 
+import { createSafeJsonFile } from '../isolation/safe-json-file.js';
 import { getPortalStatePath } from '../runtime/paths.js';
 import { parseDarwinVmStatAvailableBytes, readHostSignals } from '../operations/host-signals.js';
 import { memoryConstraint } from '../operations/lease-scheduler.js';
@@ -448,84 +449,77 @@ process.on('SIGINT', () => {
 // AGENT_POOL_COOLDOWN_FILE (default <portal home>/rate-limit-cooldown.json),
 // so a restart does not forget them; a successful answer never opens one.
 
-const RATE_LIMIT_PATTERN = /\b429\b|too many requests|rate[ _-]?limit(?:ed)?\b|RESOURCE[_ ]EXHAUSTED/i;
+const HTTP_THROTTLE = /(?:^|\bhttp(?:\/[\d.]+)?\s+|\b(?:status(?:[ _-]?code)?|code|error)["']?\s*[:=]?\s*["']?)429(?=$|[ \t,}]|["']|:(?!\d))/im;
+const QUOTA_ERROR = /\b(?:too many requests|resource[ _]exhausted|quota[ _](?:exceeded|exhausted)|rate[ _-]?limit(?:ed|[ _-](?:error|exceeded|reached|hit)))\b/i;
+const RATE_LIMIT_STATUS = /^(?:error:\s*)?rate[ _-]?limit[.!]?\s*$/im;
 const DEFAULT_RATE_LIMIT_MS = 60_000;
 const ANY_PROVIDER = '*';
 
-/** @type {Map<string, number>} provider -> cooldown end (epoch ms) */
-let cooldowns = new Map();
-let cooldownsLoaded = false;
-
-function cooldownFile() {
-  if (process.env.AGENT_POOL_COOLDOWN_FILE) return process.env.AGENT_POOL_COOLDOWN_FILE;
-  return getPortalStatePath('rate-limit-cooldown.json');
+/**
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isRateLimitDiagnostic(text) {
+  return HTTP_THROTTLE.test(text) || QUOTA_ERROR.test(text) || RATE_LIMIT_STATUS.test(text);
 }
 
 function maxCooldownMs() {
   return positiveIntegerEnv('AGENT_POOL_RATE_LIMIT_MAX_MS', 15 * 60_000);
 }
 
-function loadCooldowns() {
-  if (cooldownsLoaded) return;
-  cooldownsLoaded = true;
-  try {
-    const stored = JSON.parse(fs.readFileSync(cooldownFile(), 'utf-8'));
-    const now = Date.now();
-    for (const [provider, until] of Object.entries(stored || {})) {
-      if (Number.isFinite(until) && until > now) cooldowns.set(provider, Math.min(until, now + maxCooldownMs()));
-    }
-  } catch {
-    // no stored cooldowns
-  }
+function cooldownStore() {
+  let file = process.env.AGENT_POOL_COOLDOWN_FILE || getPortalStatePath('rate-limit-cooldown.json');
+  return createSafeJsonFile({ file });
 }
 
-function saveCooldowns() {
-  try {
-    const file = cooldownFile();
-    fs.mkdirSync(file.slice(0, file.lastIndexOf('/')) || '.', { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(Object.fromEntries(cooldowns)), 'utf-8');
-  } catch {
-    // best effort: the in-memory window still applies
+/** @returns {Record<string, number>} */
+function normalizeWindows(windows, now) {
+  if (!windows || typeof windows !== 'object' || Array.isArray(windows)) {
+    throw new Error('Invalid cooldown data. Check the provider cooldown file before resuming.');
   }
+  let ceiling = now + maxCooldownMs();
+  for (let [provider, until] of Object.entries(windows)) {
+    if (!Number.isFinite(until) || until <= now) delete windows[provider];
+    else if (until > ceiling) windows[provider] = ceiling;
+  }
+  return windows;
 }
 
 /**
- * How long a rate-limit error asks to wait, in ms, or null when it says nothing.
- * Same formats as the task status parser: retryDelayMs, retryDelay '42s',
- * Retry-After seconds, and a reset epoch (s or ms) after "reset".
- *
  * @param {string} text
  * @param {number} [now]
  * @returns {number|null}
  */
 export function parseRetryDelayMs(text, now = Date.now()) {
-  const ms = text.match(/retryDelayMs[:"'\s]*(\d+)/i);
+  let ms = text.match(/retryDelayMs[:"'\s]*(\d+)/i);
   if (ms) return Number(ms[1]);
-  const seconds = text.match(/retryDelay[:"'\s]*'?(\d+)s'?/i) || text.match(/Retry-After[:"'\s]*(\d+)/i);
+  let seconds = text.match(/retryDelay[:"'\s]*(\d+)s/i) || text.match(/Retry-After[:"'\s]*(\d+)/i);
   if (seconds) return Number(seconds[1]) * 1000;
-  const reset = text.match(/reset(?:s|_at)?[^0-9]{0,12}(\d{10,13})/i);
-  if (reset) {
-    const raw = Number(reset[1]);
-    const at = raw < 1e12 ? raw * 1000 : raw;
-    return at > now ? at - now : null;
+  let date = text.match(/Retry-After[:"'\s]*([a-z]{3}, \d\d [a-z]{3} \d{4} \d\d:\d\d:\d\d GMT)/i);
+  if (date) {
+    let at = Date.parse(date[1]);
+    if (at > now) return at - now;
   }
-  return null;
+  let reset = text.match(/reset(?:s|_at|s_at)?[^0-9]{0,12}(\d{10,13})\b/i);
+  if (!reset) return null;
+  let raw = Number(reset[1]);
+  let at = raw < 1e12 ? raw * 1000 : raw;
+  return at > now ? at - now : null;
 }
 
 /**
- * Opens (or extends) a cooldown. `waitMs` is capped by AGENT_POOL_RATE_LIMIT_MAX_MS.
- *
  * @param {{provider?: string, waitMs?: number|null}} [options]
- * @returns {number} the cooldown end
+ * @returns {number}
  */
 export function recordRateLimit({ provider = ANY_PROVIDER, waitMs = null } = {}) {
-  loadCooldowns();
-  const now = Date.now();
-  const wait = Math.min(Number.isFinite(waitMs) && waitMs > 0 ? waitMs : DEFAULT_RATE_LIMIT_MS, maxCooldownMs());
-  const until = Math.max(cooldowns.get(provider) ?? 0, now + wait);
-  cooldowns.set(provider, until);
-  saveCooldowns();
-  return until;
+  let requested = Number.isFinite(waitMs) && waitMs > 0 ? waitMs : DEFAULT_RATE_LIMIT_MS;
+  return cooldownStore().update(windows => {
+    let now = Date.now();
+    normalizeWindows(windows, now);
+    let until = now + Math.min(requested, maxCooldownMs());
+    windows[provider] = Math.max(windows[provider] ?? 0, until);
+    return windows[provider];
+  });
 }
 
 /**
@@ -533,40 +527,47 @@ export function recordRateLimit({ provider = ANY_PROVIDER, waitMs = null } = {})
  * @returns {{active: boolean, until: number, provider: string|null}}
  */
 export function getRateLimitCooldown(provider) {
-  loadCooldowns();
-  const now = Date.now();
-  const keys = provider ? [provider, ANY_PROVIDER] : [...cooldowns.keys()];
+  let store = cooldownStore();
+  let snapshot = store.read();
+  let windows = snapshot.exists ? snapshot.value : {};
+  let now = Date.now();
+  // Persist an out-of-range bound once. Reapplying a moving cap on every poll never expires.
+  if (windows && Object.values(windows).some(end => end > now + maxCooldownMs())) {
+    windows = store.update(current => normalizeWindows(current, now));
+  } else {
+    normalizeWindows(windows, now);
+  }
+  let keys = provider ? [provider, ANY_PROVIDER] : Object.keys(windows);
   let until = 0;
   let which = null;
-  for (const key of keys) {
-    const end = cooldowns.get(key) ?? 0;
+  for (let key of keys) {
+    let end = windows[key];
     if (end > until) [until, which] = [end, key];
   }
-  return { active: now < until, until, provider: now < until ? which : null };
+  return { active: now < until, until, provider: which };
 }
 
+/** @param {string} [provider] */
 export function clearRateLimitCooldown(provider) {
-  loadCooldowns();
-  if (provider) cooldowns.delete(provider);
-  else cooldowns.clear();
-  saveCooldowns();
+  cooldownStore().update(windows => {
+    normalizeWindows(windows, Date.now());
+    for (let key of Object.keys(windows)) {
+      if (!provider || key === provider) delete windows[key];
+    }
+  });
 }
 
 /**
- * Opens a cooldown for the provider of a FAILED run whose errors report a rate
- * limit. A successful run never opens one, whatever its answer text says.
- *
- * @param {object} result runner result
+ * @param {{exitCode?: number, errors?: string[], stderr?: string, softTimeout?: boolean}} result
  * @param {string} [provider]
- * @returns {boolean} whether a cooldown was opened
+ * @returns {boolean}
  */
 export function recordRateLimitFromResult(result, provider = ANY_PROVIDER) {
-  const failed = !result
-    || (result.exitCode !== undefined && result.exitCode !== null && result.exitCode !== 0)
-    || (Array.isArray(result.errors) && result.errors.length > 0);
-  if (!failed || result?.softTimeout) return false;
-  const text = [...(result?.errors || []), result?.stderr || ''].join(' ');
-  if (!RATE_LIMIT_PATTERN.test(text)) return false;
+  if (!result || result.softTimeout) return false;
+  let errors = Array.isArray(result.errors) ? result.errors : [];
+  if (!result.exitCode && !errors.length) return false;
+  let text = [...errors, result.stderr].join('\n');
+  if (!isRateLimitDiagnostic(text)) return false;
   recordRateLimit({ provider, waitMs: parseRetryDelayMs(text) });
   return true;
 }

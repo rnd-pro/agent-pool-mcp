@@ -161,6 +161,54 @@ if (resume) {
     });
   }
 
+  for (let provider of ['codex', 'claude', 'antigravity']) {
+    it(`never replays an uncertain ${provider} resume`, async () => {
+      let { selectStreamingRunner } = await import('../src/runner/provider-runners.js');
+      let run = selectStreamingRunner(provider);
+      let cli = provider === 'antigravity' ? 'agy' : provider;
+      let attempts = path.join(tmpDir, 'attempts');
+      writeFakeBinary(cli, `
+let fs = require('node:fs');
+let mode = fs.readFileSync('scenario', 'utf8');
+let id = mode === 'unrelated' ? 'other' : 'lost';
+let cli = ${JSON.stringify(cli)};
+fs.appendFileSync('attempts', process.argv.includes('lost') ? 'R' : 'F');
+if (mode === 'mixed') console.error('Permission denied');
+if (cli === 'claude') {
+  if (mode === 'started') {
+    let tool = { type: 'tool_use', id: 'step', name: 'Read', input: {} };
+    console.log(JSON.stringify({ type: 'assistant', message: { content: [tool] } }));
+  }
+  process.stdout.write(JSON.stringify({
+    type: 'result', is_error: true, session_id: id, startup_failure_reason: 'resume_target_not_found',
+  }));
+} else if (cli === 'agy') {
+  if (mode === 'started') {
+    let step = { conversation_id: id, state: 'ACTIVE', step_type: 'tool' };
+    console.log(JSON.stringify({ event: 'step_update', step_update: step }));
+  }
+  process.stderr.write('error: conversation "' + id + '" not found');
+} else {
+  if (mode === 'started') {
+    let item = { type: 'command_execution', status: 'completed', command: 'pwd', exit_code: 0 };
+    console.log(JSON.stringify({ type: 'item.completed', item }));
+  }
+  process.stderr.write('Error: thread/resume: thread/resume failed: no rollout found for thread id '
+    + id + ' (code -32600)');
+}
+process.exitCode = 1;
+`);
+      for (let mode of ['unrelated', 'mixed', 'started']) {
+        fs.writeFileSync(path.join(tmpDir, 'scenario'), mode);
+        fs.writeFileSync(attempts, '');
+        let result = await run({ sessionId: 'lost', cwd: tmpDir, prompt: 'resume', timeout: 5 });
+        assert.equal(fs.readFileSync(attempts, 'utf8'), 'R', mode);
+        assert.equal(result.exitCode, 1);
+        assert.ok(result.errors.length);
+      }
+    });
+  }
+
   it('preserves a second failure and never retries an ambiguous or started run', async () => {
     let { runOpencodeStreaming } = await import('../src/runner/opencode-runner.js');
     writeFakeBinary('opencode', `

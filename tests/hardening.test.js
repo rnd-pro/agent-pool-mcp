@@ -1,4 +1,4 @@
-import { describe, it, after } from 'node:test';
+import { describe, it, after, afterEach, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -21,7 +21,6 @@ import { getToolDefinitions, TRANSPORT_ONLY_TOOLS } from '../src/tool-definition
 import { createToolRouter } from '../src/tools/toolRouter.js';
 
 const TEST_CWD = path.join(os.tmpdir(), `agent-pool-hardening-${Date.now()}`);
-process.env.AGENT_POOL_COOLDOWN_FILE = path.join(os.tmpdir(), `agent-pool-cooldown-${process.pid}-${Date.now()}.json`);
 
 describe('pre-dispatch provider guard', () => {
   it('accepts the canonical providers and rejects arbitrary strings', () => {
@@ -39,63 +38,81 @@ describe('pre-dispatch provider guard', () => {
 });
 
 describe('rate-limit cooldown', () => {
-  after(() => {
-    clearRateLimitCooldown();
-    fs.rmSync(process.env.AGENT_POOL_COOLDOWN_FILE, { force: true });
+  let dir;
+  let previous;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-pool-cooldown-'));
+    previous = process.env.AGENT_POOL_COOLDOWN_FILE;
+    process.env.AGENT_POOL_COOLDOWN_FILE = path.join(dir, 'cooldown.json');
+  });
+  afterEach(() => {
+    if (previous === undefined) delete process.env.AGENT_POOL_COOLDOWN_FILE;
+    else process.env.AGENT_POOL_COOLDOWN_FILE = previous;
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it('opens a cooldown and clears it', () => {
-    clearRateLimitCooldown();
+  it('opens and clears a global cooldown', () => {
     recordRateLimit({ waitMs: 60_000 });
-    assert.equal(getRateLimitCooldown().active, true);
+    assert.equal(getRateLimitCooldown('claude').provider, '*');
     clearRateLimitCooldown();
     assert.equal(getRateLimitCooldown().active, false);
   });
 
-  it('opens a cooldown for the provider of a failed 429 run only', () => {
-    clearRateLimitCooldown();
-    assert.equal(recordRateLimitFromResult({ exitCode: 1, errors: ['429 Too Many Requests'], response: '' }, 'codex'), true);
-    assert.equal(getRateLimitCooldown('codex').active, true);
-    assert.equal(getRateLimitCooldown('claude').active, false);
-    clearRateLimitCooldown();
+  it('scopes genuine quota failures to the source provider', () => {
+    for (let error of [
+      '429 Too Many Requests',
+      'HTTP/2 429',
+      '{"status":429}',
+      'Rate limit exceeded',
+      'RESOURCE_EXHAUSTED',
+    ]) {
+      let failed = { exitCode: 1, errors: [error] };
+      assert.equal(recordRateLimitFromResult(failed, 'codex'), true, error);
+      assert.equal(getRateLimitCooldown('codex').active, true);
+      assert.equal(getRateLimitCooldown('claude').active, false);
+      clearRateLimitCooldown('codex');
+    }
   });
 
-  it('never opens one for a successful answer that mentions a rate limit', () => {
-    clearRateLimitCooldown();
-    for (const response of ['Done: refactored the rate limit middleware.', 'Updated line 429 of server.js']) {
-      assert.equal(recordRateLimitFromResult({ exitCode: 0, errors: [], response }, 'codex'), false);
+  it('ignores line numbers, incidental text, successful answers and unfinished work', () => {
+    for (let result of [
+      { exitCode: 1, stderr: 'SyntaxError at src/example.js:429:5' },
+      { exitCode: 1, errors: ['An assertion failed in rate limit test'] },
+      { exitCode: 1, errors: ['syntax error'] },
+      { exitCode: 0, errors: [], response: 'HTTP 429 Too Many Requests', stderr: 'HTTP 429' },
+      { exitCode: 1, softTimeout: true, errors: ['HTTP 429'] },
+    ]) {
+      assert.equal(recordRateLimitFromResult(result, 'codex'), false);
     }
     assert.equal(getRateLimitCooldown().active, false);
   });
 
-  it('ignores a failure that is not a rate limit', () => {
-    clearRateLimitCooldown();
-    assert.equal(recordRateLimitFromResult({ exitCode: 1, errors: ['syntax error'], response: '' }), false);
-    assert.equal(getRateLimitCooldown().active, false);
-  });
-
-  it('uses Retry-After and retry delays, and caps a far reset time', () => {
-    const now = Date.now();
+  it('uses relative and absolute retry hints and caps a distant reset', () => {
+    let date = 'Wed, 21 Oct 2015 07:28:00 GMT';
+    assert.equal(parseRetryDelayMs('Retry-After: ' + date, Date.parse(date) - 12_000), 12_000);
     assert.equal(parseRetryDelayMs('HTTP 429, Retry-After: 300'), 300_000);
     assert.equal(parseRetryDelayMs('RESOURCE_EXHAUSTED retryDelayMs: 600000'), 600_000);
     assert.equal(parseRetryDelayMs("retryDelay: '42s'"), 42_000);
-    clearRateLimitCooldown();
-    recordRateLimitFromResult({ exitCode: 1, errors: ['429 rate limit, resets_at 1999999999'] }, 'kimi');
-    const { until } = getRateLimitCooldown('kimi');
-    assert.ok(until - now <= 15 * 60_000 + 1000, `capped at 15 min, got ${until - now} ms`);
-    clearRateLimitCooldown();
-    recordRateLimitFromResult({ exitCode: 1, errors: ['HTTP 429 Retry-After: 120'] }, 'kimi');
-    const wait = getRateLimitCooldown('kimi').until - now;
-    assert.ok(wait >= 119_000 && wait <= 121_000, `Retry-After 120 s, got ${wait} ms`);
-    clearRateLimitCooldown();
+    let now = Date.now();
+    let reset = { exitCode: 1, errors: ['429 rate limit, resets_at ' + (now + 8_000_000)] };
+    assert.equal(recordRateLimitFromResult(reset, 'kimi'), true);
+    assert.ok(getRateLimitCooldown('kimi').until >= now + 900_000);
+    assert.ok(getRateLimitCooldown('kimi').until <= Date.now() + 900_000);
+    let retry = { exitCode: 1, stderr: 'HTTP 429 Retry-After: 120' };
+    recordRateLimitFromResult(retry, 'claude');
+    let until = getRateLimitCooldown('claude').until;
+    assert.ok(until >= now + 120_000 && until <= Date.now() + 120_000);
   });
 
-  it('keeps cooldowns across a restart through its file', () => {
-    clearRateLimitCooldown();
-    recordRateLimit({ provider: 'opencode', waitMs: 90_000 });
-    const stored = JSON.parse(fs.readFileSync(process.env.AGENT_POOL_COOLDOWN_FILE, 'utf-8'));
-    assert.ok(stored.opencode > Date.now());
-    clearRateLimitCooldown();
+  it('retains windows across restart and merges another writer without shortening either', () => {
+    let file = process.env.AGENT_POOL_COOLDOWN_FILE;
+    let until = recordRateLimit({ provider: 'opencode', waitMs: 90_000 });
+    let peer = Date.now() + 60_000;
+    fs.writeFileSync(file, JSON.stringify({ opencode: until, kimi: peer }));
+    assert.equal(getRateLimitCooldown('kimi').until, peer);
+    assert.equal(recordRateLimit({ provider: 'opencode', waitMs: 500 }), until);
+    clearRateLimitCooldown('opencode');
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { kimi: peer });
   });
 });
 
@@ -127,34 +144,29 @@ describe('stale running recovery', () => {
     fs.rmSync(getProjectStateDir(TEST_CWD), { recursive: true, force: true });
   });
 
-  it('fails only nodes whose owner is gone, with the board failure status, and is idempotent', () => {
-    const store = getBoardStore(TEST_CWD);
-    const host = os.hostname();
-    store.addNode({ id: 'legacy-1', status: 'running', owner: null });
-    store.state.nodes.find((node) => node.id === 'legacy-1').owner = undefined;
-    store.addNode({ id: 'dead-1', status: 'running', owner: { pid: 999_999_991, host } });
-    store.addNode({ id: 'sibling-1', status: 'running', owner: { pid: 4242, host } });
-    store.addNode({ id: 'mine-1', status: 'queued' });
-    store.addNode({ id: 'done-1', status: 'completed' });
-    store._saveSafe();
+  it('recovers only a dead local owner and preserves uncertain ownership', () => {
+    let store = getBoardStore(TEST_CWD);
+    let host = os.hostname();
+    let dead = { pid: 999_999_991, host };
+    let sibling = { pid: process.ppid, host };
+    store.addNode({ id: 'dead', status: 'running', owner: dead });
+    store.addNode({ id: 'sibling', owner: sibling });
+    store.addNode({ id: 'remote', owner: { ...dead, host: host + '-remote' } });
+    store.addNode({ id: 'mine' });
+    store.addNode({ id: 'done', status: 'done', owner: dead });
 
-    const isAlive = (pid) => pid === 4242;
-    assert.equal(store.sweepStaleRunning('restart', { isAlive }), 2);
-    let byId = Object.fromEntries(store.getSnapshot().nodes.map((node) => [node.id, node]));
-    assert.equal(byId['legacy-1'].status, 'error');
-    assert.equal(byId['dead-1'].status, 'error');
-    assert.equal(byId['sibling-1'].status, 'running', 'a live sibling process keeps its task');
-    assert.equal(byId['mine-1'].status, 'queued', 'a startup sweep never fails this process\'s own task');
-    assert.equal(byId['done-1'].status, 'completed');
+    let isAlive = pid => pid === sibling.pid;
+    assert.equal(store.sweepStaleRunning('restart', { isAlive }), 1);
     assert.equal(store.sweepStaleRunning('restart', { isAlive }), 0);
-  });
-
-  it('a shutdown sweep fails only this process\'s own nodes', () => {
-    const store = getBoardStore(TEST_CWD);
     assert.equal(store.sweepStaleRunning('shutdown', { scope: 'self' }), 1);
-    const byId = Object.fromEntries(store.getSnapshot().nodes.map((node) => [node.id, node]));
-    assert.equal(byId['mine-1'].status, 'error');
-    assert.equal(byId['sibling-1'].status, 'running');
+    let statuses = store.getSnapshot().nodes.map(node => [node.id, node.status, node.error]);
+    assert.deepEqual(statuses, [
+      ['dead', 'error', 'restart'],
+      ['sibling', 'queued', undefined],
+      ['remote', 'queued', undefined],
+      ['mine', 'error', 'shutdown'],
+      ['done', 'done', undefined],
+    ]);
   });
 });
 

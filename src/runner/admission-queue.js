@@ -225,6 +225,46 @@ export async function admitAgent(request, { ledger = getSlotLedger(), evaluate =
 }
 
 /**
+ * @param {string} admissionId
+ * @param {string} taskId
+ * @returns {Promise<void>}
+ */
+export async function releaseUnstarted(admissionId, taskId) {
+  let ledger = getSlotLedger();
+  let released = await ledger.transaction((data, holder) => {
+    let slot = data.slots[admissionId];
+    let waiter = data.waiters[admissionId];
+    if (slot?.status === 'reserved' && slot.taskId === taskId
+      && slot.generation === holder.generation) {
+      delete data.slots[admissionId];
+    } else if (waiter?.taskId === taskId && (!waiter.durable
+      || (waiter.ownerPid === holder.pid && waiter.ownerHost === holder.host))) {
+      delete data.waiters[admissionId];
+    } else {
+      return false;
+    }
+    removeWaiterSpec(admissionId, { ledger });
+    return true;
+  });
+  if (released) admissionEvents.emit('released', admissionId);
+}
+
+/**
+ * @param {string} admissionId
+ * @param {string} taskId
+ * @param {() => void} register
+ * @returns {Promise<void>}
+ */
+export async function registerAdmission(admissionId, taskId, register) {
+  try {
+    register();
+  } catch (error) {
+    await releaseUnstarted(admissionId, taskId);
+    throw error;
+  }
+}
+
+/**
  * Release an admitted slot and wake in-process waiters.
  * @param {string} admissionId
  * @param {{ledger?: import('./slot-ledger.js').SlotLedger}} [options]

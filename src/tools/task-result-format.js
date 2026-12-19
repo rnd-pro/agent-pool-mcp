@@ -4,7 +4,7 @@
  * @module agent-pool/tools/task-result-format
  */
 
-import { getSystemLoad } from '../runner/process-manager.js';
+import { getSystemLoad, isRateLimitDiagnostic, parseRetryDelayMs } from '../runner/process-manager.js';
 import { readTaskResult } from '../runner/result-store.js';
 import { preview, taskStore } from './task-store.js';
 import { privateSessionField } from './session-fields.js';
@@ -158,37 +158,16 @@ function formatRunningTaskResult(entry) {
     }
   }
 
-  // Stderr diagnostics — parse rate limits, extract actionable info
   let stderrInfo = '';
   if (entry.stderr) {
-    const raw = entry.stderr;
-
-    // Count rate limit occurrences
-    const rateLimitCount = (raw.match(/429|Too Many Requests|RESOURCE[_ ]EXHAUSTED/gi) || []).length;
-
-    // Forward-compatible: extract retry delay if present in stderr.
-    // Currently Google SDK does NOT include retryDelayMs in console.error output,
-    // but if Antigravity CLI or SDK adds it in the future, this parser will pick it up.
-    // Supported formats:
-    // retryDelay: '42s'  (Google API RetryInfo)
-    // retryDelayMs: 42000  (Antigravity CLI error object)
-    // Retry-After: 30  (HTTP header)
-    let retrySeconds = null;
-    const msMatch = raw.match(/retryDelayMs[:"'\s]*(\d+)/i);
-    const secMatch = raw.match(/retryDelay[:"'\s]*'?(\d+)s'?/i);
-    const headerMatch = raw.match(/Retry-After[:"'\s]*(\d+)/i);
-    if (msMatch) retrySeconds = Math.ceil(parseInt(msMatch[1]) / 1000);
-    else if (secMatch) retrySeconds = parseInt(secMatch[1]);
-    else if (headerMatch) retrySeconds = parseInt(headerMatch[1]);
-
+    let raw = entry.stderr;
+    let rateLimitCount = raw.split('\n').filter(isRateLimitDiagnostic).length;
     if (rateLimitCount > 0) {
-      const parts = [`⚡ Rate limited (429 × ${rateLimitCount})`];
-      if (retrySeconds) {
-        const resetAt = new Date(Date.now() + retrySeconds * 1000);
-        const resetTime = resetAt.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
-        parts.push(`resets ~${resetTime} (${retrySeconds}s)`);
+      let delay = parseRetryDelayMs(raw);
+      stderrInfo = `\n⚡ Rate limited (×${rateLimitCount})`;
+      if (delay > 0 && Number.isFinite(delay)) {
+        stderrInfo += ` — reported retry delay ${Math.ceil(delay / 1000)}s`;
       }
-      stderrInfo = `\n${parts.join(' — ')}`;
     } else {
       // Show other errors (non-rate-limit)
       const lines = raw.trim().split('\n')

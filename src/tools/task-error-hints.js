@@ -4,7 +4,7 @@
  * @module agent-pool/tools/task-error-hints
  */
 
-// ─── Error classification for retry hints ───────────────────
+import { isRateLimitDiagnostic } from '../runner/process-manager.js';
 
 /**
  * Classify error text and return a retry hint for the calling agent.
@@ -18,9 +18,8 @@ export function classifyError(errorText, provider = null) {
   if (lower.includes('bootstrap stalled') || lower.includes('no substantive jsonl event')) {
     return '🔄 **Bootstrap stalled.** Retry the task; if it repeats, inspect Codex CLI auth, stale session state, and the runner stderr.';
   }
-  if (lower.includes('429') || lower.includes('too many requests') || lower.includes('rate limit') ||
-      lower.includes('quota') || lower.includes('resource_exhausted') || lower.includes('resource exhausted')) {
-    return '🔄 **Rate limited.** Wait 30-60 seconds, then retry the same task with `delegate_task`.';
+  if (isRateLimitDiagnostic(errorText)) {
+    return '🔄 **Rate limited.** Check the provider reset time and task status before retrying.';
   }
   if (lower.includes('network') || lower.includes('econnrefused') || lower.includes('econnreset') || lower.includes('etimedout') || lower.includes('fetch failed') || lower.includes('socket hang up')) {
     return '🔄 **Network error.** Check connectivity and retry the task. This is usually transient.';

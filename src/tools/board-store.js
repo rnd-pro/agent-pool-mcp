@@ -1,171 +1,158 @@
-import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import os from 'node:os';
-import { dirname } from 'node:path';
+import { createSafeJsonFile } from '../isolation/safe-json-file.js';
+import { CorruptStateError } from '../isolation/state-file.js';
 import { getProjectStatePath } from '../runtime/paths.js';
 
-/**
- * BoardStore - persists delegation board state (tasks/relationships) in local portal project state.
- * Nodes (Tasks): { id, parentId?, agentSlug, description, status, createdAt, startedAt?, completedAt?, cost?, tokens? }
- * Edges (Delegation): { id, from, to }
- */
-export class BoardStore {
-  constructor(workdir) {
-    if (!workdir) throw new Error('BoardStore requires workdir');
-    this.workdir = workdir;
-    this.file = getProjectStatePath(workdir, 'board-state.json');
-    this.state = { nodes: [], edges: [] };
-    this.initialized = false;
+const OWNER = { pid: process.pid, host: os.hostname(), generation: randomUUID() };
+const emptyBoard = () => ({ nodes: [], edges: [] });
+
+const checkBoard = (board, file) => {
+  if (!Array.isArray(board?.nodes) || !board.nodes.every(node => node?.id)
+    || !Array.isArray(board.edges) || !board.edges.every(edge => edge?.from && edge.to)) {
+    throw new CorruptStateError(file, 'delegation board', 'invalid nodes or edges');
   }
+  return board;
+};
 
-  load() {
-    try {
-      const buf = fs.readFileSync(this.file, 'utf8');
-      const j = JSON.parse(buf);
-      if (j && typeof j === 'object') {
-        this.state = {
-          nodes: Array.isArray(j.nodes) ? j.nodes : [],
-          edges: Array.isArray(j.edges) ? j.edges : [],
-        };
-      }
-    } catch (e) {
-      this.state = { nodes: [], edges: [] };
-      this._saveSafe();
-    }
-    this.initialized = true;
-  }
+const addEdge = (board, edge) => {
+  if (!edge?.from || !edge.to) return;
+  let id = String(edge.id || `${edge.from}-${edge.to}`);
+  if (board.edges.some(item => String(item.id) === id)) return;
+  board.edges.push({ id, from: String(edge.from), to: String(edge.to) });
+};
 
-  _saveSafe() {
-    try {
-      fs.mkdirSync(dirname(this.file), { recursive: true });
-      fs.writeFileSync(this.file, JSON.stringify(this.state, null, 2), 'utf8');
-    } catch (e) {
-      console.error('[BoardStore] Failed to save state:', e.message);
-    }
-  }
-
-  getSnapshot() {
-    return { nodes: [...this.state.nodes], edges: [...this.state.edges] };
-  }
-
-  addNode(node) {
-    if (!this.initialized) this.load();
-    if (!node || !node.id) return;
-    const id = String(node.id);
-    
-    // Check if exists
-    const existing = this.state.nodes.find(n => String(n.id) === id);
-    if (existing) return;
-
-    const newNode = {
-      id,
-      parentId: node.parentId,
-      chatId: node.chatId,
-      agentSlug: node.agentSlug || 'unknown',
-      icon: node.icon || 'smart_toy',
-      color: node.color || '#666',
-      description: node.description || '',
-      status: node.status || 'queued',
-      createdAt: node.createdAt || new Date().toISOString(),
-      startedAt: node.startedAt,
-      completedAt: node.completedAt,
-      cost: node.cost || 0,
-      tokens: node.tokens || 0,
-      // The process that runs the task: a sweep only fails nodes whose owner is this process or is gone.
-      owner: node.owner || { pid: process.pid, host: os.hostname() },
-    };
-    
-    this.state.nodes.push(newNode);
-
-    // If a parent is provided, automatically add an edge
-    if (node.parentId) {
-      this.addEdge({ from: node.parentId, to: id });
-    } else {
-      this._saveSafe();
-    }
-  }
-
-  updateNodeStatus(id, updates) {
-    if (!this.initialized) this.load();
-    const nodeId = String(id);
-    const node = this.state.nodes.find(n => String(n.id) === nodeId);
-    if (!node) return;
-
-    if (updates.status) node.status = updates.status;
-    if (updates.startedAt) node.startedAt = updates.startedAt;
-    if (updates.completedAt) node.completedAt = updates.completedAt;
-    if (typeof updates.cost === 'number') node.cost = updates.cost;
-    if (typeof updates.tokens === 'number') node.tokens = updates.tokens;
-
-    this._saveSafe();
-  }
-
-  addEdge(edge) {
-    if (!this.initialized) this.load();
-    if (!edge || !edge.from || !edge.to) return;
-    const id = String(edge.id || `${edge.from}-${edge.to}`);
-    if (this.state.edges.find(e => String(e.id) === id)) return;
-    
-    this.state.edges.push({ id, from: String(edge.from), to: String(edge.to) });
-    this._saveSafe();
-  }
-
-  clear() {
-    this.state = { nodes: [], edges: [] };
-    this._saveSafe();
-  }
-
-  // A running/queued node cannot outlive the process that runs it. `scope`:
-  //   'dead' (startup): nodes whose owner process on this host is gone, and
-  //          legacy nodes without an owner;
-  //   'self' (shutdown): only nodes this process owns.
-  // A sibling Pool process in the same project keeps its live nodes.
-  // Swept nodes get the board's failure status, 'error'.
-  sweepStaleRunning(reason = 'stale running task after server restart', { scope = 'dead', isAlive = pidAlive } = {}) {
-    this.load();
-    const now = new Date().toISOString();
-    const host = os.hostname();
-    let changed = 0;
-    for (const node of this.state.nodes) {
-      if (node.status !== 'running' && node.status !== 'queued') continue;
-      const owner = node.owner;
-      const stale = scope === 'self'
-        ? owner?.pid === process.pid && owner?.host === host
-        : !owner || (owner.host === host && owner.pid !== process.pid && !isAlive(owner.pid));
-      if (!stale) continue;
-      node.status = 'error';
-      node.completedAt = now;
-      node.error = reason;
-      changed += 1;
-    }
-    if (changed > 0) this._saveSafe();
-    return changed;
-  }
-}
-
-function pidAlive(pid) {
+const pidAlive = pid => {
   try {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return error.code === 'EPERM';
+    return error.code !== 'ESRCH';
+  }
+};
+
+const shouldRecover = (owner, scope, isAlive) => {
+  if (owner?.host !== OWNER.host || !Number.isInteger(owner.pid) || owner.pid < 1) return false;
+  if (scope === 'self') {
+    return owner.pid === OWNER.pid && owner.generation === OWNER.generation;
+  }
+  return scope === 'dead' && owner.pid !== OWNER.pid && isAlive(owner.pid) === false;
+};
+
+export class BoardStore {
+  #storage;
+
+  constructor(workdir) {
+    if (!workdir) throw new Error('Supply the project directory when opening a delegation board.');
+    this.#storage = createSafeJsonFile({
+      file: getProjectStatePath(workdir, 'board-state.json'),
+    });
+  }
+
+  #update(mutate) {
+    return this.#storage.update(board => mutate(checkBoard(board, this.#storage.file)), {
+      fallback: emptyBoard,
+    });
+  }
+
+  getSnapshot() {
+    let { exists, value } = this.#storage.read();
+    return exists ? checkBoard(value, this.#storage.file) : emptyBoard();
+  }
+
+  addNode(node) {
+    if (!node?.id) return;
+    let id = String(node.id);
+    this.#update(board => {
+      if (board.nodes.some(item => String(item.id) === id)) return;
+      board.nodes.push({
+        id,
+        parentId: node.parentId,
+        chatId: node.chatId,
+        agentSlug: node.agentSlug || 'unknown',
+        icon: node.icon || 'smart_toy',
+        color: node.color || '#666',
+        description: node.description || '',
+        status: node.status || 'queued',
+        createdAt: node.createdAt || new Date().toISOString(),
+        startedAt: node.startedAt,
+        completedAt: node.completedAt,
+        cost: node.cost || 0,
+        tokens: node.tokens || 0,
+        owner: node.owner ?? OWNER,
+      });
+      if (node.parentId) addEdge(board, { from: node.parentId, to: id });
+    });
+  }
+
+  updateNodeStatus(id, updates) {
+    this.#update(board => {
+      let node = board.nodes.find(item => String(item.id) === String(id));
+      if (!node) return;
+      if (updates.status) node.status = updates.status;
+      if (updates.startedAt) node.startedAt = updates.startedAt;
+      if (updates.completedAt) node.completedAt = updates.completedAt;
+      if (typeof updates.cost === 'number') node.cost = updates.cost;
+      if (typeof updates.tokens === 'number') node.tokens = updates.tokens;
+    });
+  }
+
+  addEdge(edge) {
+    this.#update(board => addEdge(board, edge));
+  }
+
+  clear() {
+    this.#update(board => Object.assign(board, emptyBoard()));
+  }
+
+  sweepStaleRunning(reason = 'stale running task after server restart', options = {}) {
+    if (!this.#storage.read().exists) return 0;
+    let { scope = 'dead', isAlive = pidAlive } = options;
+    return this.#update(board => {
+      let now = new Date().toISOString();
+      let changed = 0;
+      for (let node of board.nodes) {
+        if (node.status !== 'running' && node.status !== 'queued') continue;
+        if (!shouldRecover(node.owner, scope, isAlive)) continue;
+        node.status = 'error';
+        node.completedAt = now;
+        node.error = reason;
+        changed++;
+      }
+      return changed;
+    });
   }
 }
 
-// Per-workspace store cache
 /** @type {Map<string, BoardStore>} */
-const storeCache = new Map();
+const stores = new Map();
 
-export function getBoardStore(cwd) {
-  if (!storeCache.has(cwd)) {
+/**
+ * @param {string} [cwd]
+ * @returns {BoardStore}
+ */
+export function getBoardStore(cwd = process.cwd()) {
+  let file = getProjectStatePath(cwd, 'board-state.json');
+  if (!stores.has(file)) {
     let store = new BoardStore(cwd);
-    storeCache.set(cwd, store);
-    store.load();
+    store.sweepStaleRunning();
+    stores.set(file, store);
   }
-  return storeCache.get(cwd);
+  return stores.get(file);
 }
 
-/** Sweep stale running/queued nodes for a workspace (idempotent); see BoardStore#sweepStaleRunning. */
-export function sweepStaleRunning(cwd = process.cwd(), reason, options) {
-  const store = getBoardStore(cwd);
-  return store.sweepStaleRunning(reason, options);
+/**
+ * @param {string} reason
+ * @returns {void}
+ */
+export function sweepOwnedBoards(reason) {
+  let errors = [];
+  for (let store of stores.values()) {
+    try {
+      store.sweepStaleRunning(reason, { scope: 'self' });
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length) throw new AggregateError(errors, 'Review the affected delegation boards.');
 }

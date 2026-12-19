@@ -6,7 +6,6 @@
  */
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
   ListToolsRequestSchema,
   CallToolRequestSchema,
@@ -34,11 +33,14 @@ import { describeRunLimit } from './runner/timeout-manager.js';
 import { unguardedWorkerRefusal } from './runner/worker-guard.js';
 import { getSlotLedger } from './runner/slot-ledger.js';
 import { getTaskSecretStore } from './runner/task-secret-store.js';
-import { createTask, completeTask, failTask, formatTaskResult, getActiveTasks, getTask, listTaskState, cancelTask, finishTask, setNotifyCallback, pushTaskEvent, countStartedTasks } from './tools/results.js';
+import { createTask, completeTask, failTask, formatTaskResult, getActiveTasks, getTask, listTaskState, cancelTask, finishTask, setNotifyCallback, pushTaskEvent } from './tools/results.js';
 import { releaseSuspend, requestSuspend, runControlFile } from './runner/run-controls.js';
 import { requestWake } from './runner/run-wakes.js';
 import { admissionRefusalResult } from './runner/host-admission.js';
-import { admitAgent, adoptOrphanWaiters, admissionQueueSnapshot, releaseAgent, removeWaiterSpec, withdrawWaiter, writeWaiterSpec } from './runner/admission-queue.js';
+import {
+  admitAgent, adoptOrphanWaiters, admissionQueueSnapshot, registerAdmission, releaseUnstarted,
+  removeWaiterSpec, writeWaiterSpec,
+} from './runner/admission-queue.js';
 import { startWhenAdmitted } from './tools/task-admission.js';
 import { listSkills, getSkillContent, createSkill, deleteSkill, provisionSkill } from './tools/skills.js';
 import { consultPeer } from './tools/consult.js';
@@ -148,7 +150,7 @@ function checkAntigravity() {
   try {
     execFileSync('which', ['agy'], { encoding: 'utf-8', timeout: 2000 });
     antigravityAvailable = true;
-  } catch (e) {
+  } catch {
     antigravityAvailable = false;
   }
   return antigravityAvailable;
@@ -159,7 +161,7 @@ function checkOpencode() {
   try {
     execFileSync('which', ['opencode'], { encoding: 'utf-8', timeout: 2000 });
     opencodeAvailable = true;
-  } catch (e) {
+  } catch {
     opencodeAvailable = false;
   }
   return opencodeAvailable;
@@ -170,7 +172,7 @@ function checkCodex() {
   try {
     execFileSync('which', ['codex'], { encoding: 'utf-8', timeout: 2000 });
     codexAvailable = true;
-  } catch (e) {
+  } catch {
     codexAvailable = false;
   }
   return codexAvailable;
@@ -181,7 +183,7 @@ function checkClaude() {
   try {
     execFileSync('which', ['claude'], { encoding: 'utf-8', timeout: 2000 });
     claudeAvailable = true;
-  } catch (e) {
+  } catch {
     claudeAvailable = false;
   }
   return claudeAvailable;
@@ -194,7 +196,7 @@ function checkKimi() {
   try {
     execFileSync('which', ['kimi'], { encoding: 'utf-8', timeout: 2000 });
     kimiAvailable = true;
-  } catch (e) {
+  } catch {
     kimiAvailable = false;
   }
   return kimiAvailable;
@@ -236,7 +238,7 @@ function discoverModels() {
           return;
         }
       }
-    } catch (e) { /* config may not exist yet — continue to CLI discovery */ }
+    } catch { /* config may not exist yet — continue to CLI discovery */ }
 
     // 2. Fallback: discover from OpenCode CLI
     if (!checkOpencode()) {
@@ -1207,9 +1209,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       .find(profile => isUnknownOpenCodeModel(profile.provider, profile.model, knownIds));
 
     if (unknownProfile) {
-      // Not started: give the slot back or leave the queue.
-      await releaseAgent(ledgerAdmissionId);
-      await withdrawWaiter(ledgerAdmissionId);
+      await releaseUnstarted(ledgerAdmissionId, taskId);
       const sample = knownIds.slice(0, 15).join('\n  - ');
       const suffix = knownIds.length > 15 ? `\n  ... and ${knownIds.length - 15} more` : '';
       console.error(`[agent-pool] Unknown OpenCode model "${unknownProfile.model}", refusing default fallback`);
@@ -1234,20 +1234,6 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   // The task's scope as the Portal resolved it at intake: the hub, the run guard and a consultation of this
   // task use this one object (agent-access.js).
   const accessScope = taskScopeOf(args.access_scope);
-  let taskSecret = null;
-  try {
-    taskSecret = getTaskSecretStore().mint({
-      taskId,
-      admissionId: ledgerAdmissionId,
-      serverAssignedSlug,
-      scope: accessScope,
-    }).secret;
-  } catch {
-    // Secret store unavailable — the connection stays unverified, which the
-    // portal treats as least-privilege. Never fail the spawn over this.
-    taskSecret = null;
-  }
-
   // Inside a Claude Code run the same policy governs its native sub-agents and, on an orchestrate-only
   // stage, its tools (src/runner/claude-run-guard.js). The decision is recorded with the route.
   const runGuard = claudeRunGuard({
@@ -1287,7 +1273,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     prompt,
     fallbackPrompt,
     cwd,
-    taskSecret,
+    taskSecret: null,
     teamInstructions: isNonEmptyString(args.team_instructions) ? args.team_instructions : null,
     runContext: isNonEmptyString(args.run_context) ? args.run_context : null,
     stage: primaryRoute.routing.stage,
@@ -1317,7 +1303,10 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
 
   const hasRuntimeFallback = routedProfiles.length > 1;
   let providerError = providerRequirementError(provider);
-  if (providerError && !hasRuntimeFallback) return providerError;
+  if (providerError && !hasRuntimeFallback) {
+    await releaseUnstarted(ledgerAdmissionId, taskId);
+    return providerError;
+  }
 
   const executionConfig = {
     resourceGroup: resourceGroupName,
@@ -1331,30 +1320,44 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     contextMode,
   };
 
-  createTask(taskId, args.prompt, args.on_wait_hint, resolvedMode, cwd,
-    agentDef?.slug ?? args.agent_slug ?? 'unknown',
-    args.parent_chat_id, args.chat_id,
-    agentDef?.icon, agentDef?.color,
-    resourceGroupName,
-    {
-      provider,
-      model: taskOpts.model ?? null,
-      routing: routingRecord,
-      accessScope,
-      reasoningEffort: standing ? effort.effort : taskOpts.reasoningEffort ?? null,
-      serviceTier: taskOpts.serviceTier ?? null,
-      runner: args.runner ?? null,
-      skill: args.skill ?? null,
-      contextMode,
-      files: fileHints,
-      sessionId: args.session_id ?? null,
+  await registerAdmission(ledgerAdmissionId, taskId, () => {
+    createTask(taskId, args.prompt, args.on_wait_hint, resolvedMode, cwd,
+      agentDef?.slug ?? args.agent_slug ?? 'unknown',
+      args.parent_chat_id, args.chat_id,
+      agentDef?.icon, agentDef?.color,
+      resourceGroupName,
+      {
+        provider,
+        model: taskOpts.model ?? null,
+        routing: routingRecord,
+        accessScope,
+        reasoningEffort: standing ? effort.effort : taskOpts.reasoningEffort ?? null,
+        serviceTier: taskOpts.serviceTier ?? null,
+        runner: args.runner ?? null,
+        skill: args.skill ?? null,
+        contextMode,
+        files: fileHints,
+        sessionId: args.session_id ?? null,
+        admissionId: ledgerAdmissionId,
+        promptSha256: sha256(prompt),
+        promptBytes: Buffer.byteLength(prompt, 'utf8'),
+        modelSha256: sha256(taskOpts.model ?? ''),
+        resourceConfigSha256: sha256(stableJson(executionConfig)),
+      },
+    );
+  });
+
+  try {
+    taskOpts.taskSecret = getTaskSecretStore().mint({
+      taskId,
       admissionId: ledgerAdmissionId,
-      promptSha256: sha256(prompt),
-      promptBytes: Buffer.byteLength(prompt, 'utf8'),
-      modelSha256: sha256(taskOpts.model ?? ''),
-      resourceConfigSha256: sha256(stableJson(executionConfig)),
-    }
-  );
+      serverAssignedSlug,
+      scope: accessScope,
+    }).secret;
+  } catch {
+    console.error('[agent-pool] Task identity unavailable. Check the secret store permissions.');
+    taskOpts.taskSecret = null;
+  }
 
   async function runWithProfileFallback() {
     let lastResult = null;
@@ -1430,7 +1433,11 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       // A failed attempt that reports a rate limit opens a cooldown for its provider only.
       if (!cooling.active) recordRateLimitFromResult(result, profile.provider);
       lastResult = result;
-      if (!isFailedRunResult(result) || index >= routedProfiles.length - 1) {
+      let task = getTask(taskId);
+      let unsafeRetry = task?.status !== 'running' || (taskOpts.sessionId && task.pid)
+        || result?.stopped || result?.suspended || result?.response
+        || result?.toolCalls?.length || result?.toolResults?.length;
+      if (unsafeRetry || !isFailedRunResult(result) || index >= routedProfiles.length - 1) {
         return result;
       }
 
@@ -1553,7 +1560,7 @@ async function handleListSessions(args) {
  */
 function handleListSkills(args) {
   const skills = listSkills(args.cwd ?? defaultCwd, { files: args.files || [] });
-  if (args.json) { return { content: [{ type: "text", text: JSON.stringify(skills) }] }; }
+  if (args.json) { return { content: [{ type: 'text', text: JSON.stringify(skills) }] }; }
   
   if (skills.length === 0) {
     return { content: [{ type: 'text', text: 'No skills found. Use create_skill to create one.' }] };
@@ -1613,10 +1620,9 @@ function handleDeleteSkill(args) {
 }
 
 /**
- * @param {object} args
  * @returns {object}
  */
-function handleInstallSkill(args) {
+function handleInstallSkill() {
   // Install from Open Memory will be handled by the portal API in the future.
   // For now, this tool is a no-op since there are no external tiers.
   return {
@@ -1824,7 +1830,7 @@ function handleListPipelines(args) {
   const cwd = args.cwd ?? defaultCwd;
   const pipelines = listPipelines(cwd);
   const runs = listRuns(cwd);
-  if (args.json) { return { content: [{ type: "text", text: JSON.stringify(pipelines) }] }; }
+  if (args.json) { return { content: [{ type: 'text', text: JSON.stringify(pipelines) }] }; }
   
   const parts = [];
 
@@ -2159,7 +2165,7 @@ function handleCreateGroup(args) {
 function handleListGroups(args) {
   const cwd = args.cwd ?? defaultCwd;
   const groups = listGroups(cwd);
-  if (args.json) { return { content: [{ type: "text", text: JSON.stringify(groups) }] }; }
+  if (args.json) { return { content: [{ type: 'text', text: JSON.stringify(groups) }] }; }
 
   if (groups.length === 0) {
     return { content: [{ type: 'text', text: 'No groups defined. Use `create_group` to create one.' }] };

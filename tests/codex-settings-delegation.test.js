@@ -97,6 +97,10 @@ if (!args.includes('exec')) {
 }
 fs.appendFileSync(process.env.CODEX_SETTINGS_ARGS_FILE, JSON.stringify(args) + '\\n');
 if (args.includes('first-model')) {
+  if (args.includes('resume')) {
+    let item = { type: 'command_execution', status: 'completed', command: 'pwd', exit_code: 0 };
+    console.log(JSON.stringify({ type: 'item.completed', item }));
+  }
   process.stderr.write('first model failed\\n');
   process.exit(2);
 }
@@ -119,6 +123,7 @@ for (const event of [
         HOME: path.join(tempDir, 'home'),
         AGENT_PORTAL_CONFIG_DIR: path.join(tempDir, 'portal-home'),
         AGENT_POOL_DEPTH: '0',
+        AGENT_POOL_ADMISSION: 'off',
         CODEX_SETTINGS_ARGS_FILE: argsFile,
       },
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -186,14 +191,14 @@ for (const event of [
       await waitForTask(server, taskIds(fallback)[0], 170);
 
       let unsupported = await sendRequest(server, 'tools/call', {
-          name: 'delegate_task',
-          arguments: {
-            provider: 'antigravity',
-            prompt: 'unsupported setting',
-            cwd: workspace,
-            reasoningEffort: 'high',
-          },
-        }, 230);
+        name: 'delegate_task',
+        arguments: {
+          provider: 'antigravity',
+          prompt: 'unsupported setting',
+          cwd: workspace,
+          reasoningEffort: 'high',
+        },
+      }, 230);
       assert.equal(unsupported.isError, true);
       assert.match(unsupported.content?.[0]?.text || '', /reasoningEffort is only supported by Codex and Claude/);
 
@@ -249,6 +254,21 @@ for (const event of [
       }
       assert.equal(calls[2].includes('first-model'), true);
       assert.equal(calls[3].includes('second-model'), true);
+
+      let resumed = await sendRequest(server, 'tools/call', {
+        name: 'delegate_task',
+        arguments: {
+          resource_group: 'fallback-group',
+          prompt: 'finish existing work',
+          session_id: 'old',
+          cwd: workspace,
+        },
+      }, 240);
+      let failed = await waitForTask(server, taskIds(resumed)[0], 250);
+      assert.match(failed.content[0].text, /first model failed/);
+      let attempts = fs.readFileSync(argsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      assert.equal(attempts.length, 5);
+      assert.ok(attempts.at(-1).includes('old'));
     } finally {
       await stopServer(server);
       fs.rmSync(tempDir, { recursive: true, force: true });
