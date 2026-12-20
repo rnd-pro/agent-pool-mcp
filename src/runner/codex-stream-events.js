@@ -8,6 +8,7 @@ import { privateSessionField } from '../tools/session-fields.js';
 const CATALOG_UNAUTHORIZED = /^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+codex_models_manager::manager:\s+failed to refresh available models: unexpected status 401 Unauthorized(?:[:,\s]|$)/;
 const CATALOG_NOTICE = 'Codex model catalog refresh returned 401. Check Codex sign-in if this persists.';
 const GUARD_NOTICE = 'The run guard blocked a tool request before execution. Check the task permissions.';
+const PATCH_NOTICE = 'A patch did not match the file. Codex subsequently completed the turn.';
 
 // Older JSONL items can lack an id. Use their position in this run in both representations.
 function toolRecord(item, index) {
@@ -89,10 +90,12 @@ export function codexSnapshot(events, startedAt, sessionId, exit) {
   };
 }
 
-// The router echoes the entire denied command, including newlines. Collapse only the
-// exact echo recorded by the hook in this invocation. Never guess where a command ends.
-function foldGuardEchoes(stderr, records, startedAt) {
-  if (!stderr.includes('blocked by PreToolUse hook')) return stderr;
+// The router echoes tool diagnostics across lines. Collapse only the exact output recorded in this run.
+function foldToolEchoes(stderr, records, startedAt, warnings) {
+  if (!stderr.includes('blocked by PreToolUse hook')
+    && !stderr.includes('apply_patch verification failed:')) {
+    return stderr;
+  }
   for (let { type, timestamp, payload } of records) {
     if (type !== 'response_item' || !(Date.parse(timestamp) >= startedAt)) continue;
     if (payload?.type !== 'custom_tool_call_output' && payload?.type !== 'function_call_output') continue;
@@ -100,12 +103,18 @@ function foldGuardEchoes(stderr, records, startedAt) {
     for (let part of Array.isArray(output) ? output : [output]) {
       let text = typeof part === 'string' ? part : part?.text;
       if (typeof text !== 'string') continue;
-      let denial = text.replace(/^Script error:\n/, '');
-      if (!isGuardEcho(denial)) continue;
-      let index = guardEchoIndex(stderr, denial);
+      let diagnostic = text.replace(/^Script error:\n/, '');
+      let patch = payload.type === 'custom_tool_call_output' && text.startsWith('Script error:\n')
+        && /^apply_patch verification failed: Failed to find expected lines in [^\n]+\n[^\n]/
+          .test(diagnostic);
+      if (!patch && !isGuardEcho(diagnostic)) continue;
+      let index = toolEchoIndex(stderr, diagnostic);
       if (index < 0) continue;
-      stderr = stderr.slice(0, index) + 'error=Command blocked by PreToolUse hook: [agent-pool run guard]'
-        + stderr.slice(index + ('error=' + denial).length);
+      let replacement = patch ? 'error=apply_patch verification failed: recovered tool diagnostic'
+        : 'error=Command blocked by PreToolUse hook: [agent-pool run guard]';
+      if (patch) warnings.add(PATCH_NOTICE);
+      stderr = stderr.slice(0, index) + replacement
+        + stderr.slice(index + ('error=' + diagnostic).length);
     }
   }
   return stderr;
@@ -119,8 +128,8 @@ function isGuardEcho(denial) {
   return command || tool;
 }
 
-function guardEchoIndex(stderr, denial) {
-  let echo = 'error=' + denial;
+function toolEchoIndex(stderr, diagnostic) {
+  let echo = 'error=' + diagnostic;
   let index = stderr.indexOf(echo);
   if (index < 0) return -1;
   let prefix = stderr.slice(stderr.lastIndexOf('\n', index) + 1, index);
@@ -139,7 +148,6 @@ function guardEchoIndex(stderr, denial) {
  * @returns {{errors: string[], warnings?: string[]}}
  */
 export function codexTurnDiagnostics(events, stderrData, code, records = [], startedAt = Infinity) {
-  let recoveredStderr = foldGuardEchoes(stderrData, records, startedAt);
   let errors = extractErrors(events);
   let completed = hasCompletedFinalTurn(events);
   if (code === 0 && !completed && !errors.length) {
@@ -147,6 +155,7 @@ export function codexTurnDiagnostics(events, stderrData, code, records = [], sta
   }
   if (code === 0 && completed && !errors.length) {
     let warnings = new Set();
+    let recoveredStderr = foldToolEchoes(stderrData, records, startedAt, warnings);
     if (isRecoveredStderr(recoveredStderr, warnings)) {
       return warnings.size ? { errors, warnings: [...warnings] } : { errors };
     }

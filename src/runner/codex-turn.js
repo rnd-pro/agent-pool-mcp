@@ -7,6 +7,7 @@ import { PORTAL_EXECUTION_MODE_PREAMBLE } from './team-instructions.js';
 
 const MEMORY_BLOCK = /^\[TEAM MEMORY [^\n]+\]\n[\s\S]*?^\[\/TEAM MEMORY\]$/gm;
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TURN_RECORD = /task_started|token_usage_record|token_count|compacted|AGENT PORTAL EXECUTION MODE/;
 
 /**
  * @param {string|null} threadId
@@ -20,7 +21,8 @@ export function readTurnRecords(threadId, home = process.env.CODEX_HOME || join(
   try {
     let records = [];
     for (let line of readFileSync(file, 'utf8').split('\n')) {
-      if (!/task_started|token_usage_record|token_count|compacted|AGENT PORTAL EXECUTION MODE|blocked by PreToolUse hook/.test(line)) continue;
+      if (!TURN_RECORD.test(line) && !line.includes('blocked by PreToolUse hook')
+        && !line.includes('apply_patch verification failed: Failed to find expected lines in ')) continue;
       records.push(JSON.parse(line));
     }
     return records;

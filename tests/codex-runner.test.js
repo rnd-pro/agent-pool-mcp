@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { resetConfig } from '../src/runner/config.js';
-import { codexTurnDiagnostics } from '../src/runner/codex-stream-events.js';
+import { codexSnapshot, codexTurnDiagnostics } from '../src/runner/codex-stream-events.js';
 
 const CATALOG_FAILURE = '2026-12-19T10:51:23.880996Z ERROR codex_models_manager::manager: '
   + 'failed to refresh available models: unexpected status 401 Unauthorized: expired, url: private';
@@ -326,6 +326,92 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     assert.ok(codexTurnDiagnostics(events.slice(0, 1), stderr, 0, [record], start).errors.length);
     let failed = [...events, { type: 'turn.failed' }];
     assert.ok(codexTurnDiagnostics(failed, stderr, 0, [record], start).errors.length);
+  });
+
+  it('recovers only a proven multiline patch echo from split script output', () => {
+    let timestamp = '2026-12-20T11:37:20.616Z';
+    let diagnostic = 'apply_patch verification failed: Failed to find expected lines in src/example.js:\n'
+      + '  let first = 1;\n  let second = 2;\n  let third = 3;';
+    let stderr = timestamp + ' ERROR codex_core::tools::router: error=' + diagnostic + '\n';
+    let output = [
+      { type: 'input_text', text: 'Script failed\nWall time 0.0 seconds\nOutput:\n' },
+      { type: 'input_text', text: 'Script error:\n' + diagnostic },
+    ];
+    let record = {
+      type: 'response_item', timestamp, payload: { type: 'custom_tool_call_output', output },
+    };
+    let events = [
+      { type: 'item.completed', item: { type: 'agent_message', text: 'Done' } },
+      { type: 'turn.completed' },
+    ];
+    let start = Date.parse(timestamp);
+    let result = codexTurnDiagnostics(events, stderr, 0, [record], start);
+    assert.deepEqual(result.errors, []);
+    assert.match(result.warnings[0], /patch did not match/);
+    assert.doesNotMatch(result.warnings.join('\n'), /let first|let second|let third/);
+    assert.equal(output[1].text, 'Script error:\n' + diagnostic);
+
+    let mismatched = { ...record, payload: { ...record.payload, output: [
+      { type: 'input_text', text: 'Script error:\n' + diagnostic.replace('third', 'other') },
+    ] } };
+    for (let [stream, code, records, since] of [
+      [stderr, 0, [], start],
+      [stderr, 0, [record], start + 1],
+      [stderr, 0, [mismatched], start],
+      [stderr + 'Error: transport failed\n', 0, [record], start],
+      [stderr + timestamp + ' ERROR codex_core::tools::router: error=transport failed\n', 0, [record], start],
+      [stderr, 1, [record], start],
+    ]) {
+      assert.ok(codexTurnDiagnostics(events, stream, code, records, since).errors.length);
+    }
+    assert.ok(codexTurnDiagnostics(events.slice(0, 1), stderr, 0, [record], start).errors.length);
+    assert.ok(codexTurnDiagnostics([...events, { type: 'error', message: 'failed' }],
+      stderr, 0, [record], start).errors.length);
+  });
+
+  it('loads the patch echo from the session file for snapshot recovery', () => {
+    let threadId = '12345678-1234-1234-1234-123456789abc';
+    let timestamp = '2026-12-20T11:37:20.616Z';
+    let diagnostic = 'apply_patch verification failed: Failed to find expected lines in src/example.js:\n'
+      + '  let first = 1;\n  let second = 2;\n  let third = 3;';
+    let record = {
+      type: 'response_item', timestamp,
+      payload: { type: 'custom_tool_call_output', output: [
+        { type: 'input_text', text: 'Script failed\nWall time 0.0 seconds\nOutput:\n' },
+        { type: 'input_text', text: 'Script error:\n' + diagnostic },
+      ] },
+    };
+    let dir = path.join(tmpDir, 'sessions', '2026', '12', '20');
+    fs.mkdirSync(dir, { recursive: true });
+    let file = path.join(dir, `rollout-test-${threadId}.jsonl`);
+    let events = [
+      { type: 'thread.started', thread_id: threadId },
+      { type: 'item.completed', item: { type: 'agent_message', text: 'Done' } },
+      { type: 'turn.completed' },
+    ];
+    let stderrData = timestamp + ' ERROR codex_core::tools::router: error=' + diagnostic + '\n';
+    let startedAt = Date.parse(timestamp);
+    let previousHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = tmpDir;
+    try {
+      let snapshot = (stderr = stderrData) =>
+        codexSnapshot(events, startedAt, null, { stderrData: stderr, code: 0 });
+      let write = item => fs.writeFileSync(file, item ? JSON.stringify(item) + '\n' : '');
+      write(record);
+      let result = snapshot();
+      assert.deepEqual(result.errors, []);
+      assert.match(result.warnings[0], /patch did not match/);
+      assert.doesNotMatch(result.warnings.join('\n'), /let first|let second|let third/);
+      assert.ok(snapshot(stderrData.replace('third', 'other')).errors.length);
+      assert.ok(snapshot(stderrData + 'Error: transport failed\n').errors.length);
+      write({ ...record, timestamp: '2026-12-20T11:37:19.616Z' });
+      assert.ok(snapshot().errors.length);
+      write(null);
+      assert.ok(snapshot().errors.length);
+    } finally {
+      if (previousHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previousHome;
+    }
   });
 
   it('recovers a single-line MCP denial after a script output part', () => {
