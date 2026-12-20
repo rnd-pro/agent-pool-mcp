@@ -43,6 +43,45 @@ describe('dispatch guards through the tool surface', () => {
     fs.rmSync(TEST_CWD, { recursive: true, force: true });
   });
 
+  it('returns slots and waiters if the board refuses registration', async t => {
+    let { getProjectStatePath, ensureDirFor } = await import('../src/runtime/paths.js');
+    let { admissionQueueSnapshot } = await import('../src/runner/admission-queue.js');
+    let { countStartedTasks } = await import('../src/tools/results.js');
+    let { recordRateLimit, clearRateLimitCooldown } = await import('../src/runner/process-manager.js');
+    let admission = process.env.AGENT_POOL_ADMISSION;
+    process.env.AGENT_POOL_ADMISSION = 'off';
+    t.after(() => {
+      if (admission === undefined) delete process.env.AGENT_POOL_ADMISSION;
+      else process.env.AGENT_POOL_ADMISSION = admission;
+    });
+    let cwd = path.join(TEST_CWD, 'damaged');
+    fs.mkdirSync(cwd);
+    let file = getProjectStatePath(cwd, 'board-state.json');
+    ensureDirFor(file);
+    let original = '{"nodes":[';
+    fs.writeFileSync(file, original);
+    let before = await admissionQueueSnapshot();
+    let active = countStartedTasks();
+    let refusal = await callTool('delegate_task', {
+      cwd,
+      provider: 'mock',
+      prompt: 'test',
+      admission_id: 'board-registration',
+    });
+    assert.equal(refusal.isError, true);
+    assert.match(refusal.content[0].text, /board-state.json.*does not parse/);
+    assert.deepEqual(await admissionQueueSnapshot(), before);
+
+    recordRateLimit({ provider: 'codex', waitMs: 60_000 });
+    t.after(() => clearRateLimitCooldown('codex'));
+    let peer = await callTool('consult_peer', { cwd, provider: 'codex', context: 'c', proposal: 'p' });
+    assert.equal(peer.isError, true);
+    assert.match(peer.content[0].text, /board-state.json.*does not parse/);
+    assert.deepEqual(await admissionQueueSnapshot(), before);
+    assert.equal(countStartedTasks(), active);
+    assert.equal(fs.readFileSync(file, 'utf8'), original);
+  });
+
   it('rejects an unknown provider in a resource group profile before anything runs', async () => {
     createGroup(TEST_CWD, { name: 'bogus-profiles', provider: 'mock', profiles: [{ provider: 'bogus-provider', model: 'x' }] });
     const response = await callTool('delegate_task', { cwd: TEST_CWD, resource_group: 'bogus-profiles', prompt: 'probe' });
@@ -98,9 +137,9 @@ describe('dispatch guards through the tool surface', () => {
 
   it('keeps a peer consultation waiting for capacity instead of starting or failing it', async () => {
     const { recordRateLimit, clearRateLimitCooldown } = await import('../src/runner/process-manager.js');
-    recordRateLimit({ provider: 'antigravity', waitMs: 60_000 });
+    recordRateLimit({ provider: 'codex', waitMs: 60_000 });
     try {
-      const response = await callTool('consult_peer', { cwd: TEST_CWD, provider: 'antigravity', context: 'c', proposal: 'p' });
+      let response = await callTool('consult_peer', { cwd: TEST_CWD, provider: 'codex', context: 'c', proposal: 'p' });
       assert.notEqual(response.isError, true, response.content[0].text);
       assert.match(response.content[0].text, /Peer consultation accepted[\s\S]*Waiting for capacity/);
       const taskId = response.content[0].text.match(/`([0-9a-f-]{36})`/)[1];

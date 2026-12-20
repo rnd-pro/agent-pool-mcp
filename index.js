@@ -32,44 +32,29 @@ async function startServer() {
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
   const { createServer } = await import('./src/server.js');
 
-  // Register SIGTERM/SIGINT handlers for process cleanup; they also fail this
-  // process's own running board nodes.
-  const { addShutdownHook } = await import('./src/runner/process-manager.js');
-  const boardStore = await import('./src/tools/board-store.js');
-  addShutdownHook((signal) => {
-    boardStore.sweepStaleRunning(process.cwd(), `server shutdown: ${signal}`, { scope: 'self' });
-  });
-
-  // Recover stale running nodes from a previous process before accepting work.
-  try {
-    const { sweepStaleRunning } = await import('./src/tools/board-store.js');
-    const swept = sweepStaleRunning(process.cwd());
-    if (swept > 0) console.error(`[agent-pool] recovered ${swept} stale running task(s)`);
-  } catch (error) {
-    console.error('[agent-pool] stale sweep failed:', error.message);
-  }
+  let { addShutdownHook, killAll } = await import('./src/runner/process-manager.js');
+  let { getBoardStore, sweepOwnedBoards } = await import('./src/tools/board-store.js');
+  let finishBoards = reason => {
+    try {
+      sweepOwnedBoards(`server shutdown: ${reason}`);
+      return true;
+    } catch (error) {
+      console.error('[agent-pool] Failed to close delegation boards:', error);
+      return false;
+    }
+  };
+  addShutdownHook(finishBoards);
+  getBoardStore(process.cwd());
 
   const server = createServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error(`[agent-pool] MCP server v${PACKAGE_JSON.version} started`);
 
-  let shuttingDown = false;
-  async function shutdown(reason) {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    console.error(`[agent-pool] shutting down: ${reason}`);
-    try {
-      const { killAll } = await import('./src/runner/process-manager.js');
-      killAll();
-    } catch {}
-    try {
-      const { sweepStaleRunning } = await import('./src/tools/board-store.js');
-      sweepStaleRunning(process.cwd(), `server shutdown: ${reason}`, { scope: 'self' });
-    } catch {}
-    process.exit(0);
-  }
-
-  process.stdin.on('close', () => { shutdown('stdin closed'); });
-  process.on('SIGHUP', () => { shutdown('SIGHUP'); });
+  let shutdown = reason => {
+    killAll();
+    process.exit(finishBoards(reason) ? 0 : 1);
+  };
+  process.stdin.once('close', () => shutdown('stdin closed'));
+  process.once('SIGHUP', () => shutdown('SIGHUP'));
 }

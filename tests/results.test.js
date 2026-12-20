@@ -44,6 +44,25 @@ describe('task results', () => {
     fs.rmSync(TEST_CWD, { recursive: true, force: true });
   });
 
+  it('keeps admission policy separate from the login reported at settlement', t => {
+    let id = 'usage-login';
+    let routing = { billingPolicy: 'subscription', billing: 'unknown' };
+    let start = () => createTask(id, 'inspect', null, 'plan', TEST_CWD, 'worker',
+      null, null, null, null, null, { routing });
+    let route = () => listAllTasks().find(task => task.id === id).routing;
+    t.after(() => removeTask(id));
+    start();
+    assert.deepEqual(route(), routing);
+    completeTask(id, { stats: { billing: 'subscription' } });
+    assert.deepEqual(route(), { ...routing, billing: 'subscription' });
+    start();
+    failTask(id, 'failed', { stats: { observed: { apiKeySource: 'user' } } });
+    assert.deepEqual(route(), { ...routing, billing: 'api' });
+    start();
+    completeTask(id, { stats: {} });
+    assert.equal(route().billing, 'unknown');
+  });
+
   it('formats active task summaries even when prompt is missing', () => {
     fs.mkdirSync(TEST_CWD, { recursive: true });
     createTask('missing-prompt-task', undefined, null, 'plan', TEST_CWD);
@@ -77,9 +96,9 @@ describe('task results', () => {
       role: 'assistant',
       content: 'reviewing the implementation',
     });
-    pushTaskStderr('running-format-task', '429 Too Many Requests retryDelayMs: 42000');
+    pushTaskStderr('running-format-task', 'src/example.js:429:5\n429 Too Many Requests retryDelayMs: 42000');
 
-    const result = formatTaskResult('running-format-task');
+    let result = formatTaskResult('running-format-task');
 
     assert.match(result.content[0].text, /Task is still running/);
     assert.match(result.content[0].text, /full-access/);
@@ -87,7 +106,7 @@ describe('task results', () => {
     assert.match(result.content[0].text, /Tools \(1\)/);
     assert.match(result.content[0].text, /read_file/);
     assert.match(result.content[0].text, /loaded file contents/);
-    assert.match(result.content[0].text, /Rate limited \(429 × 2\)/);
+    assert.match(result.content[0].text, /Rate limited \(×1\).*42s/);
     assert.match(result.content[0].text, /reviewing the implementation/);
     assert.match(result.content[1].text, /^__EVENTS__:/);
   });
@@ -160,6 +179,21 @@ describe('task results', () => {
     assert.equal(failed.isError, true);
     let record = failed.content.find(item => item.text.startsWith('__RESULT_JSON__:'));
     assert.equal(JSON.parse(record.text.slice('__RESULT_JSON__:'.length)).routeCheck.action, 'stop');
+  });
+
+  it('uses the failed provider for sign-in guidance, including after result reload', t => {
+    let id = 'auth-guidance';
+    t.after(() => removeTask(id));
+    createTask(id, 'inspect', null, 'plan', TEST_CWD);
+    failTask(id, '401 Unauthorized', { exitCode: 1, provider: 'codex' });
+    let text = formatTaskResult(id).content[0].text;
+    assert.match(text, /codex login status/);
+    assert.doesNotMatch(text, /agy/);
+    removeTask(id);
+    assert.equal(formatTaskResult(id).content[0].text, text);
+    createTask(id, 'inspect', null, 'plan', TEST_CWD);
+    failTask(id, '401 Unauthorized', { exitCode: 1, provider: 'antigravity' });
+    assert.match(formatTaskResult(id).content[0].text, /agy/);
   });
 
   it('freezes elapsed time when a task reaches a terminal state', async () => {

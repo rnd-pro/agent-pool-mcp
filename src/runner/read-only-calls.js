@@ -25,10 +25,12 @@ const BOARD_READ_OR_DELEGATE_ACTIONS = new Set([
   'decompose',
 ]);
 const HUB_CALL_TOOL = 'call_tool';
+const PORTAL_SERVERS = new Set(['agent-portal', 'agent_portal_chat']);
 const PLANNING_RECORD_PATCH_KEYS = new Set(['metadata', 'skillSelections', 'skill_selections']);
 const COMMIT_DECISION_ACTIONS = new Set([
   'commit_review',
   'commit_card',
+  'complete_card',
 ]);
 
 /**
@@ -53,7 +55,7 @@ export function isReadOnlyMcpCall(tool, input = {}) {
 
 /**
  * Whether an MCP call only records the orchestrator's planning on the card the run works on: `workflow_board`
- * `update_item` for that card, whose patch holds `metadata.roleChoice` and/or the top-level `skillSelections`
+ * `update_item` for that card, whose patch holds `metadata.roleChoice`, `metadata.modelChoice` and/or the top-level `skillSelections`
  * (`skill_selections` too) and nothing else. The hub's `call_tool` is judged by what it forwards.
  *
  * @param {string} tool
@@ -71,7 +73,7 @@ export function isPlanningRecordCall(tool, input = {}, workItemId = null) {
   if (!patchKeys.includes('metadata')) return true;
   let metadata = patch.metadata && typeof patch.metadata === 'object' ? patch.metadata : {};
   let metadataKeys = Object.keys(metadata);
-  return metadataKeys.length > 0 && metadataKeys.every(key => key === 'roleChoice');
+  return metadataKeys.length > 0 && metadataKeys.every(key => key === 'roleChoice' || key === 'modelChoice');
 }
 
 /**
@@ -106,9 +108,6 @@ export function isOwnCardTransitionCall(tool, input = {}, workItemId = null) {
 }
 
 /**
- * Whether an MCP call is the project orchestrator's commit decision on a card: `workflow_board` `commit_review` or
- * `commit_card` for `cardId`. The caller passes the card only while it waits for its commit decision.
- *
  * @param {string} tool
  * @param {object} [input]
  * @param {string|null} [cardId] the card the commit decision is open on; null when none is open
@@ -118,6 +117,23 @@ export function isCommitDecisionCall(tool, input = {}, cardId = null) {
   let target = mcpCallTarget(tool, input);
   if (target.name !== BOARD_TOOL || !COMMIT_DECISION_ACTIONS.has(String(target.args.action ?? ''))) return false;
   return Boolean(cardId) && target.args.cardId === cardId;
+}
+
+/**
+ * @param {string} tool
+ * @param {object} input
+ * @param {string|null} workItemId
+ * @returns {boolean}
+ */
+export function isOwnStageRequestCall(tool, input, workItemId) {
+  let { server, name, args } = mcpCallTarget(tool, input);
+  let keys = ['action', 'cardId', 'runId', 'stage', 'plan'];
+  if (!PORTAL_SERVERS.has(server) || name !== BOARD_TOOL || Array.isArray(args)) return false;
+  if (Object.keys(args).length !== keys.length) return false;
+  if (!keys.every(key => Object.hasOwn(args, key))) return false;
+  let nonblank = value => typeof value === 'string' && Boolean(value.trim());
+  return nonblank(workItemId) && args.cardId === workItemId && args.action === 'request_stage'
+    && nonblank(args.runId) && nonblank(args.plan) && ['execute', 'audit'].includes(args.stage);
 }
 
 /**

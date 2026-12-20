@@ -73,7 +73,11 @@ import { exactModel, modelTierOf, readModelRouting } from './model-routing.js';
 import { boundedEffort, standingEffort } from './reasoning-effort.js';
 import { isModelDisabled } from './model-restrictions.js';
 import { evaluateHostAdmission } from './host-admission.js';
-import { gitHistoryWrite, isCommitDecisionCall, isOwnCardTransitionCall, isOwnerAnswerCall, isPlanningRecordCall, isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall } from './read-only-calls.js';
+import {
+  BOARD_TOOL, gitHistoryWrite, isCommitDecisionCall, isOwnCardTransitionCall, isOwnStageRequestCall,
+  isOwnerAnswerCall, isPlanningRecordCall, isReadOnlyCheckCommand, isReadOnlyCommand,
+  isReadOnlyMcpCall, mcpCallTarget,
+} from './read-only-calls.js';
 import { claimSubagentSlot, managedChildReason, MANAGED_CHILD_HINT, routeSubagentCall } from './subagent-routing.js';
 import { consultationBuiltInTools, decideConsultationTool } from './consultation-guard.js';
 import { operationGuardRefusal } from '../operations/command-classes.js';
@@ -103,6 +107,7 @@ const EDIT_TOOLS = [
 ];
 
 const MCP_TOOL_MATCHER = 'mcp__.*';
+const PORTAL_BOARD_MATCHER = 'mcp__(?:agent-portal|agent_portal_chat)__(?:workflow_board|call_tool)';
 export const ALL_TOOLS_MATCHER = '*';
 const WORKER_STAGES = ['execute', 'audit'];
 export const SUSPEND_REACHED_SUFFIX = '.reached';
@@ -255,6 +260,8 @@ export function hookMatchers(guard, controlFile = null) {
     ...(guard.orchestrateOnly || guard.readOnly ? [...WRITE_TOOLS, 'Bash', MCP_TOOL_MATCHER] : []),
     ...(guard.access?.enforced ? ['Bash', MCP_TOOL_MATCHER] : []),
     ...(guard.operations ? ['Bash', 'Monitor'] : []),
+    ...(guard.workItemId && !guard.orchestrateOnly && !guard.readOnly && !guard.access?.enforced
+      ? [PORTAL_BOARD_MATCHER] : []),
   ])];
 }
 
@@ -340,6 +347,12 @@ export function decideToolUse(event, guard, { admit = () => evaluateHostAdmissio
   let tool = String(event?.tool_name ?? '');
   let accessRefusal = decideAccess(tool, event?.tool_input, guard);
   if (accessRefusal) return accessRefusal;
+  if (guard.stage !== 'orchestrate' && tool.startsWith('mcp__')) {
+    let target = mcpCallTarget(tool, event?.tool_input);
+    if (target.name === BOARD_TOOL && target.args.action === 'request_stage') {
+      return `${RUN_GUARD_MARK} Only the orchestrate stage may request a stage.`;
+    }
+  }
   if (guard.workerRun && tool === 'Bash' && gitHistoryWrite(event?.tool_input?.command)) return `${RUN_GUARD_MARK} Git history writes (commit, push, merge, rebase, tag) are refused in this run: report the change in your answer, and the project orchestrator commits it through workflow_board commit_card.`;
   if (guard.consultation) {
     return decideReadOnly(tool, event?.tool_input, guard) ?? decideConsultationTool(tool, event?.tool_input, guard.consultation, RUN_GUARD_MARK);
@@ -364,6 +377,7 @@ export function decideToolUse(event, guard, { admit = () => evaluateHostAdmissio
     && !isPlanningRecordCall(tool, event?.tool_input, guard.workItemId)
     && !isOwnerAnswerCall(tool, event?.tool_input, guard.workItemId)
     && !isOwnCardTransitionCall(tool, event?.tool_input, guard.workItemId)
+    && !(guard.stage === 'orchestrate' && isOwnStageRequestCall(tool, event?.tool_input, guard.workItemId))
     && !isCommitDecisionCall(tool, event?.tool_input, guard.commitDecisionCardId)) {
     return `${orchestrateOnly} Only reading MCP tools run here. ${redirect}`;
   }

@@ -59,6 +59,32 @@ describe('host admission', () => {
     assert.equal(decision.load.parallelLimit, 7);
   });
 
+  it('applies manual reductions to new starts and reports the same limit to the admission queue', () => {
+    let decide = (budgetPercent, runningTaskCount) => admission.evaluateHostAdmission({
+      budgetPercent,
+      runningTaskCount,
+      readLoad: () => hostLoad({ runningTaskCount }),
+    });
+    assert.equal(decide(0, 0).reason, 'host_processes');
+    assert.equal(decide(1, 0).admitted, true);
+    assert.equal(decide(10, 1).admitted, false);
+    assert.equal(decide(50, 2).load.parallelLimit, 3);
+    assert.equal(decide(50, 3).admitted, false);
+    assert.equal(decide(100, 3).admitted, true);
+    assert.deepEqual(admission.hostAgentBudget({
+      percent: 10,
+      running: 3,
+      capacity: hostLoad().capacity,
+    }), {
+      percent: 10,
+      mode: 'quiet',
+      running: 3,
+      limit: 1,
+      available: 0,
+      draining: true,
+    });
+  });
+
   it('refuses with a reason and the load snapshot when the CPU or memory is constrained', () => {
     let cpu = admission.evaluateHostAdmission({ readLoad: () => hostLoad({ loadRatio1m: 1.8 }) });
     assert.equal(cpu.admitted, false);

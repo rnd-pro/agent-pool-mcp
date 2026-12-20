@@ -12,6 +12,7 @@
  * - GPU: one share; a measured utilization at gpuBusyPct holds GPU leases;
  * - disk: measured free space minus the reserve and the expected writes of active leases;
  * - exclusive keys (the shared browser): one holder at a time.
+ * The manual share scales both lanes after reserves. A reduction leaves active leases in place.
  * A missing metric falls back to reservation accounting for its dimension and a wait on it says
  * `metric_unknown:<dimension>`; it never blocks for good. A request larger than the whole budget is
  * clamped to it, so it runs alone instead of never.
@@ -26,6 +27,7 @@
  * @module agent-pool/operations/lease-scheduler
  */
 import { isKnown } from './host-signals.js';
+import { hostBudgetMode } from './profiles.js';
 
 /** Lease states that hold resources. */
 export const ACTIVE_STATES = Object.freeze(['granted', 'running', 'cleanup', 'orphaned']);
@@ -62,6 +64,9 @@ const DIMENSION_LABELS = {
   diskMb: 'disk',
 };
 
+/** macOS pressure level of a warning: the system compresses or swaps, but may still have available pages. */
+const PRESSURE_WARNING_LEVEL = 2;
+
 /** Load per CPU from which the light lane holds too (the host is constrained). */
 const CONSTRAINED_LOAD_RATIO = 1.5;
 
@@ -82,7 +87,8 @@ const CONSTRAINED_LOAD_RATIO = 1.5;
 
 /**
  * Why memory is constrained beyond the available-pages figure (pressure level or used swap), or null.
- * The pressure threshold applies to the macOS level signal only.
+ * The pressure threshold applies to the macOS level signal only. Below it the available-pages figure decides;
+ * without that figure the warning level constrains too.
  *
  * @param {HostSignals} signals
  * @param {{pressureHighLevel: number, swapHighRatio: number}} policy
@@ -90,7 +96,10 @@ const CONSTRAINED_LOAD_RATIO = 1.5;
  */
 export function memoryConstraint(signals, policy) {
   let pressure = signals.memory.pressureLevel;
-  if (isKnown(pressure) && pressure.unit === 'level' && pressure.value >= policy.pressureHighLevel) {
+  let threshold = isKnown(signals.memory.availableMb)
+    ? policy.pressureHighLevel
+    : Math.min(policy.pressureHighLevel, PRESSURE_WARNING_LEVEL);
+  if (isKnown(pressure) && pressure.unit === 'level' && pressure.value >= threshold) {
     return `memory pressure level ${pressure.value}`;
   }
   let swap = signals.swap.usedRatio;
@@ -156,33 +165,43 @@ export function computeCapacity(signals, policy, leases, now) {
     if (signals.gpu.utilizationPct.value >= policy.gpuBusyPct) gpuBusy = `GPU ${signals.gpu.utilizationPct.value}% busy`;
   } else unknown.add('gpu');
 
-  let diskFree = Infinity;
-  if (isKnown(signals.disk.freeMb)) diskFree = signals.disk.freeMb.value - policy.reserve.diskMb - (main.diskMb + lane.diskMb);
+  let diskBudget = Infinity;
+  if (isKnown(signals.disk.freeMb)) diskBudget = Math.max(0, signals.disk.freeMb.value - policy.reserve.diskMb);
   else unknown.add('diskMb');
 
+  let share = policy.budgetPercent / 100;
+  let budget = {
+    cpu: mainCpuBudget * share,
+    ramMb: share ? mainRamBudget * share : 0,
+    gpu: share,
+    diskMb: share ? diskBudget * share : 0,
+  };
+  let headroom = {
+    cpu: mainCpuBudget - externalCpu,
+    ramMb: measuredRam,
+    diskMb: diskBudget - main.diskMb - lane.diskMb,
+  };
   let free = {
-    cpu: mainCpuBudget - main.cpu - externalCpu,
-    ramMb: Math.min(mainRamBudget - main.ramMb, measuredRam),
-    gpu: gpuBusy ? 0 : 1 - (main.gpu + lane.gpu),
-    diskMb: diskFree,
+    cpu: Math.min(budget.cpu, headroom.cpu) - main.cpu,
+    ramMb: Math.min(budget.ramMb - main.ramMb, measuredRam),
+    gpu: gpuBusy ? 0 : budget.gpu - main.gpu - lane.gpu,
+    diskMb: budget.diskMb - main.diskMb - lane.diskMb,
   };
   let laneFree = {
-    cpu: policy.lightLane.cpu - lane.cpu,
-    ramMb: Math.min(policy.lightLane.ramMb - lane.ramMb, measuredRam),
+    cpu: policy.lightLane.cpu * share - lane.cpu,
+    ramMb: Math.min(policy.lightLane.ramMb * share - lane.ramMb, measuredRam),
     gpu: 0,
-    diskMb: diskFree,
+    diskMb: free.diskMb,
   };
   let held = new Map();
   for (let lease of active) {
     for (let key of lease.vector?.exclusive ?? []) held.set(key, lease);
   }
   return {
-    budget: {
-      cpu: mainCpuBudget,
-      ramMb: mainRamBudget,
-      gpu: 1,
-      diskMb: diskFree,
-    },
+    budget,
+    headroom,
+    mainCpuBudget,
+    mainRamBudget,
     free,
     laneFree,
     used: main,
@@ -256,17 +275,43 @@ export function orderWaiters(waiters, shares, now, agingMs) {
 }
 
 /**
- * A request's need per dimension, clamped to the whole budget (so an oversized request runs alone).
+ * A request may consume the entire manual share when it fits the physical headroom. In particular,
+ * shrinking the share must never make a build fit into less measured RAM or disk than it requires.
  * @param {object} lease
- * @param {{cpu: number, ramMb: number, gpu: number}} budget
+ * @param {ReturnType<typeof computeCapacity>} capacity
+ * @param {ReturnType<typeof computeCapacity>['headroom']} headroom
  * @returns {{cpu: number, ramMb: number, gpu: number, diskMb: number}}
  */
-function needOf(lease, budget) {
+function needOf(lease, capacity, headroom) {
+  let { budget } = capacity;
+  let cpu = Math.min(Number(lease.vector?.cpu) || 0, capacity.mainCpuBudget);
+  let ramMb = Math.min(Number(lease.vector?.ramMb) || 0, capacity.mainRamBudget);
+  let diskMb = Number(lease.vector?.diskMb) || 0;
   return {
-    cpu: Math.min(Number(lease.vector?.cpu) || 0, budget.cpu),
-    ramMb: Math.min(Number(lease.vector?.ramMb) || 0, budget.ramMb),
-    gpu: Math.min(Number(lease.vector?.gpu) || 0, 1),
-    diskMb: Number(lease.vector?.diskMb) || 0,
+    cpu: cpu > headroom.cpu ? cpu : Math.min(cpu, budget.cpu),
+    ramMb: ramMb > headroom.ramMb ? ramMb : Math.min(ramMb, budget.ramMb),
+    gpu: Math.min(Number(lease.vector?.gpu) || 0, budget.gpu),
+    diskMb: diskMb > headroom.diskMb ? diskMb : Math.min(diskMb, budget.diskMb),
+  };
+}
+
+/**
+ * The need of a waiter past the aging limit while no main-lane lease runs and the load is below the CPU count:
+ * external load alone cannot keep it waiting, so it takes the free cores it finds. Memory, disk, GPU and
+ * exclusive keys still have to fit.
+ * @param {ReturnType<typeof needOf>} need
+ * @param {{cpu: number}} free
+ * @param {ReturnType<typeof computeCapacity>} capacity
+ * @param {object[]} activeLeases
+ * @param {boolean} starving
+ * @returns {ReturnType<typeof needOf>}
+ */
+function relaxCpuNeed(need, free, capacity, activeLeases, starving) {
+  let alone = !activeLeases.some(lease => lease.lane !== 'light');
+  if (!starving || !alone || capacity.loadRatio === null || capacity.loadRatio >= 1) return need;
+  return {
+    ...need,
+    cpu: Math.min(need.cpu, Math.max(0, free.cpu)),
   };
 }
 
@@ -371,6 +416,8 @@ function takesFromHead(candidate, candidateLease, head, headLease, free) {
  */
 export function planGrants(leases, signals, policy, now) {
   let capacity = computeCapacity(signals, policy, leases, now);
+  let mode = hostBudgetMode(policy.budgetPercent);
+  let headroom = { ...capacity.headroom };
   let free = {
     ...capacity.free,
   };
@@ -392,9 +439,16 @@ export function planGrants(leases, signals, policy, now) {
     });
     let pool = lane === 'light' ? laneFree : free;
     for (let dim of DIMENSIONS) pool[dim] -= need[dim];
-    if (lane === 'light') free.diskMb -= need.diskMb;
+    let other = lane === 'light' ? free : laneFree;
+    other.diskMb -= need.diskMb;
+    headroom.diskMb -= Number(lease.vector?.diskMb) || 0;
+    headroom.ramMb -= Number(lease.vector?.ramMb) || 0;
+    other.ramMb = Math.min(other.ramMb, headroom.ramMb);
     for (let key of lease.vector?.exclusive ?? []) capacity.held.set(key, lease);
-    activeLeases.push(lease);
+    activeLeases.push({
+      ...lease,
+      lane,
+    });
   };
   let position = 0;
   let remaining = waiters;
@@ -403,11 +457,22 @@ export function planGrants(leases, signals, policy, now) {
   while (remaining.length) {
     let [lease, ...rest] = orderWaiters(remaining, projectShares(activeLeases, capacity.budget), now, policy.agingMs);
     remaining = rest;
-    let need = needOf(lease, capacity.budget);
+    if (mode === 'hold' || (mode === 'quiet' && activeLeases.length && !lease.nested)) {
+      waits[lease.leaseId] = {
+        reason: 'queued',
+        dimension: null,
+        detail: mode === 'hold' ? 'Host budget is 0%' : 'Quiet host budget allows one operation at a time',
+        blockedBy: mode === 'hold' ? [] : activeLeases.map(blockerOf),
+        position: ++position,
+      };
+      continue;
+    }
+    let need = needOf(lease, capacity, headroom);
     if (lease.light && laneOpen && !misfit(lease, need, laneFree, capacity, activeLeases)) {
       grant(lease, 'light', need);
       continue;
     }
+    need = relaxCpuNeed(need, free, capacity, activeLeases, now - lease.requestedAt >= policy.agingMs);
     let problem = misfit(lease, need, free, capacity, activeLeases);
     if (!problem && (!head || !headStarving || !takesFromHead(need, lease, headNeed, head, free))) {
       grant(lease, 'main', need);

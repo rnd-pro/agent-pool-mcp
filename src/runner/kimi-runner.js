@@ -1,7 +1,11 @@
 import { spawn } from 'node:child_process';
 import { trackChild, untrackChild } from './process-manager.js';
 import { withTeamInstructions } from './team-instructions.js';
-import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
+import {
+  setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr,
+} from '../tools/results.js';
+import { readSessionStream, sessionDiagnostics } from './session-stream.js';
+import { runWithSessionRecovery } from './missing-session.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import {
@@ -70,12 +74,19 @@ function normalizeKimiEvent(ev) {
   return null;
 }
 
-export function runKimiStreaming({
+/**
+ * @param {Record<string, any>} options
+ * @returns {Promise<object>}
+ */
+export function runKimiStreaming(options) {
+  return runWithSessionRecovery('Kimi', options, runKimiAttempt);
+}
+
+function runKimiAttempt({
   prompt,
   cwd,
   model,
   thinkingEffort,
-  approvalMode,
   timeout,
   sessionId,
   taskId,
@@ -84,7 +95,7 @@ export function runKimiStreaming({
   teamInstructions = null,
   runContext = null,
   hardTimeoutSeconds = null,
-}) {
+}, publish) {
   return new Promise((resolve) => {
     let finalPrompt = withTeamInstructions(prompt, {
       teamInstructions,
@@ -155,9 +166,7 @@ export function runKimiStreaming({
 
     let events = [];
     let stderrData = '';
-    let buffer = '';
     let resolved = false;
-    let hasReceivedData = false;
 
     let watchdog = createProcessWatchdog(timeoutMs, () => {
       resolved = true;
@@ -165,7 +174,7 @@ export function runKimiStreaming({
       resolve({
         sessionId: extractSessionId(events),
         response: responseText || '[WAIT] Agent is still working (soft inactivity timeout reached). Partial results returned.',
-        stats: extractStats(events),
+        stats: null,
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
         errors: [],
@@ -198,46 +207,14 @@ export function runKimiStreaming({
       });
     });
 
-    child.stdout.on('data', (chunk) => {
-      if (watchdog) watchdog.kick();
-      if (!hasReceivedData && taskId) {
-        hasReceivedData = true;
-        pushTaskEvent(taskId, {
-          type: 'message',
-          role: 'system',
-          content: '✅ Connected to Kimi Code stream...',
-        });
-      }
-
-      buffer += chunk.toString();
-      let lines = buffer.split('\n');
-      buffer = lines.pop();
-
-      for (let line of lines) {
-        let trimmed = line.trim();
-        if (!trimmed) continue;
-        try {
-          let parsed = JSON.parse(trimmed);
-          events.push(parsed);
-          if (taskId && parsed.session_id) setTaskSessionId(taskId, parsed.session_id);
-
-          if (taskId) {
-            let normalized = normalizeKimiEvent(parsed);
-            if (Array.isArray(normalized)) {
-              normalized.forEach(n => pushTaskEvent(taskId, n));
-            } else if (normalized) {
-              pushTaskEvent(taskId, normalized);
-            }
-          }
-        } catch (err) {
-          console.error('[kimi-runner] Failed to parse JSON:', trimmed, err.message);
-        }
-      }
+    let stream = { provider: 'Kimi Code stream', taskId, watchdog };
+    let flush = readSessionStream(child.stdout, stream, parsed => {
+      events.push(parsed);
+      if (taskId && parsed.session_id) setTaskSessionId(taskId, parsed.session_id);
+      publish(normalizeKimiEvent(parsed));
     });
 
-    child.stderr.on('data', (chunk) => {
-      // Stderr is diagnostic output, not proof of substantive agent progress.
-      let text = chunk.toString();
+    child.stderr.setEncoding('utf8').on('data', text => {
       stderrData += text;
       if (taskId) pushTaskStderr(taskId, text);
     });
@@ -249,21 +226,18 @@ export function runKimiStreaming({
         try { cleanupTmpConfig(kimiHomeDir); } catch { /* non-critical */ }
       }
 
-      if (buffer.trim()) {
-        try {
-          events.push(JSON.parse(buffer.trim()));
-        } catch (err) {
-          console.error('[kimi-runner] Failed to parse JSON:', buffer.trim(), err.message);
-        }
-      }
+      flush();
+      let diagnostics = code === 0
+        ? filteredStderrErrors(stderrData)
+        : sessionDiagnostics(stderrData, code, taskSecret);
 
       let result = {
         sessionId: extractSessionId(events),
         response: extractResponseText(events),
-        stats: extractStats(events),
+        stats: null,
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
-        errors: extractErrors(events).concat(filteredStderrErrors(stderrData)),
+        errors: extractErrors(events).concat(diagnostics),
         exitCode: code,
         totalEvents: events.length,
         ...runLimitRecord(watchdog),
@@ -293,11 +267,6 @@ function extractSessionId(events) {
   return events.find(e => e.role === 'meta' && e.type === 'session.resume_hint' && e.session_id)?.session_id
     ?? events.find(e => e.session_id)?.session_id
     ?? null;
-}
-
-function extractStats(events) {
-  // Kimi Code 0.27 stream-json carries no usage/cost events.
-  return null;
 }
 
 function extractToolCalls(events) {

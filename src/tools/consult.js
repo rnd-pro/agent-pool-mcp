@@ -1,7 +1,7 @@
 /**
  * Peer consultation — consult_peer tool for architectural consensus.
- * The peer runs on the route the Portal resolved (`route`), or on the global `consult` stage route of the
- * resource policy, checked against the policy when accepted and again right before it starts
+ * The peer uses the Portal route or a direct consult route. Both select the active group's consult
+ * profile when configured and check it against policy when accepted and again right before it starts
  * (src/runner/execution-route.js, launch-preflight.js), in plan mode, within the route's run limits.
  *
  * A consultation is a bounded child request of its initiator's task (`parent_task_id`): its usage and
@@ -21,10 +21,11 @@
  * @module agent-pool/tools/consult
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { selectStreamingRunner } from '../runner/provider-runners.js';
 import { getTaskSecretStore } from '../runner/task-secret-store.js';
-import { resolveExecutionRoute, routeRefusalResult } from '../runner/execution-route.js';
+import { routeRefusalResult } from '../runner/execution-route.js';
+import { resolveConsultationRoute } from './consult-route.js';
 import { checkAttemptRoute, preflightAttempt } from '../runner/launch-preflight.js';
 import { claudeRunGuard } from '../runner/claude-run-guard.js';
 import { accessOfTaskScope, consultationScope } from '../runner/agent-access.js';
@@ -33,7 +34,7 @@ import { createTask, completeTask, failTask, getTask, listAllTasks, recordConsul
 import { loadConfig, runCeilingSeconds } from '../runner/config.js';
 import { readModelRouting } from '../runner/model-routing.js';
 import { effectiveDelegationLimits } from '../runner/delegation-limits.js';
-import { admitAgent } from '../runner/admission-queue.js';
+import { admitAgent, registerAdmission } from '../runner/admission-queue.js';
 import { startWhenAdmitted } from './task-admission.js';
 
 function isNonEmptyString(value) {
@@ -216,6 +217,8 @@ export function consultationAnswer(taskId, parentId, grant = null) {
   let structured = {
     taskId,
     parentTaskId: parentId,
+    consultationGrant: task?.result?.consultationGrant ?? null,
+    sessionId: task?.result?.sessionId ?? task?.sessionId ?? null,
     status,
     verdict,
     mode: grant?.mode ?? null,
@@ -331,8 +334,8 @@ function initiatorOf(args) {
  * @param {string} args.proposal - Technical proposal
  * @param {string} [args.previous_rounds] - Previous discussion
  * @param {string} [args.cwd] - Working directory
- * @param {string} [args.provider] - Peer provider; default: the installation default provider
- * @param {string} [args.model] - Model override; default: the routing policy model of the consult stage
+ * @param {string} [args.provider] - Explicit provider override
+ * @param {string} [args.model] - Explicit model override
  * @param {object} [args.route] - Route resolved by the Portal; checked, never re-resolved
  * @param {object} [args.model_authorization] - {approvedBy, reason} for a model above the approved tier
  * @param {number} [args.timeout] - Run time in seconds, at most the hard limit; default: the run time limit
@@ -344,11 +347,14 @@ function initiatorOf(args) {
  * @param {string[]} [args.resources] - Resources to read, within the granted ones; default: every granted one
  * @param {string} [args.acceptance] - Acceptance criteria of the artifact (review)
  * @param {string} [args.artifacts] - Artifact paths and revisions (review)
+ * @param {string} [args.session_id]
+ * @param {string} [args.consultation_grant]
  * @param {boolean} [args.wait] - Return the verdict when the peer settles, instead of the task id now
  * @param {string} defaultCwd - Default working directory
+ * @param {{guardProvider?: (provider: string) => object|null, selectRunner?: typeof selectStreamingRunner}} [options]
  * @returns {object|Promise<object>} the MCP result; a promise with `wait`
  */
-export async function consultPeer(args, defaultCwd) {
+export async function consultPeer(args, defaultCwd, { guardProvider, selectRunner = selectStreamingRunner } = {}) {
   if (!isNonEmptyString(args?.context) || !isNonEmptyString(args?.proposal)) {
     return {
       content: [{ type: 'text', text: '❌ Missing required `context` or `proposal` argument for consult_peer.' }],
@@ -356,16 +362,7 @@ export async function consultPeer(args, defaultCwd) {
     };
   }
 
-  const resolveRoute = (approvalMode) => resolveExecutionRoute({
-    source: 'consult_peer',
-    route: args.route && typeof args.route === 'object' ? { ...args.route, stage: 'consult' } : null,
-    provider: args.provider,
-    stage: 'consult',
-    model: args.model,
-    approvalMode,
-    authorization: args.model_authorization ?? null,
-  });
-  let route = resolveRoute('plan');
+  let route = resolveConsultationRoute(args, 'plan');
   if (!route.ok) return routeRefusalResult(route.refusal);
 
   const parentId = initiatorOf(args);
@@ -384,13 +381,15 @@ export async function consultPeer(args, defaultCwd) {
   // the run guard keeps the run read-only.
   const approvalMode = grant.resources.length ? 'yolo' : 'plan';
   if (approvalMode !== 'plan') {
-    route = resolveRoute(approvalMode);
+    route = resolveConsultationRoute({ ...args, route: route.routing }, approvalMode);
     if (!route.ok) return routeRefusalResult(route.refusal);
   }
 
   const taskId = randomUUID();
   const refusal = consultationRefusal(parent, parentId, initiatorLimits(args));
   if (refusal) return refusalResult(refusal, parentId);
+  let providerError = guardProvider?.(route.provider);
+  if (providerError) return providerError;
 
   const prompt = peerPrompt(args, grant);
 
@@ -401,21 +400,35 @@ export async function consultPeer(args, defaultCwd) {
     admissionId: taskId,
     project: args.project ?? null,
     provider: route.provider,
+    groupKey: route.routing.groupLimit ? route.routing.resourceGroup : null,
+    groupLimit: route.routing.groupLimit ?? null,
     maxConcurrent: loadConfig().limits.maxConcurrent,
     taskId,
   });
   const admission = await evaluate();
   const cwd = args.cwd ?? defaultCwd;
+  let grantKey = createHash('sha256').update(JSON.stringify([
+    initiatorScope?.projectId ?? args.project_id, initiatorScope?.workItemId, initiatorScope?.fingerprint,
+    route.provider, route.model, cwd, grant.mode, [...grant.resources].sort(),
+  ])).digest('hex');
   const limits = route.routing.limits ?? { softSeconds: loadConfig().limits.timeout, hardSeconds: loadConfig().limits.hardTimeoutMax };
-  const timeout = consultTimeout(args.timeout, {
+  let timeout = consultTimeout(args.timeout ?? route.routing.groupTimeout, {
     timeout: limits.softSeconds,
     hardTimeoutMax: limits.hardSeconds,
   });
-  createTask(taskId, `[peer-${grant.mode}] ${preview(args.proposal, 100)}`, 'Peer is reviewing your proposal. Continue with other work while waiting.', approvalMode, cwd, PEER_SLUG, parentId, null, null, null, null, {
-    provider: route.provider,
-    model: route.model,
-    routing: route.routing,
-    admissionId: taskId,
+  await registerAdmission(taskId, taskId, () => {
+    createTask(
+      taskId,
+      `[peer-${grant.mode}] ${preview(args.proposal, 100)}`,
+      'Peer is reviewing your proposal. Continue with other work while waiting.',
+      approvalMode, cwd, PEER_SLUG, parentId, null, null, null, null,
+      {
+        provider: route.provider,
+        model: route.model,
+        routing: route.routing,
+        admissionId: taskId,
+      },
+    );
   });
 
   const admitted = startWhenAdmitted(taskId, admission, evaluate);
@@ -444,12 +457,14 @@ export async function consultPeer(args, defaultCwd) {
         },
       });
       const taskSecret = consultationSecret(taskId, scope);
-      const result = await selectStreamingRunner(route.provider, taskId)({
+      let result = await selectRunner(route.provider, taskId)({
         prompt,
         cwd,
         taskSecret,
         model: route.model,
+        reasoningEffort: route.routing.reasoningEffort,
         stage: 'consult',
+        ...(parent && args.session_id && args.consultation_grant === grantKey ? { sessionId: args.session_id } : {}),
         runGuard,
         approvalMode,
         timeout,
@@ -462,7 +477,7 @@ export async function consultPeer(args, defaultCwd) {
         failTask(taskId, routeCheck.message ?? result.routeViolation.message, result);
         return;
       }
-      completeTask(taskId, result);
+      completeTask(taskId, { ...result, consultationGrant: grantKey });
       if (parentId) recordConsultation(parentId, taskId, result?.stats);
     })
     .catch((err) => failTask(taskId, err.message));

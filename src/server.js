@@ -6,7 +6,6 @@
  */
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
   ListToolsRequestSchema,
   CallToolRequestSchema,
@@ -24,26 +23,33 @@ import { getSystemLoad, getRateLimitCooldown, recordRateLimitFromResult } from '
 import { VALID_PROVIDERS, isValidProvider, unknownProviderMessage } from './runner/provider-registry.js';
 import { defaultProvider, isProviderEnabled, resolveProvider } from './runner/provider-policy.js';
 import { resolveExecutionRoute, routeRefusalResult } from './runner/execution-route.js';
-import { readModelRouting } from './runner/model-routing.js';
-import { CLAUDE_REASONING_EFFORTS, boundedEffort } from './runner/reasoning-effort.js';
+import { explicitModel, readModelRouting } from './runner/model-routing.js';
+import { CLAUDE_REASONING_EFFORTS, boundedEffort, reasoningEffortSource } from './runner/reasoning-effort.js';
 import { checkAttemptRoute, preflightAttempt } from './runner/launch-preflight.js';
+import { effortCheck } from './runner/codex-effective-effort.js';
 import { claudeRunGuard } from './runner/claude-run-guard.js';
 import { accessOfTaskScope, taskScopeOf } from './runner/agent-access.js';
 import { describeRunLimit } from './runner/timeout-manager.js';
 import { unguardedWorkerRefusal } from './runner/worker-guard.js';
 import { getSlotLedger } from './runner/slot-ledger.js';
 import { getTaskSecretStore } from './runner/task-secret-store.js';
-import { createTask, completeTask, failTask, formatTaskResult, getActiveTasks, getTask, listTaskState, cancelTask, finishTask, setNotifyCallback, pushTaskEvent, countStartedTasks } from './tools/results.js';
+import { createTask, completeTask, failTask, formatTaskResult, getActiveTasks, getTask, listTaskState, cancelTask, finishTask, setNotifyCallback, pushTaskEvent } from './tools/results.js';
 import { releaseSuspend, requestSuspend, runControlFile } from './runner/run-controls.js';
 import { requestWake } from './runner/run-wakes.js';
 import { admissionRefusalResult } from './runner/host-admission.js';
-import { admitAgent, adoptOrphanWaiters, admissionQueueSnapshot, releaseAgent, removeWaiterSpec, withdrawWaiter, writeWaiterSpec } from './runner/admission-queue.js';
+import {
+  admitAgent, adoptOrphanWaiters, admissionQueueSnapshot, registerAdmission, releaseUnstarted,
+  removeWaiterSpec, writeWaiterSpec,
+} from './runner/admission-queue.js';
 import { startWhenAdmitted } from './tools/task-admission.js';
 import { listSkills, getSkillContent, createSkill, deleteSkill, provisionSkill } from './tools/skills.js';
 import { consultPeer } from './tools/consult.js';
 import { addSchedule, listSchedules, removeSchedule, getScheduledResults, getDaemonStatus } from './scheduler/scheduler.js';
 import { createPipeline, listPipelines, runPipeline, getRun, listRuns, cancelRun, signalStepComplete, bounceBack } from './scheduler/pipeline.js';
-import { createGroup, listGroups, getGroup, deleteGroup, getGroupNextProfile, resolveGroupRole } from './tools/groups.js';
+import {
+  boundRoleProfiles, createGroup, listGroups, getGroup, deleteGroup, getGroupNextProfile,
+  groupProfileEffort, groupRoleKey, resolveGroupRole, roleFallbackProfiles,
+} from './tools/groups.js';
 import { sendMessage, getMessages } from './tools/messaging.js';
 import { saveScript, listScripts } from './tools/scripts.js';
 import { getBoardStore } from './tools/board-store.js';
@@ -144,7 +150,7 @@ function checkAntigravity() {
   try {
     execFileSync('which', ['agy'], { encoding: 'utf-8', timeout: 2000 });
     antigravityAvailable = true;
-  } catch (e) {
+  } catch {
     antigravityAvailable = false;
   }
   return antigravityAvailable;
@@ -155,7 +161,7 @@ function checkOpencode() {
   try {
     execFileSync('which', ['opencode'], { encoding: 'utf-8', timeout: 2000 });
     opencodeAvailable = true;
-  } catch (e) {
+  } catch {
     opencodeAvailable = false;
   }
   return opencodeAvailable;
@@ -166,7 +172,7 @@ function checkCodex() {
   try {
     execFileSync('which', ['codex'], { encoding: 'utf-8', timeout: 2000 });
     codexAvailable = true;
-  } catch (e) {
+  } catch {
     codexAvailable = false;
   }
   return codexAvailable;
@@ -177,7 +183,7 @@ function checkClaude() {
   try {
     execFileSync('which', ['claude'], { encoding: 'utf-8', timeout: 2000 });
     claudeAvailable = true;
-  } catch (e) {
+  } catch {
     claudeAvailable = false;
   }
   return claudeAvailable;
@@ -190,7 +196,7 @@ function checkKimi() {
   try {
     execFileSync('which', ['kimi'], { encoding: 'utf-8', timeout: 2000 });
     kimiAvailable = true;
-  } catch (e) {
+  } catch {
     kimiAvailable = false;
   }
   return kimiAvailable;
@@ -232,7 +238,7 @@ function discoverModels() {
           return;
         }
       }
-    } catch (e) { /* config may not exist yet — continue to CLI discovery */ }
+    } catch { /* config may not exist yet — continue to CLI discovery */ }
 
     // 2. Fallback: discover from OpenCode CLI
     if (!checkOpencode()) {
@@ -327,11 +333,8 @@ function guardToolCall(name, args = {}) {
   if (requiresDepthBlock(name, args)) return DEPTH_EXCEEDED_ERROR;
 
   const isDelegateTool = ['delegate_task', 'delegate_task_readonly', 'delegate_to_group'].includes(name);
-  if (name === 'consult_peer') {
-    // consult_peer runs on the policy's provider; a disabled one is refused by consultPeer itself.
-    let peerProvider = args.provider || defaultProvider();
-    return peerProvider && isProviderEnabled(peerProvider) ? providerRequirementError(peerProvider) : null;
-  }
+  // Consultation selects its role profile once and checks that provider before admission.
+  if (name === 'consult_peer') return null;
   if (!isDelegateTool) {
     let antigravity = resolveProvider('antigravity', { source: name });
     if (!antigravity.ok) return routeRefusalResult({ kind: 'provider', ...antigravity });
@@ -497,7 +500,7 @@ function mergeStringLists(...values) {
 
 function resolveRunProfile(profile, resourceGroup, agentDef) {
   let provider = profile?.provider || resourceGroup?.provider || agentDef?.provider || defaultProvider();
-  let reasoningEffort = normalizeReasoningEffort(
+  let reasoningEffort = resourceGroup && !['claude', 'codex'].includes(provider) ? null : normalizeReasoningEffort(
     profileOption(profile, 'reasoningEffort', 'reasoning_effort')
     ?? resourceGroup?.reasoningEffort
     ?? resourceGroup?.reasoning_effort
@@ -547,9 +550,21 @@ function routeRuntimeProfiles(runtimeProfiles, resourceGroup, agentDef, request)
   let skipped = [];
   for (let [index, runtimeProfile] of runtimeProfiles.entries()) {
     let profile = resolveRunProfile(runtimeProfile, resourceGroup, agentDef);
+    let resolved = index === 0 ? request.route : null;
+    if (Array.isArray(request.groupRoutes)) {
+      let model = explicitModel(profile.model);
+      resolved = request.groupRoutes.find(item =>
+        item?.provider === profile.provider && explicitModel(item.model) === model)?.route;
+      // The Portal can fill in an unspecified model, but cannot replace an explicit binding.
+      if (!resolved || (!resolved.refused && (resolved.provider !== profile.provider
+        || (model && resolved.model !== model) || (request.stage && resolved.stage !== request.stage)))) {
+        skipped.push({ kind: 'routing', reason: 'group_changed', message: 'Resource group changed during admission. Retry with the current bindings.' });
+        continue;
+      }
+    }
     let route = resolveExecutionRoute({
       ...request,
-      route: index === 0 ? request.route : null,
+      route: resolved,
       provider: profile.provider,
       model: profile.model,
       source: index === 0 ? request.source : `${request.source} fallback profile ${index + 1}`,
@@ -599,13 +614,14 @@ function buildRuntimeFallbackProfiles(args, resourceGroup, resourceProfile) {
     return profiles.map(applyOverrides);
   }
 
-  return [applyOverrides({
+  let primary = applyOverrides({
     provider: args.provider || resourceProfile.provider || resourceGroup?.provider || null,
     model: args.model ?? resourceProfile.model ?? resourceGroup?.model ?? null,
     reasoningEffort: resourceProfile.profile?.reasoningEffort ?? resourceProfile.profile?.reasoning_effort ?? null,
     serviceTier: resourceProfile.profile?.serviceTier ?? resourceProfile.profile?.service_tier ?? null,
     profile: resourceProfile.profile || null,
-  })];
+  });
+  return [primary, ...roleFallbackProfiles(primary, resourceGroup)];
 }
 
 
@@ -757,7 +773,7 @@ export function createServer() {
 // ─── Tool Handlers ──────────────────────────────────────────────────
 
 function handleGetTaskResult(args) {
-  return formatTaskResult(args.task_id);
+  return formatTaskResult(args.task_id, { structured: args.format === 'portal-session/v1' });
 }
 
 function handleCancelTask(args) {
@@ -839,7 +855,7 @@ function handleGetBoardState(args) {
 }
 
 function handleConsultPeer(args) {
-  return consultPeer(args, defaultCwd);
+  return consultPeer(args, defaultCwd, { guardProvider: providerRequirementError });
 }
 
 function handleSaveScript(args) {
@@ -967,11 +983,33 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     || (hasExplicitRuntimeRoute ? null : agentDef?.resourceGroup)
     || null;
   const rawResourceGroup = resourceGroupName ? getGroup(cwd, resourceGroupName) : null;
-  const resourceGroupRole = args.stage || args.role || args.agent || args.agent_slug || null;
+  const columnRole = args.resource_group_role;
+  const resourceGroupRole = groupRoleKey(rawResourceGroup, columnRole, args.stage || args.role || args.agent || args.agent_slug);
+  if (rawResourceGroup && columnRole && !boundRoleProfiles(rawResourceGroup.roles?.[resourceGroupRole]).length) {
+    return {
+      isError: true,
+      content: [{ type: 'text', text: 'Resource group requires an explicit profile for role ' + resourceGroupRole + '.' }],
+    };
+  }
   const resourceGroup = rawResourceGroup ? resolveGroupRole(rawResourceGroup, resourceGroupRole) : null;
-  const resourceProfile = resourceGroupName && resourceGroup
-    ? getGroupNextProfile(cwd, resourceGroupName, resourceGroup)
-    : { provider: null, model: null, profile: null };
+  // Read the current binding again before spending quota. An old planning record cannot widen it.
+  let choice = args.resource_group_choice;
+  let selectedProfile = null;
+  if (choice) {
+    let profiles = resourceGroup?.profiles?.length ? resourceGroup.profiles : [resourceGroup];
+    selectedProfile = profiles.find(profile => {
+      if (!profile || profile.provider !== choice.provider || profile.model !== choice.model) return false;
+      return choice.reasoningEffort === groupProfileEffort(profile, resourceGroup);
+    });
+    if (!selectedProfile || args.stage !== 'execute' || !isNonEmptyString(choice.reason) || args.route) {
+      return { isError: true, content: [{ type: 'text', text: 'Execute model choice no longer matches this resource group.' }] };
+    }
+  }
+  const resourceProfile = selectedProfile
+    ? { provider: selectedProfile.provider, model: selectedProfile.model, profile: selectedProfile }
+    : resourceGroupName && resourceGroup
+      ? getGroupNextProfile(cwd, resourceGroupName + '/' + resourceGroupRole, resourceGroup)
+      : { provider: null, model: null, profile: null };
 
   if (resourceGroupName && !resourceGroup) {
     console.error(`[agent-pool] Resource group '${resourceGroupName}' not found in local portal resource groups`);
@@ -1018,13 +1056,18 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     ? [{
       provider: portalRoute.provider,
       model: portalRoute.model,
-      reasoningEffort: args.reasoningEffort ?? args.reasoning_effort ?? null,
+      // The Portal resolves the effort with the route (the active group's role binding); a task override wins.
+      reasoningEffort: normalizeReasoningEffort(
+        args.reasoningEffort ?? args.reasoning_effort ?? portalRoute.reasoningEffort,
+        portalRoute.provider
+      ),
       serviceTier: args.serviceTier ?? args.service_tier ?? null,
-    }]
-    : buildRuntimeFallbackProfiles(args, resourceGroup, resourceProfile);
+    }, ...roleFallbackProfiles(portalRoute, resourceGroup)]
+    : selectedProfile ? [selectedProfile] : buildRuntimeFallbackProfiles(args, resourceGroup, resourceProfile);
   const routed = routeRuntimeProfiles(runtimeProfiles, resourceGroup, agentDef, {
     source: 'delegate_task',
     route: portalRoute,
+    groupRoutes: resourceGroup && !portalRoute ? args.resource_group_routes : null,
     stage: portalRoute?.stage ?? args.stage ?? null,
     approvalMode: resolvedMode,
     authorization: args.model_authorization ?? null,
@@ -1069,6 +1112,14 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     durable: !callerQueues,
   };
   const admission = await admitAgent(admissionRequest);
+  if (!admission.admitted && admission.existingTaskId && isNonEmptyString(args.admission_id)) {
+    let existingId = admission.existingTaskId;
+    let routing = getTask(existingId)?.routing;
+    return {
+      content: [{ type: 'text', text: 'Already delegated. **Task ID**: `' + existingId + '`' }],
+      structuredContent: { taskId: existingId, ...(routing ? { routing } : {}) },
+    };
+  }
   if (!admission.admitted && callerQueues) return admissionRefusalResult(admission);
   const ledgerAdmissionId = admissionRequest.admissionId;
 
@@ -1158,9 +1209,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       .find(profile => isUnknownOpenCodeModel(profile.provider, profile.model, knownIds));
 
     if (unknownProfile) {
-      // Not started: give the slot back or leave the queue.
-      await releaseAgent(ledgerAdmissionId);
-      await withdrawWaiter(ledgerAdmissionId);
+      await releaseUnstarted(ledgerAdmissionId, taskId);
       const sample = knownIds.slice(0, 15).join('\n  - ');
       const suffix = knownIds.length > 15 ? `\n  ... and ${knownIds.length - 15} more` : '';
       console.error(`[agent-pool] Unknown OpenCode model "${unknownProfile.model}", refusing default fallback`);
@@ -1185,20 +1234,6 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   // The task's scope as the Portal resolved it at intake: the hub, the run guard and a consultation of this
   // task use this one object (agent-access.js).
   const accessScope = taskScopeOf(args.access_scope);
-  let taskSecret = null;
-  try {
-    taskSecret = getTaskSecretStore().mint({
-      taskId,
-      admissionId: ledgerAdmissionId,
-      serverAssignedSlug,
-      scope: accessScope,
-    }).secret;
-  } catch {
-    // Secret store unavailable — the connection stays unverified, which the
-    // portal treats as least-privilege. Never fail the spawn over this.
-    taskSecret = null;
-  }
-
   // Inside a Claude Code run the same policy governs its native sub-agents and, on an orchestrate-only
   // stage, its tools (src/runner/claude-run-guard.js). The decision is recorded with the route.
   const runGuard = claudeRunGuard({
@@ -1210,16 +1245,24 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   });
   // The standing effort of the stage caps the requested one; the record says what the run gets.
   const standing = primaryRoute.provider === 'claude' ? runGuard.effort ?? null : null;
-  const effort = boundedEffort(primaryRoute.reasoningEffort, standing);
+  let effort = primaryRoute.provider === 'claude'
+    ? boundedEffort(primaryRoute.reasoningEffort, standing)
+    : { effort: primaryRoute.reasoningEffort, lowered: null };
   const routingRecord = {
     ...primaryRoute.routing,
+    // The effort the route asks for and where it came from (a task override, the role's profile in the
+    // resource group, or the group); the effort the runner really used is recorded with the result.
+    ...(primaryRoute.reasoningEffort ? {
+      reasoningEffort: primaryRoute.reasoningEffort,
+      reasoningEffortSource: reasoningEffortSource(args, primaryRoute, resourceGroup, portalRoute),
+    } : {}),
     ...(standing ? {
       reasoningEffort: effort.effort,
       ...(effort.lowered ? { requestedReasoningEffort: primaryRoute.reasoningEffort } : {}),
     } : {}),
-    // How the provider is paid for (modelRouting.auth): subscription usage is reported apart from the
-    // API-equivalent cost.
-    billing: readModelRouting().auth?.[primaryRoute.provider]?.mode === 'subscription' ? 'subscription' : 'api',
+    // The admission requirement is not evidence of the login actually used.
+    billingPolicy: readModelRouting().auth?.[primaryRoute.provider]?.mode ?? 'any',
+    billing: 'unknown',
     ...(primaryRoute.provider === 'claude' ? {
       subagentModel: runGuard.subagents?.model ?? null,
       orchestrateOnly: runGuard.orchestrateOnly,
@@ -1230,20 +1273,14 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     prompt,
     fallbackPrompt,
     cwd,
-    taskSecret,
+    taskSecret: null,
     teamInstructions: isNonEmptyString(args.team_instructions) ? args.team_instructions : null,
     runContext: isNonEmptyString(args.run_context) ? args.run_context : null,
     stage: primaryRoute.routing.stage,
     runGuard,
     hardTimeoutSeconds: routeLimits.hardSeconds,
     model: primaryRoute.model,
-    reasoningEffort: normalizeReasoningEffort(
-      args.reasoningEffort
-      ?? args.reasoning_effort
-      ?? resourceProfile.profile?.reasoningEffort
-      ?? resourceProfile.profile?.reasoning_effort,
-      provider
-    ),
+    reasoningEffort: effort.effort,
     serviceTier: normalizeServiceTier(
       args.serviceTier
       ?? args.service_tier
@@ -1266,7 +1303,10 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
 
   const hasRuntimeFallback = routedProfiles.length > 1;
   let providerError = providerRequirementError(provider);
-  if (providerError && !hasRuntimeFallback) return providerError;
+  if (providerError && !hasRuntimeFallback) {
+    await releaseUnstarted(ledgerAdmissionId, taskId);
+    return providerError;
+  }
 
   const executionConfig = {
     resourceGroup: resourceGroupName,
@@ -1280,30 +1320,44 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     contextMode,
   };
 
-  createTask(taskId, args.prompt, args.on_wait_hint, resolvedMode, cwd,
-    agentDef?.slug ?? args.agent_slug ?? 'unknown',
-    args.parent_chat_id, args.chat_id,
-    agentDef?.icon, agentDef?.color,
-    resourceGroupName,
-    {
-      provider,
-      model: taskOpts.model ?? null,
-      routing: routingRecord,
-      accessScope,
-      reasoningEffort: standing ? effort.effort : taskOpts.reasoningEffort ?? null,
-      serviceTier: taskOpts.serviceTier ?? null,
-      runner: args.runner ?? null,
-      skill: args.skill ?? null,
-      contextMode,
-      files: fileHints,
-      sessionId: args.session_id ?? null,
+  await registerAdmission(ledgerAdmissionId, taskId, () => {
+    createTask(taskId, args.prompt, args.on_wait_hint, resolvedMode, cwd,
+      agentDef?.slug ?? args.agent_slug ?? 'unknown',
+      args.parent_chat_id, args.chat_id,
+      agentDef?.icon, agentDef?.color,
+      resourceGroupName,
+      {
+        provider,
+        model: taskOpts.model ?? null,
+        routing: routingRecord,
+        accessScope,
+        reasoningEffort: standing ? effort.effort : taskOpts.reasoningEffort ?? null,
+        serviceTier: taskOpts.serviceTier ?? null,
+        runner: args.runner ?? null,
+        skill: args.skill ?? null,
+        contextMode,
+        files: fileHints,
+        sessionId: args.session_id ?? null,
+        admissionId: ledgerAdmissionId,
+        promptSha256: sha256(prompt),
+        promptBytes: Buffer.byteLength(prompt, 'utf8'),
+        modelSha256: sha256(taskOpts.model ?? ''),
+        resourceConfigSha256: sha256(stableJson(executionConfig)),
+      },
+    );
+  });
+
+  try {
+    taskOpts.taskSecret = getTaskSecretStore().mint({
+      taskId,
       admissionId: ledgerAdmissionId,
-      promptSha256: sha256(prompt),
-      promptBytes: Buffer.byteLength(prompt, 'utf8'),
-      modelSha256: sha256(taskOpts.model ?? ''),
-      resourceConfigSha256: sha256(stableJson(executionConfig)),
-    }
-  );
+      serverAssignedSlug,
+      scope: accessScope,
+    }).secret;
+  } catch {
+    console.error('[agent-pool] Task identity unavailable. Check the secret store permissions.');
+    taskOpts.taskSecret = null;
+  }
 
   async function runWithProfileFallback() {
     let lastResult = null;
@@ -1355,7 +1409,10 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
           if (index >= routedProfiles.length - 1) throw err;
           result = makeProviderFailureResult(err.message || 'provider runner failed');
         }
+        if (result) result.provider = profile.provider;
         let routeCheck = checkAttemptRoute(result, profile.routing, runGuard);
+        // Runners that cannot observe their effort leave it null: "not reported", never the requested value.
+        if (result && !result.effortCheck) result.effortCheck = effortCheck(profile.reasoningEffort ?? null, null);
         // A run the live model check stopped reported its violation already (claude-runner.js).
         if (routeCheck.mismatch && !result?.routeViolation) {
           pushTaskEvent(taskId, {
@@ -1376,7 +1433,11 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       // A failed attempt that reports a rate limit opens a cooldown for its provider only.
       if (!cooling.active) recordRateLimitFromResult(result, profile.provider);
       lastResult = result;
-      if (!isFailedRunResult(result) || index >= routedProfiles.length - 1) {
+      let task = getTask(taskId);
+      let unsafeRetry = task?.status !== 'running' || (taskOpts.sessionId && task.pid)
+        || result?.stopped || result?.suspended || result?.response
+        || result?.toolCalls?.length || result?.toolResults?.length;
+      if (unsafeRetry || !isFailedRunResult(result) || index >= routedProfiles.length - 1) {
         return result;
       }
 
@@ -1499,7 +1560,7 @@ async function handleListSessions(args) {
  */
 function handleListSkills(args) {
   const skills = listSkills(args.cwd ?? defaultCwd, { files: args.files || [] });
-  if (args.json) { return { content: [{ type: "text", text: JSON.stringify(skills) }] }; }
+  if (args.json) { return { content: [{ type: 'text', text: JSON.stringify(skills) }] }; }
   
   if (skills.length === 0) {
     return { content: [{ type: 'text', text: 'No skills found. Use create_skill to create one.' }] };
@@ -1559,10 +1620,9 @@ function handleDeleteSkill(args) {
 }
 
 /**
- * @param {object} args
  * @returns {object}
  */
-function handleInstallSkill(args) {
+function handleInstallSkill() {
   // Install from Open Memory will be handled by the portal API in the future.
   // For now, this tool is a no-op since there are no external tiers.
   return {
@@ -1770,7 +1830,7 @@ function handleListPipelines(args) {
   const cwd = args.cwd ?? defaultCwd;
   const pipelines = listPipelines(cwd);
   const runs = listRuns(cwd);
-  if (args.json) { return { content: [{ type: "text", text: JSON.stringify(pipelines) }] }; }
+  if (args.json) { return { content: [{ type: 'text', text: JSON.stringify(pipelines) }] }; }
   
   const parts = [];
 
@@ -2061,6 +2121,7 @@ function handleCreateGroup(args) {
     name: args.name,
     provider: args.provider,
     model: args.model,
+    reasoningEffort: args.reasoningEffort,
     profiles: args.profiles,
     roles: args.roles,
     runner: args.runner,
@@ -2072,6 +2133,7 @@ function handleCreateGroup(args) {
     include_dirs: args.include_dirs,
     allowed_tools: args.allowed_tools || args.allowedTools,
     rotation_mode: args.rotation_mode,
+    tolerances: args.tolerances,
     model_tier: args.model_tier,
     opencode_catalog_override: args.opencode_catalog_override,
   });
@@ -2103,7 +2165,7 @@ function handleCreateGroup(args) {
 function handleListGroups(args) {
   const cwd = args.cwd ?? defaultCwd;
   const groups = listGroups(cwd);
-  if (args.json) { return { content: [{ type: "text", text: JSON.stringify(groups) }] }; }
+  if (args.json) { return { content: [{ type: 'text', text: JSON.stringify(groups) }] }; }
 
   if (groups.length === 0) {
     return { content: [{ type: 'text', text: 'No groups defined. Use `create_group` to create one.' }] };

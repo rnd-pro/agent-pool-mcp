@@ -92,3 +92,21 @@ export function boundedEffort(requested, standing) {
     lowered: above ? `Requested reasoning effort ${asked} lowered to ${standing}, the standing effort of modelRouting.reasoningEffort.` : null,
   };
 }
+
+/**
+ * Where the requested reasoning effort of a route comes from.
+ * @param {object} args delegate_task arguments
+ * @param {{reasoningEffort?: string|null, profile?: object|null}} route
+ * @param {object|null} resourceGroup
+ * @param {{reasoningEffort?: string|null, reasoningEffortSource?: string|null}|null} [portalRoute] the route the
+ *   Portal resolved; it names the source of its own effort
+ * @returns {string} task, profile, group, or the Portal's own source
+ */
+export function reasoningEffortSource(args, route, resourceGroup, portalRoute = null) {
+  if (args.reasoningEffort ?? args.reasoning_effort) return 'task';
+  if (portalRoute?.reasoningEffort) return portalRoute.reasoningEffortSource ?? 'group';
+  let ownEffort = profile => profile?.reasoningEffort ?? profile?.reasoning_effort ?? null;
+  let bound = ownEffort(route.profile) || (resourceGroup?.profiles ?? []).some(profile => profile?.provider === route.provider
+    && (profile.model ?? null) === (route.model ?? null) && ownEffort(profile));
+  return bound ? 'profile' : 'group';
+}

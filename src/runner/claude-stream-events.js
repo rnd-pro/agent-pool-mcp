@@ -20,6 +20,58 @@ const NAME_LIST_LIMIT = 60;
 const SHORT_TEXT_LIMIT = 160;
 
 /**
+ * @param {object[]} events
+ * @returns {string|null}
+ */
+export function extractSessionId(events) {
+  return events.find(event => event.session_id)?.session_id
+    ?? events.find(event => event.message?.id)?.message?.id
+    ?? null;
+}
+
+export function isMissingTranscript(events, result, sessionId, stderr) {
+  if (!sessionId || events.length > 1 || !Number.isInteger(result.exitCode)) return false;
+  let failure = events[0];
+  let marker = failure?.startup_failure_reason;
+  if (marker && marker !== 'resume_target_not_found') return false;
+  if (failure && (failure.type !== 'result' || failure.is_error !== true
+    || failure.num_turns || failure.subtype === 'success')) return false;
+  let matches = message => typeof message === 'string'
+    && message.trim().replace(/^Error:\s*/i, '') === `No conversation found with session ID: ${sessionId}`;
+  if (stderr.trim() && !matches(stderr)) return false;
+  if (!result.errors.every(message => matches(message) || (marker && message === marker))) {
+    return false;
+  }
+  return marker === 'resume_target_not_found' || (result.exitCode > 0 && result.errors.length > 0);
+}
+
+/**
+ * @param {object[]} events
+ * @param {string} stderrData
+ * @returns {string[]}
+ */
+export function extractStreamErrors(events, stderrData) {
+  let errors = events
+    .filter(event => event.type === 'error')
+    .map(event => event.error?.message ?? event.message ?? JSON.stringify(event.error ?? event));
+  for (let event of events) {
+    if (event.type !== 'result' || !event.is_error) continue;
+    if (Array.isArray(event.errors) && event.errors.length) {
+      errors.push(...event.errors);
+    } else {
+      errors.push(event.startup_failure_reason || event.result || 'Claude reported a failed result.');
+    }
+  }
+  let filtered = stderrData
+    .split('\n')
+    .filter(line => line.trim() && !line.includes('MCP server'))
+    .join('\n')
+    .trim();
+  if (filtered) errors.push(filtered);
+  return errors;
+}
+
+/**
  * @param {unknown} value
  * @param {number} [limit]
  * @returns {string|null}

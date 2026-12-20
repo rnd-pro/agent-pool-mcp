@@ -220,6 +220,7 @@ console.log(JSON.stringify({ type: 'text', text: 'pool answered', sessionID: 'se
         'pipe',
       ],
     });
+    let closed = new Promise(resolve => server.once('close', resolve));
     try {
       await sendRequest(server, 'initialize', {
         protocolVersion: '2024-11-05',
@@ -271,6 +272,7 @@ console.log(JSON.stringify({ type: 'text', text: 'pool answered', sessionID: 'se
     } finally {
       server.stdin.end();
       server.kill('SIGTERM');
+      await closed;
       fs.rmSync(home.dir, {
         recursive: true,
         force: true,

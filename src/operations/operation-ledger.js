@@ -69,14 +69,11 @@ export class OperationLedger {
     this._now = now;
     this.host = host;
     this._signalsCache = null;
-    this._policyCache = null;
   }
 
   /** @returns {import('./profiles.js').HostResourcesPolicy} */
   policy() {
-    let now = this._now();
-    if (!this._policyCache || now - this._policyCache.at > CACHE_MS) this._policyCache = { at: now, value: this._readPolicy() };
-    return this._policyCache.value;
+    return this._readPolicy();
   }
 
   /** @returns {import('./host-signals.js').HostSignals} */
@@ -86,10 +83,9 @@ export class OperationLedger {
     return this._signalsCache.value;
   }
 
-  /** Drop the cached signals and policy (tests that change injected metrics). */
+  /** Drop the cached signals (tests that change injected metrics). */
   invalidate() {
     this._signalsCache = null;
-    this._policyCache = null;
   }
 
   /**
@@ -100,9 +96,10 @@ export class OperationLedger {
    */
   async transact(fn) {
     let signals = this.signals();
-    let policy = this.policy();
     let table = this._readTable();
     let outcome = await this.ledger.transaction((data) => {
+      // A budget reduction saved while waiting for the lock applies to this decision.
+      let policy = this.policy();
       let now = this._now();
       data.operations ??= {};
       let operations = data.operations;

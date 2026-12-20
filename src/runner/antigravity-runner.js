@@ -8,7 +8,7 @@ import { createAntigravityEnv, cleanupTmpConfig, createProviderRuntimeEnv } from
 import { resolvePortalUrl } from './url-resolver.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { withTeamInstructions } from './team-instructions.js';
-import { startFreshSessionOnMissing } from './missing-session.js';
+import { sessionDiagnostic, startFreshSessionOnMissing } from './missing-session.js';
 import { createAntigravityStreamNormalizer } from './antigravity-stream.js';
 
 const ANTIGRAVITY_BINARY = 'agy';
@@ -208,10 +208,18 @@ export function runAntigravityStreaming({ prompt, fallbackPrompt = null, cwd, mo
     let hasReceivedData = false;
     let stepCount = 0;
     let normalizeEvent = createAntigravityStreamNormalizer();
+    let pendingFailure = null;
+    let resumeOnly = Boolean(sessionId && !resumeFallbackAttempted);
     // The answer text streamed so far: the response of a run that ends before its result line.
     let deltaText = '';
 
     function acceptLine(parsed) {
+      if (resumeOnly) {
+        let failed = parsed.event === 'result' && parsed.result?.status === 'ERROR';
+        resumeOnly = !pendingFailure && failed && !parsed.result.num_turns
+          && !parsed.result.response && parsed.result.conversation_id === sessionId;
+        if (resumeOnly) pendingFailure = parsed.result.error;
+      }
       let step = parsed.event === 'step_update' && parsed.step_update?.step_type === 'agent_response' ? parsed.step_update : null;
       deltaText += step?.text_delta ?? '';
       if (
@@ -229,7 +237,7 @@ export function runAntigravityStreaming({ prompt, fallbackPrompt = null, cwd, mo
       for (let event of normalizeEvent(parsed)) {
         events.push(event);
         if (taskId && event.session_id) setTaskSessionId(taskId, event.session_id);
-        if (taskId) pushTaskEvent(taskId, event);
+        if (taskId && !resumeOnly) pushTaskEvent(taskId, event);
       }
     }
 
@@ -351,7 +359,10 @@ export function runAntigravityStreaming({ prompt, fallbackPrompt = null, cwd, mo
         taskId,
         sessionId,
         resumeFallbackAttempted,
-        missing: code !== 0 && isMissingConversationError(stderrData),
+        result,
+        missing: resumeOnly && result.exitCode > 0 && !plainText.trim() && result.errors.length > 0
+          && result.errors.every(message =>
+            sessionDiagnostic(message) === `conversation "${sessionId}" not found`),
         notice: `[RECOVER] Antigravity conversation ${sessionId} was not found; starting a fresh Antigravity conversation.`,
       })) {
         resolved = true;
@@ -377,6 +388,9 @@ export function runAntigravityStreaming({ prompt, fallbackPrompt = null, cwd, mo
         }).then(resolve);
         return;
       }
+      if (taskId && pendingFailure) {
+        pushTaskEvent(taskId, { type: 'error', message: pendingFailure });
+      }
       if (resolved) {
         if (taskId) updateTaskResult(taskId, result);
         return;
@@ -388,10 +402,6 @@ export function runAntigravityStreaming({ prompt, fallbackPrompt = null, cwd, mo
 
     child.stdin.end();
   });
-}
-
-function isMissingConversationError(stderrData) {
-  return /conversation "[^"]*" not found/.test(stderrData);
 }
 
 export function listAntigravitySessions() {

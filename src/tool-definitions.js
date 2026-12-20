@@ -258,7 +258,7 @@ export function getToolDefinitions(ctx = {}) {
   {
     name: 'consult_peer',
     description: [
-      'Peer consultation for architectural/technical consensus, run on an enabled provider at the architecture tier of the model routing policy.',
+      'Read-only peer consultation at the consult stage. With no explicit target, uses the active group consult binding when configured.',
       'Use during PLANNING phase to validate proposals before implementation.',
       'Supports iterative rounds: send proposal, get feedback, revise, resend until AGREE.',
       'The peer responds with a structured verdict: AGREE, SUGGEST_CHANGES, or DISAGREE.',
@@ -274,7 +274,7 @@ export function getToolDefinitions(ctx = {}) {
         proposal: { type: 'string', description: 'Your technical proposal or architectural decision to review.' },
         previous_rounds: { type: 'string', description: 'Summary of previous discussion rounds (if iterating toward consensus).' },
         cwd: { type: 'string', description: 'Working directory for file access. Defaults to current working directory.' },
-        provider: { type: 'string', enum: ['codex', 'antigravity', 'claude'], description: `Peer provider. ${PROVIDER_DEFAULT_NOTE}` },
+        provider: { type: 'string', enum: ['codex', 'claude'], description: 'Enabled peer provider with consultation tool grants.' },
         model: { type: 'string', description: 'Model override. Default: the routing policy model for the consult stage.' },
         timeout: { type: 'number', description: 'Run time in seconds, at most the hard limit. Default: the run time limit.' },
         parent_task_id: { type: 'string', description: 'Task id of the initiator; the consultation becomes its child and its cost is added to it.' },
@@ -303,6 +303,11 @@ export function getToolDefinitions(ctx = {}) {
       type: 'object',
       properties: {
         task_id: { type: 'string', description: 'Task ID returned by delegate_task, delegate_task_readonly, or consult_peer.' },
+        format: {
+          type: 'string',
+          enum: ['portal-session/v1'],
+          description: 'Return status and settled task effects in structuredContent. Omit for the usual text report.',
+        },
       },
       required: ['task_id'],
     },
@@ -671,6 +676,7 @@ export function getToolDefinitions(ctx = {}) {
         name: { type: 'string', description: 'Group name (e.g. "backend-team", "qa-group").' },
         provider: { type: 'string', enum: ['codex', 'antigravity', 'opencode', 'claude'], description: `Default CLI provider for agents in this group. ${PROVIDER_DEFAULT_NOTE}` },
         model: { type: 'string', description: 'Default model for agents in this group. Use "default" for provider default.' },
+        ...PROVIDER_REASONING_EFFORT_PROPERTY,
         profiles: {
           type: 'array',
           items: {
@@ -692,6 +698,7 @@ export function getToolDefinitions(ctx = {}) {
             properties: {
               provider: { type: 'string', enum: ['codex', 'antigravity', 'opencode', 'claude'] },
               model: { type: 'string' },
+              ...PROVIDER_REASONING_EFFORT_PROPERTY,
               profiles: {
                 type: 'array',
                 items: {
@@ -709,6 +716,7 @@ export function getToolDefinitions(ctx = {}) {
               max_agents: { type: 'number' },
               timeout: { type: 'number' },
               rotation_mode: { type: 'string', enum: ['error_fallback', 'round_robin'] },
+              tolerances: { type: 'object', description: 'Tolerances of this role (positive integers).' },
             },
           },
           description: 'Per-role provider/model/fallback bindings inside this resource group (e.g. main, orchestrate, execute, audit, consult).',
@@ -721,6 +729,7 @@ export function getToolDefinitions(ctx = {}) {
         timeout: { type: 'number', description: 'Default timeout in seconds for tasks in this group.' },
         include_dirs: { type: 'array', items: { type: 'string' }, description: 'Additional directories agents in this group can access.' },
         allowed_tools: { type: 'array', items: { type: 'string' }, description: 'Provider tool allowlist for compatible runners. For Claude, entries are passed to --allowedTools.' },
+        tolerances: { type: 'object', description: 'Tolerances of the work run on this group: maxAttempts, environmentFailureLimit, backoffMs, maxBackoffMs, orchestratorReturnCap, auditStartRetries, auditStartRetryMs, lostTaskResumeLimit, runStaleMs, heartbeatFreshnessMs, columnStaleAgeMs (positive integers; unset keeps the host default).' },
         rotation_mode: { type: 'string', enum: ['error_fallback', 'round_robin'], description: 'Profile rotation strategy. Default: error_fallback.' },
         model_tier: { type: 'string', description: 'Logical tier label for UI/docs, e.g. fast, standard, advanced.' },
         opencode_catalog_override: { type: 'boolean', description: 'Explicitly declare the selected model in the process-local OpenCode catalog. Use only for an exact provider/model route owned by this group.' },

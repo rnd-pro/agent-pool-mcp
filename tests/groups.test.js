@@ -67,6 +67,28 @@ describe('groups.js', () => {
     }
   });
 
+  it('round-trips role effort, the subagent column and assignment ownership across clone and rename', async () => {
+    let { assignCloudAgent, copyGroup, resolveGroupRole } = await import('../src/tools/groups.js');
+    createGroup(TEST_CWD, {
+      name: 'role-source',
+      provider: 'codex',
+      model: 'fixture',
+      reasoningEffort: 'high',
+      roles: { execute: { provider: 'codex', model: 'fixture', reasoningEffort: 'low' } },
+    });
+    assignCloudAgent(TEST_CWD, 'worker', 'role-source', 'subagent');
+    copyGroup(TEST_CWD, 'role-source', 'role-copy');
+    assert.equal(getGroup(TEST_CWD, 'role-copy').__agentColumns, undefined);
+    assert.throws(() => copyGroup(TEST_CWD, 'role-source', 'role-copy'), /exists/);
+    copyGroup(TEST_CWD, 'role-source', 'role-renamed', true);
+    let group = getGroup(TEST_CWD, 'role-renamed');
+    assert.equal(group.__agentColumns.worker, 'subagent');
+    assert.equal(resolveGroupRole(group, 'execute').reasoningEffort, 'low');
+    assert.equal(resolveGroupRole(group, 'audit').reasoningEffort, 'high');
+    deleteGroup(TEST_CWD, 'role-renamed');
+    deleteGroup(TEST_CWD, 'role-copy');
+  });
+
   it('createGroup creates a group with rotation settings', () => {
     const res = createGroup(TEST_CWD, {
       name: 'test-group',
@@ -331,14 +353,30 @@ describe('groups.js', () => {
     }
   });
 
-  it('reasoningEffort on profiles, top level and roles survives createGroup and getGroup', () => {
+  it('refuses a cleared Portal column before any fallback to the generic group model', async () => {
     createGroup(TEST_CWD, {
+      name: 'missing-route',
+      provider: 'codex',
+      model: 'fixture',
+      roles: { execute: { provider: 'codex', model: 'fixture' }, review: { profiles: [] } },
+    });
+    let result = await callTool('delegate_task', {
+      cwd: TEST_CWD, prompt: 'fixture', context_mode: 'off', stage: 'execute',
+      resource_group: 'missing-route', resource_group_role: 'review',
+    });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /explicit profile for role review/);
+  });
+
+  it('keeps profile, group and role effort through the create_group handler', async () => {
+    await callTool('create_group', {
+      cwd: TEST_CWD,
       name: 'effort-group',
       reasoningEffort: 'high',
       profiles: [{ provider: 'codex', model: 'gpt-5.5', reasoningEffort: 'xhigh' }],
       roles: { execute: { provider: 'claude', model: 'claude-haiku-5-5', reasoningEffort: 'low' } },
     });
-    const group = getGroup(TEST_CWD, 'effort-group');
+    let group = getGroup(TEST_CWD, 'effort-group');
     assert.equal(group.reasoningEffort, 'high');
     assert.equal(group.profiles[0].reasoningEffort, 'xhigh');
     assert.equal(group.roles.execute.reasoningEffort, 'low');

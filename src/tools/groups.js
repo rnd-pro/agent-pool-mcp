@@ -9,7 +9,8 @@
 import fs from 'node:fs';
 import { createSafeJsonFile } from '../isolation/safe-json-file.js';
 import { readStateJson } from '../isolation/state-file.js';
-import { ensureDirFor, getGlobalConfigPath, getPortalStatePath } from '../runtime/paths.js';
+import { ensureDirFor, getGlobalConfigPath, getPortalStatePath, readPortalConfig } from '../runtime/paths.js';
+import { explicitModel } from '../runner/model-routing.js';
 import { defaultProvider, isProviderEnabled } from '../runner/provider-policy.js';
 
 const GROUPS_FILE = 'resource-groups.json';
@@ -34,6 +35,29 @@ export const BUILTIN_GROUP_IDS = Object.freeze([
 
 const GROUP_NAME_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
+const TOLERANCE_KEYS = [
+  'maxAttempts', 'environmentFailureLimit', 'backoffMs', 'maxBackoffMs', 'orchestratorReturnCap',
+  'auditStartRetries', 'auditStartRetryMs', 'lostTaskResumeLimit', 'runStaleMs', 'heartbeatFreshnessMs', 'columnStaleAgeMs',
+];
+
+/**
+ * The tolerances a resource group (or one of its roles) sets for the work done on its models: how many attempts a
+ * card gets, how many failures of the environment it survives, how long a retry waits, how many returns an orchestrator
+ * gets, how often an audit start is retried, how long a run may be silent. Only positive integers are kept; an unset key leaves the host's default.
+ *
+ * @param {object|null|undefined} value
+ * @returns {{maxAttempts?: number, environmentFailureLimit?: number, backoffMs?: number, maxBackoffMs?: number, orchestratorReturnCap?: number}|null}
+ */
+export function normalizeTolerances(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  let result = {};
+  for (let key of TOLERANCE_KEYS) {
+    let number = Number(value[key]);
+    if (Number.isInteger(number) && number >= 1) result[key] = number;
+  }
+  return Object.keys(result).length > 0 ? result : null;
+}
+
 function normalizeRoleEntry(entry) {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
   let profiles = Array.isArray(entry.profiles) ? entry.profiles : [];
@@ -48,6 +72,7 @@ function normalizeRoleEntry(entry) {
     timeout: entry.timeout ?? null,
     allowed_tools: normalizeStringList(entry.allowed_tools || entry.allowedTools),
     rotation_mode: entry.rotation_mode || 'error_fallback',
+    tolerances: normalizeTolerances(entry.tolerances),
   };
 }
 
@@ -64,6 +89,19 @@ function normalizeGroupRoles(roles) {
 }
 
 /**
+ * Check the actual binding before applying inherited limits or effort. A partial
+ * fallback chain must not silently drop a route or inherit the group's model.
+ * @param {object|null|undefined} role
+ * @returns {object[]}
+ */
+export function boundRoleProfiles(role) {
+  let profiles = role?.profiles?.length ? role.profiles : [role];
+  let configured = profile => typeof profile?.provider === 'string' && profile.provider.trim()
+    && typeof profile.model === 'string' && explicitModel(profile.model);
+  return Array.isArray(profiles) && profiles.every(configured) ? profiles : [];
+}
+
+/**
  * Resolve role-specific config within a resource group, falling back to the group's top-level defaults.
  *
  * @param {object|null|undefined} group
@@ -73,21 +111,82 @@ function normalizeGroupRoles(roles) {
 export function resolveGroupRole(group, roleOrStage) {
   if (!group || typeof group !== 'object') return null;
   let key = typeof roleOrStage === 'string' ? roleOrStage.trim().toLowerCase() : '';
-  let roleEntry = key && group.roles && typeof group.roles === 'object' ? group.roles[key] : null;
+  let roleEntry = key && Object.hasOwn(group.roles ?? {}, key) ? group.roles[key] : null;
   if (!roleEntry) return group;
   return {
     ...group,
     provider: roleEntry.provider || group.provider || null,
     model: roleEntry.model || group.model || null,
+    reasoningEffort: roleEntry.reasoningEffort ?? group.reasoningEffort ?? null,
     profiles: Array.isArray(roleEntry.profiles) && roleEntry.profiles.length > 0
       ? roleEntry.profiles
-      : (Array.isArray(group.profiles) ? group.profiles : []),
+      : roleEntry.provider && roleEntry.model ? [] : (Array.isArray(group.profiles) ? group.profiles : []),
     approval_mode: roleEntry.approval_mode || group.approval_mode || null,
     max_agents: roleEntry.max_agents ?? group.max_agents ?? null,
     timeout: roleEntry.timeout ?? group.timeout ?? null,
     allowed_tools: roleEntry.allowed_tools || group.allowed_tools || null,
     rotation_mode: roleEntry.rotation_mode || group.rotation_mode || 'error_fallback',
+    tolerances: normalizeTolerances({ ...group.tolerances, ...roleEntry.tolerances }),
   };
+}
+
+/**
+ * Prefer the column binding. The workflow stage still controls permissions, skills and tier.
+ * @param {object|null} group
+ * @param {string|null|undefined} column
+ * @param {string|null|undefined} stage
+ * @returns {string|null|undefined}
+ */
+export function groupRoleKey(group, column, stage) {
+  let key = String(column || '').toLowerCase();
+  return key && Object.hasOwn(group?.roles ?? {}, key) ? key : stage;
+}
+
+/**
+ * Resolve the effort used to compare an execute choice with its current group binding.
+ * @param {object} profile
+ * @param {object} binding
+ * @returns {string} The configured effort or the provider default.
+ */
+export function groupProfileEffort(profile, binding) {
+  if (!['codex', 'claude'].includes(profile.provider)) return 'default';
+  return profile.reasoningEffort ?? profile.reasoning_effort ?? binding.reasoningEffort ?? 'default';
+}
+
+/**
+ * The profiles of the resolved role that follow a primary route already chosen by the caller (the Portal's route or an
+ * explicit provider and model). They are tried only after the primary fails. Only when the primary is one of the role's
+ * own profiles and the role rotates on error; an unrelated explicit target gets no fallback.
+ *
+ * @param {{provider?: string|null, model?: string|null}} primary
+ * @param {object|null} resourceGroup a group already resolved for its role
+ * @returns {object[]}
+ */
+export function roleFallbackProfiles(primary, resourceGroup) {
+  if ((resourceGroup?.rotation_mode || 'error_fallback') !== 'error_fallback') return [];
+  let profiles = Array.isArray(resourceGroup?.profiles)
+    ? resourceGroup.profiles.filter(profile => profile?.provider)
+    : [];
+  let sameRoute = (a, b) => a.provider === b.provider && (a.model ?? null) === (b.model ?? null);
+  if (!profiles.some(profile => sameRoute(profile, primary))) return [];
+  return profiles.filter(profile => !sameRoute(profile, primary)).map(profile => ({ ...profile }));
+}
+
+/**
+ * The reasoning effort a resource group binds to a route: the effort of its role profile that runs the same
+ * provider and model, else the effort the role or the group sets itself. Null when none is bound.
+ *
+ * @param {object|null|undefined} group a group already resolved for its role (resolveGroupRole)
+ * @param {{provider?: string|null, model?: string|null}} route
+ * @returns {string|null}
+ */
+export function groupRouteReasoningEffort(group, route) {
+  if (!group || typeof group !== 'object') return null;
+  let effortOf = entry => entry?.reasoningEffort ?? entry?.reasoning_effort ?? null;
+  let profiles = Array.isArray(group.profiles) ? group.profiles : [];
+  let match = profiles.find(profile => profile?.provider === route?.provider && (profile.model ?? null) === (route?.model ?? null))
+    ?? profiles.find(profile => profile?.provider === route?.provider && !profile.model);
+  return effortOf(match) ?? effortOf(group) ?? null;
 }
 
 /**
@@ -207,7 +306,8 @@ function normalizeStringList(value) {
  */
 export function createGroup(cwd, config) {
   const groups = loadGroups(cwd);
-  const existed = !!groups[config.name];
+  const existed = Object.hasOwn(groups, config.name);
+  if (config.name === 'none') throw new Error('Reserved group name.');
   if (!existed && !(typeof config.name === 'string' && GROUP_NAME_PATTERN.test(config.name))) {
     throw new Error(`Invalid group name "${config.name}". Use kebab-case: lowercase letters and digits separated by single hyphens (e.g. "my-team").`);
   }
@@ -233,6 +333,7 @@ export function createGroup(cwd, config) {
     model_tier: config.model_tier || null,
     opencode_catalog_override: config.opencode_catalog_override === true || config.opencodeCatalogOverride === true,
     rotation_mode: config.rotation_mode || 'error_fallback',
+    tolerances: normalizeTolerances(config.tolerances),
     created_at: existed ? groups[config.name].created_at : new Date().toISOString(),
     updated_at: new Date().toISOString(),
   };
@@ -248,7 +349,7 @@ export function assignCloudAgent(cwd, slug, group, column = undefined) {
     if (column !== undefined) {
       if (!group) throw new Error('A column assignment requires a resource group');
       let config = groups[group];
-      if (column && !['main', 'orchestrate', 'execute', 'audit', 'consult'].includes(column)
+      if (column && !DEFAULT_GROUP_ROLES.includes(column)
         && !Object.hasOwn(config.roles ?? {}, column)) throw new Error('Unknown role column');
       config.__agentColumns = { ...config.__agentColumns, [slug]: column };
       return;
@@ -287,7 +388,35 @@ export function listGroups(cwd) {
  */
 export function getGroup(cwd, name) {
   const groups = loadGroups(cwd);
-  return groups[name] || null;
+  return Object.hasOwn(groups, name) ? groups[name] : null;
+}
+
+/**
+ * Copy a group. Agent assignments follow a rename and are omitted from a clone.
+ * @param {string} cwd Project directory
+ * @param {string} from Existing group name
+ * @param {string} to New group name
+ * @param {boolean} [rename] Move the group with its agent assignments.
+ * @returns {void}
+ * @throws {Error} If the source, destination or requested rename is invalid.
+ */
+export function copyGroup(cwd, from, to, rename = false) {
+  groupsFile(cwd).update(groups => {
+    if (!Object.hasOwn(groups, from)) throw new Error('Unknown resource group.');
+    if (typeof to !== 'string' || !GROUP_NAME_PATTERN.test(to) || to === 'none') throw new Error('Use a kebab-case group name.');
+    if (Object.hasOwn(groups, to)) throw new Error('This resource group already exists.');
+    if (rename && BUILTIN_GROUP_IDS.includes(from)) throw new Error('A built-in preset cannot be renamed.');
+    let updated_at = new Date().toISOString();
+    if (rename) {
+      groups[to] = { ...groups[from], updated_at };
+      delete groups[from];
+    } else {
+      let clone = { ...groups[from], created_at: updated_at, updated_at };
+      delete clone.__agentAssignments;
+      delete clone.__agentColumns;
+      groups[to] = clone;
+    }
+  }, { reason: rename ? 'rename group' : 'clone group' });
 }
 
 /**
@@ -299,7 +428,10 @@ export function getGroup(cwd, name) {
  */
 export function deleteGroup(cwd, name) {
   const groups = loadGroups(cwd);
-  if (!groups[name]) return false;
+  if (!Object.hasOwn(groups, name)) return false;
+  if (BUILTIN_GROUP_IDS.includes(name) || readPortalConfig()?.agentPortal?.activeResourceGroup === name) {
+    throw new Error('Built-in and active resource groups cannot be deleted.');
+  }
   delete groups[name];
   saveGroups(cwd, groups);
   return true;

@@ -38,6 +38,25 @@ const TASK_TTL_MS = 10 * 60 * 1000;
  * @param {object} [metadata] - Additional routing metadata for inspection/resume
  */
 export function createTask(taskId, prompt, waitHint, approvalMode, cwd = process.cwd(), agentSlug = 'unknown', parentId = null, chatId = null, icon = null, color = null, resourceGroup = null, metadata = {}) {
+  let boardDesc = prompt || '';
+  let lastDoubleNewline = boardDesc.lastIndexOf('\n\n');
+  if (lastDoubleNewline > 0 && lastDoubleNewline < boardDesc.length - 2) {
+    boardDesc = boardDesc.substring(lastDoubleNewline + 2);
+  }
+  if (boardDesc.length > 120) boardDesc = boardDesc.substring(0, 120) + '…';
+
+  getBoardStore(cwd).addNode({
+    id: taskId,
+    parentId,
+    chatId,
+    agentSlug,
+    icon: icon || 'smart_toy',
+    color: color || '#666',
+    description: boardDesc,
+    status: 'queued',
+    createdAt: new Date().toISOString(),
+  });
+
   taskStore.set(taskId, {
     cwd,
     status: 'running',
@@ -68,34 +87,11 @@ export function createTask(taskId, prompt, waitHint, approvalMode, cwd = process
     sessionId: metadata.sessionId ?? null,
     icon: icon || 'smart_toy',
     color: color || '#666',
-    description: null, // set below after cleaning
+    description: boardDesc,
     liveEvents: [],
     lastEventAt: null,
     stderr: '',
   });
-  
-  // Clean up description for board display: strip injected prefixes, truncate
-  let boardDesc = prompt || '';
-  // Remove [Agent Mode: ...] and [Workspace Scope ...] injected prefixes
-  let lastDoubleNewline = boardDesc.lastIndexOf('\n\n');
-  if (lastDoubleNewline > 0 && lastDoubleNewline < boardDesc.length - 2) {
-    boardDesc = boardDesc.substring(lastDoubleNewline + 2);
-  }
-  if (boardDesc.length > 120) boardDesc = boardDesc.substring(0, 120) + '…';
-  taskStore.get(taskId).description = boardDesc;
-  
-  getBoardStore(cwd).addNode({
-    id: taskId,
-    parentId,
-    chatId,
-    agentSlug,
-    icon: icon || 'smart_toy',
-    color: color || '#666',
-    description: boardDesc,
-    status: 'queued',
-    createdAt: new Date().toISOString()
-  });
-
   notifyTask(taskId, 'created', { meta: getTaskMeta(taskId) });
 }
 
@@ -215,6 +211,19 @@ export function recordConsultation(parentId, consultTaskId, stats) {
   if (entry.result?.stats) entry.result.stats.consultations = entry.consultations;
 }
 
+// Use the attempt that produced the result, including a provider fallback or late settlement.
+function recordResult(entry, result) {
+  entry.result = result;
+  if (!entry.routing) return;
+  let { billing, observed } = result?.stats ?? {};
+  if (observed?.apiKeySource) {
+    billing = observed.apiKeySource === 'none' ? 'subscription' : 'api';
+    if (observed.rateLimit?.isUsingOverage) billing = 'unknown';
+  }
+  if (billing !== 'subscription' && billing !== 'api') billing = 'unknown';
+  entry.routing = { ...entry.routing, billing };
+}
+
 /**
  * Mark a task as completed with result.
  *
@@ -225,7 +234,7 @@ export function completeTask(taskId, result) {
   const entry = taskStore.get(taskId);
   if (entry) {
     entry.status = 'done';
-    entry.result = result;
+    recordResult(entry, result);
     entry.completedAt = Date.now();
     entry.pid = result?.softTimeout ? entry.pid : null;
     ledgerRelease(entry);
@@ -256,7 +265,7 @@ export function updateTaskResult(taskId, result) {
   }
 
   if (entry && entry.status === 'done' && entry.result?.softTimeout) {
-    entry.result = result;
+    recordResult(entry, result);
     entry.completedAt = Date.now();
     entry.pid = null;
     if (result?.sessionId) entry.sessionId = result.sessionId;
@@ -297,7 +306,7 @@ export function failTask(taskId, errorMessage, result = null) {
   if (entry) {
     entry.status = 'error';
     entry.error = errorMessage;
-    entry.result = result;
+    recordResult(entry, result);
     entry.completedAt = Date.now();
     entry.pid = null;
     ledgerRelease(entry);

@@ -1,7 +1,10 @@
-
 import { spawn } from 'node:child_process';
 import { trackChild, killGroup, untrackChild } from './process-manager.js';
-import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
+import {
+  setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr,
+} from '../tools/results.js';
+import { readSessionStream, sessionDiagnostics } from './session-stream.js';
+import { runWithSessionRecovery } from './missing-session.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import { createOpenCodeEnv, cleanupTmpConfig, createProviderRuntimeEnv } from './provider-config.js';
@@ -143,11 +146,18 @@ function normalizeEvent(ev) {
   }
 }
 
-export async function runOpencodeStreaming(options) {
-  return runOpencodeStreamingInternal(options);
+/**
+ * @param {Record<string, any>} options
+ * @returns {Promise<object>}
+ */
+export function runOpencodeStreaming(options) {
+  return runWithSessionRecovery('OpenCode', options, runOpencodeAttempt);
 }
 
-async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessionId, taskId, skill, groupConfig, chat_id, taskSecret, teamInstructions = null, runContext = null, stage = null, runGuard = null, hardTimeoutSeconds = null }) {
+function runOpencodeAttempt({
+  prompt, cwd, model, timeout, sessionId, taskId, skill, groupConfig, chat_id, taskSecret,
+  teamInstructions = null, runContext = null, stage = null, runGuard = null, hardTimeoutSeconds = null,
+}, publish) {
   return new Promise((resolve, reject) => {
     let modelPool = isModelPoolModel(model) ? prepareModelPoolRun(model) : null;
     if (modelPool?.error) {
@@ -249,10 +259,8 @@ async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessi
 
     let events = [];
     let stderrData = '';
-    let buffer = '';
     let resolved = false;
     let detectedSessionId = null;
-    let hasReceivedData = false;
     let stepCount = 0;
 
     let watchdog = createProcessWatchdog(timeoutMs, () => {
@@ -295,68 +303,26 @@ async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessi
       });
     });
 
-    child.stdout.on('data', (chunk) => {
-      if (watchdog) watchdog.kick();
-      if (!hasReceivedData && taskId) {
-        hasReceivedData = true;
-        pushTaskEvent(taskId, {
-          type: 'message',
-          role: 'system',
-          content: '✅ Connected to OpenCode CLI...'
-        });
+    let stream = { provider: 'OpenCode CLI', taskId, watchdog };
+    let flush = readSessionStream(child.stdout, stream, parsed => {
+      events.push(parsed);
+      if (!detectedSessionId && parsed.sessionID) {
+        detectedSessionId = parsed.sessionID;
+        if (taskId) setTaskSessionId(taskId, detectedSessionId);
       }
-      buffer += chunk.toString();
-      let lines = buffer.split('\n');
-      buffer = lines.pop();
-
-      for (let line of lines) {
-        let trimmed = line.trim();
-        if (!trimmed) continue;
-
-        try {
-          let parsed = JSON.parse(trimmed);
-          events.push(parsed);
-
-          // Capture session ID from first event
-          if (!detectedSessionId && parsed.sessionID) {
-            detectedSessionId = parsed.sessionID;
-            if (taskId) setTaskSessionId(taskId, detectedSessionId);
-          }
-
-          // Max steps safety — kill runaway agents
-          if (parsed.type === 'step_finish') {
-            stepCount++;
-            if (stepCount >= config.limits.maxSteps && child.exitCode === null) {
-              console.error(`[opencode-runner] MAX STEPS (${config.limits.maxSteps}) reached — killing PID ${child.pid}`);
-              killGroup(child.pid);
-            }
-          }
-
-          // Normalize and push to task tracker for live streaming
-          if (taskId) {
-            let normalized = normalizeEvent(parsed);
-            if (normalized) {
-              if (Array.isArray(normalized)) {
-                normalized.forEach(n => pushTaskEvent(taskId, n));
-              } else {
-                pushTaskEvent(taskId, normalized);
-              }
-            }
-          }
-        } catch (err) {
-          console.error(`[opencode-runner] Failed to parse JSON:`, trimmed, err.message);
+      if (parsed.type === 'step_finish') {
+        stepCount++;
+        if (stepCount >= config.limits.maxSteps && child.exitCode === null) {
+          console.error(`[opencode-runner] Max steps reached. Stopping PID ${child.pid}`);
+          killGroup(child.pid);
         }
       }
+      publish(normalizeEvent(parsed));
     });
 
-    child.stderr.on('data', (chunk) => {
-      // Stderr is diagnostic output, not proof of substantive agent progress.
-      let text = chunk.toString();
-      // Filter out opencode INFO lines — they're noisy and not errors
-      if (!text.startsWith('INFO ')) {
-        stderrData += text;
-        if (taskId) pushTaskStderr(taskId, text);
-      }
+    child.stderr.setEncoding('utf8').on('data', text => {
+      stderrData += text;
+      if (taskId && !text.startsWith('INFO ')) pushTaskStderr(taskId, text);
     });
 
     child.on('close', (code) => {
@@ -365,20 +331,14 @@ async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessi
 
       // Remove isolated config temp dir
       if (hubTmpDir) {
-        try { cleanupTmpConfig(hubTmpDir); } catch (e) { /* non-critical */ }
+        try { cleanupTmpConfig(hubTmpDir); } catch { /* non-critical */ }
       }
 
-      if (buffer.trim()) {
-        try {
-          let parsed = JSON.parse(buffer.trim());
-          events.push(parsed);
-          if (!detectedSessionId && parsed.sessionID) {
-            detectedSessionId = parsed.sessionID;
-            if (taskId) setTaskSessionId(taskId, detectedSessionId);
-          }
-        } catch (err) {
-          console.error(`[opencode-runner] Failed to parse JSON:`, buffer.trim(), err.message);
-        }
+      flush();
+      let errors = extractErrors(events);
+      if (code !== 0) {
+        let diagnostics = stderrData.split('\n').filter(line => !line.startsWith('INFO ')).join('\n');
+        errors.push(...sessionDiagnostics(diagnostics, code, taskSecret));
       }
 
       let result = {
@@ -387,7 +347,7 @@ async function runOpencodeStreamingInternal({ prompt, cwd, model, timeout, sessi
         stats: extractStats(events),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
-        errors: extractErrors(events),
+        errors,
         exitCode: code,
         totalEvents: events.length,
         ...runLimitRecord(watchdog),

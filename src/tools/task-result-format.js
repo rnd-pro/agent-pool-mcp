@@ -4,21 +4,47 @@
  * @module agent-pool/tools/task-result-format
  */
 
-import { getSystemLoad } from '../runner/process-manager.js';
+import { getSystemLoad, isRateLimitDiagnostic, parseRetryDelayMs } from '../runner/process-manager.js';
 import { readTaskResult } from '../runner/result-store.js';
 import { preview, taskStore } from './task-store.js';
+import { privateSessionField } from './session-fields.js';
 import { classifyError, COACHING_HINTS } from './task-error-hints.js';
+
+// The journal consumes settled effects only. Never copy a task record, prompt, CLI environment,
+// working directory, session handle or a running task's raw events into this response.
+function sessionResult(taskId, entry) {
+  let status = entry?.status ?? 'unknown';
+  let result = {};
+  if (entry?.result && ['done', 'error'].includes(status)) {
+    for (let key of [
+      'response', 'errors', 'warnings', 'exitCode', 'toolCalls', 'toolResults', 'stats', 'effortCheck',
+      'routeViolation', 'routeCheck', 'suspended', 'projectTransactions',
+    ]) {
+      if (entry.result[key] !== undefined) result[key] = entry.result[key];
+    }
+  }
+  let data = {
+    schema: 'portal-session/v1', taskId, status, result,
+    ...(entry?.approvalMode ? { mode: entry.approvalMode } : {}),
+    ...(status === 'error' ? { error: entry.error } : {}),
+  };
+  let structuredContent = JSON.parse(JSON.stringify(data, (key, value) =>
+    privateSessionField(key) ? undefined : value));
+  return { content: [{ type: 'text', text: status }], structuredContent };
+}
 
 /**
  * Format task result for MCP response.
  * When task is running, returns coaching hints to encourage parallel work.
  *
  * @param {string} taskId
- * @returns {{content: Array<{type: string, text: string}>, isError?: boolean}}
+ * @param {{structured?: boolean}} [options]
+ * @returns {{content: Array<{type: string, text: string}>, isError?: boolean, structuredContent?: object}}
  */
-export function formatTaskResult(taskId) {
+export function formatTaskResult(taskId, { structured = false } = {}) {
   // A result persisted before an Agent Pool restart is still answered.
-  const entry = taskStore.get(taskId) ?? readTaskResult(taskId);
+  let entry = taskStore.get(taskId) ?? readTaskResult(taskId);
+  if (structured) return sessionResult(taskId, entry);
   if (!entry) {
     return {
       content: [{ type: 'text', text: `❌ Task not found: \`${taskId}\`` }],
@@ -37,8 +63,8 @@ export function formatTaskResult(taskId) {
   }
 
   if (entry.status === 'error') {
-    const errorText = entry.error ?? 'Unknown error';
-    const retryHint = classifyError(errorText);
+    let errorText = entry.error ?? 'Unknown error';
+    let retryHint = classifyError(errorText, entry.result?.provider ?? entry.provider);
     return {
       content: [
         { type: 'text', text: `❌ Task failed: ${errorText}\n\n${retryHint}` },
@@ -85,10 +111,10 @@ function formatRunningTaskResult(entry) {
           shortDetail = ` → ${display}`;
         }
 
-        // Find matching tool_result by tool_id
         let resultInfo = '';
-        if (t.tool_id) {
-          const result = toolResults.find((r) => r.tool_id === t.tool_id);
+        let id = t.id ?? t.tool_id;
+        if (id) {
+          let result = toolResults.find(r => (r.tool_use_id ?? r.tool_id) === id);
           if (result) {
             // Calculate duration from timestamps
             if (t.timestamp && result.timestamp) {
@@ -132,37 +158,16 @@ function formatRunningTaskResult(entry) {
     }
   }
 
-  // Stderr diagnostics — parse rate limits, extract actionable info
   let stderrInfo = '';
   if (entry.stderr) {
-    const raw = entry.stderr;
-
-    // Count rate limit occurrences
-    const rateLimitCount = (raw.match(/429|Too Many Requests|RESOURCE[_ ]EXHAUSTED/gi) || []).length;
-
-    // Forward-compatible: extract retry delay if present in stderr.
-    // Currently Google SDK does NOT include retryDelayMs in console.error output,
-    // but if Antigravity CLI or SDK adds it in the future, this parser will pick it up.
-    // Supported formats:
-    // retryDelay: '42s'  (Google API RetryInfo)
-    // retryDelayMs: 42000  (Antigravity CLI error object)
-    // Retry-After: 30  (HTTP header)
-    let retrySeconds = null;
-    const msMatch = raw.match(/retryDelayMs[:"'\s]*(\d+)/i);
-    const secMatch = raw.match(/retryDelay[:"'\s]*'?(\d+)s'?/i);
-    const headerMatch = raw.match(/Retry-After[:"'\s]*(\d+)/i);
-    if (msMatch) retrySeconds = Math.ceil(parseInt(msMatch[1]) / 1000);
-    else if (secMatch) retrySeconds = parseInt(secMatch[1]);
-    else if (headerMatch) retrySeconds = parseInt(headerMatch[1]);
-
+    let raw = entry.stderr;
+    let rateLimitCount = raw.split('\n').filter(isRateLimitDiagnostic).length;
     if (rateLimitCount > 0) {
-      const parts = [`⚡ Rate limited (429 × ${rateLimitCount})`];
-      if (retrySeconds) {
-        const resetAt = new Date(Date.now() + retrySeconds * 1000);
-        const resetTime = resetAt.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
-        parts.push(`resets ~${resetTime} (${retrySeconds}s)`);
+      let delay = parseRetryDelayMs(raw);
+      stderrInfo = `\n⚡ Rate limited (×${rateLimitCount})`;
+      if (delay > 0 && Number.isFinite(delay)) {
+        stderrInfo += ` — reported retry delay ${Math.ceil(delay / 1000)}s`;
       }
-      stderrInfo = `\n${parts.join(' — ')}`;
     } else {
       // Show other errors (non-rate-limit)
       const lines = raw.trim().split('\n')
@@ -245,8 +250,8 @@ function formatCompletedTaskResult(entry) {
         }
       }
     }
-    const errorSignal = (result.errors ?? []).join(' ');
-    sections.push(`### Recovery\n\n${classifyError(errorSignal || `exit code ${result.exitCode}`)}`);
+    let signal = (result.errors ?? []).join(' ') || `exit code ${result.exitCode}`;
+    sections.push(`### Recovery\n\n${classifyError(signal, result.provider ?? entry.provider)}`);
   }
 
   if (result.response) {
@@ -259,7 +264,8 @@ function formatCompletedTaskResult(entry) {
   if (result.errors?.length > 0 && result.response) {
     sections.push(`## Errors\n\n${result.errors.join('\n')}`);
   }
-  const statParts = [];
+  let statParts = [];
+  for (let warning of result.warnings ?? []) statParts.push(`- Warning: ${warning}`);
   if (entry.approvalMode) statParts.push(`- Mode: ${entry.approvalMode}`);
   if (result.sessionId) statParts.push(`- Session ID: \`${result.sessionId}\``);
   if (entry.provider) statParts.push(`- Provider: ${entry.provider}`);

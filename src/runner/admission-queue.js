@@ -111,11 +111,20 @@ function upsertWaiter(ledger, request, refusal, holder) {
  * @param {AdmissionRequest} request
  * @param {{pid: number, host: string, generation: string, now: number, isAlive: Function}} holder
  * @param {(runningTaskCount: number) => ReturnType<typeof evaluateHostAdmission>} evaluate
- * @returns {{admitted: true, slot: object, load: object|null} | ({admitted: false, position?: number} & import('./host-admission.js').AdmissionRefusal)}
+ * @returns {{admitted: true, slot: object, load: object|null} | ({admitted: false, position?: number, existingTaskId?: string} & import('./host-admission.js').AdmissionRefusal)}
  */
 export function decideAdmission(ledger, request, holder, evaluate) {
   let existing = ledger.slots[request.admissionId];
   if (existing) {
+    // A board retry has a fresh proposed task id. Only the original task owns the slot.
+    if (request.taskId && existing.taskId !== request.taskId) {
+      let sameProject = (existing.project ?? null) === (request.project ?? null);
+      return {
+        admitted: false,
+        ...admissionRefusal('queued', 'This admission is already in use. Task not started.', { now: holder.now }),
+        ...(sameProject && existing.taskId ? { existingTaskId: existing.taskId } : {}),
+      };
+    }
     delete ledger.waiters[request.admissionId];
     return {
       admitted: true,
@@ -212,6 +221,46 @@ export async function admitAgent(request, { ledger = getSlotLedger(), evaluate =
       admitted: false,
       ...admissionRefusal('queued', `⏸️ The admission ledger is busy (${error.code ?? error.message}). Task not started; it retries shortly.`),
     };
+  }
+}
+
+/**
+ * @param {string} admissionId
+ * @param {string} taskId
+ * @returns {Promise<void>}
+ */
+export async function releaseUnstarted(admissionId, taskId) {
+  let ledger = getSlotLedger();
+  let released = await ledger.transaction((data, holder) => {
+    let slot = data.slots[admissionId];
+    let waiter = data.waiters[admissionId];
+    if (slot?.status === 'reserved' && slot.taskId === taskId
+      && slot.generation === holder.generation) {
+      delete data.slots[admissionId];
+    } else if (waiter?.taskId === taskId && (!waiter.durable
+      || (waiter.ownerPid === holder.pid && waiter.ownerHost === holder.host))) {
+      delete data.waiters[admissionId];
+    } else {
+      return false;
+    }
+    removeWaiterSpec(admissionId, { ledger });
+    return true;
+  });
+  if (released) admissionEvents.emit('released', admissionId);
+}
+
+/**
+ * @param {string} admissionId
+ * @param {string} taskId
+ * @param {() => void} register
+ * @returns {Promise<void>}
+ */
+export async function registerAdmission(admissionId, taskId, register) {
+  try {
+    register();
+  } catch (error) {
+    await releaseUnstarted(admissionId, taskId);
+    throw error;
   }
 }
 

@@ -4,6 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { resetConfig } from '../src/runner/config.js';
+import { codexSnapshot, codexTurnDiagnostics } from '../src/runner/codex-stream-events.js';
+
+const CATALOG_FAILURE = '2026-12-19T10:51:23.880996Z ERROR codex_models_manager::manager: '
+  + 'failed to refresh available models: unexpected status 401 Unauthorized: expired, url: private';
 
 let oldPath;
 let oldArgsFile;
@@ -36,16 +40,31 @@ if (process.env.CODEX_RUNNER_ARGS_FILE) {
 if (process.env.CODEX_RUNNER_ENV_FILE) {
   fs.writeFileSync(process.env.CODEX_RUNNER_ENV_FILE, JSON.stringify({
     NPM_CONFIG_CACHE: process.env.NPM_CONFIG_CACHE || null,
-    npm_config_cache: process.env.npm_config_cache || null
+    npm_config_cache: process.env.npm_config_cache || null,
+    taskIdentityPreserved: process.env.AGENT_PORTAL_TASK_SECRET === 'fixture-task-identity'
   }));
 }
 if (process.env.CODEX_RUNNER_STDERR) {
   process.stderr.write(process.env.CODEX_RUNNER_STDERR);
 }
+const missingSessionError = 'Error: thread/resume: thread/resume failed: '
+  + 'no rollout found for thread id stale-thread (code -32600)';
 if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
   process.exit(2);
-} else if (process.env.CODEX_RUNNER_MODE === 'missing-rollout-on-resume' && process.argv.includes('resume')) {
-  process.stderr.write('Error: thread/resume: thread/resume failed: no rollout found for thread id stale-thread (code -32600)\\n');
+} else if (process.env.CODEX_RUNNER_MODE === 'missing-rollout-on-resume'
+  && process.argv.includes('resume')) {
+  process.stderr.write(missingSessionError);
+  process.exit(1);
+} else if (['resume-other-error', 'resume-tool-before-error']
+  .includes(process.env.CODEX_RUNNER_MODE)) {
+  if (process.env.CODEX_RUNNER_MODE === 'resume-tool-before-error') {
+    console.log(JSON.stringify({
+      type: 'item.started', item: { type: 'command_execution', command: 'pwd' },
+    }));
+    process.stderr.write(missingSessionError);
+  } else {
+    process.stderr.write('Error: unexpected failure');
+  }
   process.exit(1);
 } else if (process.env.CODEX_RUNNER_MODE === 'bootstrap-stall') {
   console.log(JSON.stringify({ type: 'session_meta', payload: {} }));
@@ -57,6 +76,22 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
 } else if (process.env.CODEX_RUNNER_MODE === 'silent-after-start') {
   console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thread-test' }));
   setInterval(() => {}, 1000);
+} else if (process.env.CODEX_RUNNER_MODE === 'follow-up-plan') {
+  console.log(JSON.stringify({ type: 'turn.started' }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', phase: 'commentary', text: 'Inspecting' } }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'command_execution', status: 'failed', exit_code: 1 } }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', phase: 'final_answer', text: '{"status":"needs_follow_up","plan":"Delegate implementation"}' } }));
+  console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 2 } }));
+} else if (['structured-error', 'failed-turn', 'missing-turn', 'missing-response', 'unfinished-turn'].includes(process.env.CODEX_RUNNER_MODE)) {
+  const mode = process.env.CODEX_RUNNER_MODE;
+  console.log(JSON.stringify({ type: 'turn.started' }));
+  if (mode !== 'missing-response') {
+    console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Codex response' } }));
+  }
+  if (mode === 'structured-error') console.log(JSON.stringify({ type: 'error', message: 'Structured failure' }));
+  if (mode === 'failed-turn') console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'Turn failed' } }));
+  else if (mode !== 'missing-turn') console.log(JSON.stringify({ type: 'turn.completed' }));
+  if (mode === 'unfinished-turn') console.log(JSON.stringify({ type: 'turn.started' }));
 } else {
   const events = [
     { type: 'thread.started', thread_id: 'thread-test' },
@@ -119,7 +154,8 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     assert.equal(result.sessionId, 'thread-test');
     assert.equal(result.response, 'Codex response');
     assert.equal(result.stats.tokens.total, 3);
-    assert.deepEqual(result.toolCalls, [{ name: 'shell', args: { command: 'pwd' } }]);
+    assert.deepEqual(result.toolCalls, [{ id: 'codex-event-1', name: 'shell', args: { command: 'pwd' } }]);
+    assert.equal(result.toolResults[0].id, result.toolCalls[0].id);
 
     let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
     assert.deepEqual(args.slice(0, 7), ['-a', 'never', 'exec', '--json', '--skip-git-repo-check', '-s', 'danger-full-access']);
@@ -148,6 +184,276 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
 
     assert.deepEqual(result.errors, []);
+  });
+
+  it('keeps the follow-up answer and a safe warning after a recovered catalog 401', async () => {
+    process.env.CODEX_RUNNER_MODE = 'follow-up-plan';
+    process.env.CODEX_RUNNER_STDERR = `${CATALOG_FAILURE}\nReading additional input from stdin...\n`;
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+    assert.equal(result.exitCode, 0);
+    assert.deepEqual(result.errors, []);
+    assert.match(result.response, /needs_follow_up/);
+    assert.match(result.warnings[0], /catalog.*401/);
+    assert.doesNotMatch(JSON.stringify(result), /private/);
+  });
+
+  it('never uses the catalog exception for failed, incomplete or unrelated diagnostics', () => {
+    let answer = { type: 'item.completed', item: { type: 'agent_message', text: 'Done' } };
+    let complete = { type: 'turn.completed' };
+    let success = [answer, complete];
+    for (let [events, code, stderr] of [
+      [success, 1, CATALOG_FAILURE],
+      [success, null, CATALOG_FAILURE],
+      [[answer], 0, CATALOG_FAILURE],
+      [[complete], 0, CATALOG_FAILURE],
+      [[{ ...answer, item: { ...answer.item, phase: 'commentary' } }, complete], 0, CATALOG_FAILURE],
+      [[answer, { type: 'turn.failed' }], 0, CATALOG_FAILURE],
+      [[...success, { type: 'error', message: 'denied' }], 0, CATALOG_FAILURE],
+      [success, 0, `${CATALOG_FAILURE}\n401 Unauthorized`],
+      [success, 0, CATALOG_FAILURE.replace('models_manager::manager', 'core::session')],
+      [success, 0, CATALOG_FAILURE.replace('401', '403')],
+    ]) {
+      let result = codexTurnDiagnostics(events, stderr, code);
+      assert.ok(result.errors.length, JSON.stringify({ events, code, stderr }));
+      assert.equal(result.warnings, undefined);
+    }
+  });
+
+  it('retains recovered diagnostics without failing a completed turn', async () => {
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    for (let diagnostic of [
+      '2026-12-16T12:00:00.000Z WARN codex_core::shell_snapshot: Failed to create shell snapshot',
+      'Error: apply_patch verification failed: Failed to find expected lines',
+      'Tool call blocked by PreToolUse hook: command denied',
+      '2026-12-16T21:06:44.511794Z ERROR codex_core::tools::router: error=Tool call blocked by PreToolUse hook: command denied',
+      '2026-12-16T21:09:31.564876Z ERROR codex_core::tools::router: error=apply_patch verification failed: Failed to find expected lines',
+      '2026-12-17T00:35:09.019604Z ERROR codex_core::tools::router: error=exec_command failed: '
+        + 'CreateProcess { message: "Rejected(permission denied)" }',
+    ]) {
+      process.env.CODEX_RUNNER_STDERR = diagnostic + '\n';
+      let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+      assert.equal(result.exitCode, 0);
+      assert.deepEqual(result.errors, []);
+    }
+  });
+
+  it('only recovers router diagnostics for successful final turns', async () => {
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    let routerError = '2026-12-17T00:35:09.019604Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: "Rejected(permission denied)" }';
+    let otherError = '2026-12-17T00:35:09.019604Z ERROR codex_core::session: error=Tool call blocked by PreToolUse hook: unexpected failure';
+    process.env.CODEX_RUNNER_STDERR = `${routerError}\n${otherError}\n`;
+    let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+    assert.match(result.errors.join('\n'), /unexpected failure/);
+
+    process.env.CODEX_RUNNER_STDERR = routerError + '\n';
+    for (let mode of ['structured-error', 'failed-turn', 'unfinished-turn', 'failure-exit']) {
+      process.env.CODEX_RUNNER_MODE = mode;
+      result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+      assert.match(result.errors.join('\n'), /exec_command failed/, mode);
+      assert.ok(result.errors.length > 0, mode);
+    }
+  });
+
+  it('keeps unexpected stderr and real failures even when diagnostics are recoverable', async () => {
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    process.env.CODEX_RUNNER_STDERR = 'Error: apply_patch verification failed: missing lines\nError: unexpected failure\n';
+    let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+    assert.match(result.errors.join('\n'), /unexpected failure/);
+
+    process.env.CODEX_RUNNER_STDERR = 'Tool call blocked by PreToolUse hook: command denied\n';
+    for (let mode of ['structured-error', 'failed-turn', 'missing-turn', 'missing-response', 'unfinished-turn', 'failure-exit']) {
+      process.env.CODEX_RUNNER_MODE = mode;
+      result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+      assert.ok(result.errors.length > 0, mode);
+      assert.match(result.errors.join('\n'), /Tool call blocked by PreToolUse hook/, mode);
+    }
+  });
+
+  it('matches a multiline guard echo to this invocation and keeps unrelated stderr fatal', () => {
+    let events = [
+      { type: 'item.completed', item: { type: 'agent_message', text: 'WORKFLOW_RESULT: needs_follow_up' } },
+      { type: 'turn.completed' },
+    ];
+    let timestamp = '2026-12-19T11:37:20.616Z';
+    let denial = 'Command blocked by PreToolUse hook: [agent-pool run guard] Read only. Command: head a\nhead b';
+    let stderr = timestamp + ' ERROR codex_core::tools::router: error=' + denial;
+    let output = [{ type: 'input_text', text: 'Script error:\n' + denial }];
+    let records = [{ type: 'response_item', timestamp, payload: { type: 'custom_tool_call_output', output } }];
+    let start = Date.parse(timestamp);
+    let result = codexTurnDiagnostics(events, stderr, 0, records, start);
+    assert.deepEqual(result.errors, []);
+    assert.match(result.warnings[0], /blocked a tool request/);
+    assert.ok(codexTurnDiagnostics(events, stderr, 0, records, start + 1).errors.length);
+    assert.ok(codexTurnDiagnostics(events, stderr + 'x', 0, records, start).errors.length);
+    assert.ok(codexTurnDiagnostics(events, stderr + '\nError: failed', 0, records, start).errors.length);
+    assert.ok(codexTurnDiagnostics(events, stderr, 1, records, start).errors.length);
+  });
+
+  it('requires same-invocation proof for multiline MCP guard echoes', () => {
+    let events = [
+      { type: 'item.completed', item: { type: 'agent_message', text: 'Done' } },
+      { type: 'turn.completed' },
+    ];
+    let timestamp = '2026-12-20T11:37:20.616Z';
+    let denial = 'Tool call blocked by PreToolUse hook: [agent-pool run guard] Read only.\n'
+      + 'Only reading MCP tools run here. .. Tool: mcp__codex_apps__google_drive__get_spreadsheet_range';
+    let router = timestamp + ' ERROR codex_core::tools::router: error=' + denial;
+    let warning = timestamp + ' WARN codex_core::shell_snapshot: Failed to create shell snapshot';
+    let stderr = warning + '\n' + router + '\n';
+    let record = {
+      type: 'response_item', timestamp,
+      payload: {
+        type: 'function_call_output',
+        output: [{ type: 'input_text', text: 'Script error:\n' + denial }],
+      },
+    };
+    let start = Date.parse(timestamp);
+    let result = codexTurnDiagnostics(events, stderr, 0, [record], start);
+    assert.deepEqual(result.errors, []);
+    assert.ok(result.warnings.every(warning => !warning.includes(denial)));
+    assert.equal(record.payload.output[0].text, 'Script error:\n' + denial);
+    for (let [stream, code, records, since] of [
+      [stderr, 0, [], start],
+      [stderr, 0, [record], start + 1],
+      [stderr.replace('Read only.', 'Different.'), 0, [record], start],
+      [stderr + 'Error: transport failed', 0, [record], start],
+      [stderr + timestamp + ' ERROR codex_core::tools::router: error=transport failed', 0, [record], start],
+      [stderr, 1, [record], start],
+    ]) {
+      assert.ok(codexTurnDiagnostics(events, stream, code, records, since).errors.length);
+    }
+    assert.ok(codexTurnDiagnostics(events.slice(0, 1), stderr, 0, [record], start).errors.length);
+    let failed = [...events, { type: 'turn.failed' }];
+    assert.ok(codexTurnDiagnostics(failed, stderr, 0, [record], start).errors.length);
+  });
+
+  it('recovers only a proven multiline patch echo from split script output', () => {
+    let timestamp = '2026-12-20T11:37:20.616Z';
+    let diagnostic = 'apply_patch verification failed: Failed to find expected lines in src/example.js:\n'
+      + '  let first = 1;\n  let second = 2;\n  let third = 3;';
+    let stderr = timestamp + ' ERROR codex_core::tools::router: error=' + diagnostic + '\n';
+    let output = [
+      { type: 'input_text', text: 'Script failed\nWall time 0.0 seconds\nOutput:\n' },
+      { type: 'input_text', text: 'Script error:\n' + diagnostic },
+    ];
+    let record = {
+      type: 'response_item', timestamp, payload: { type: 'custom_tool_call_output', output },
+    };
+    let events = [
+      { type: 'item.completed', item: { type: 'agent_message', text: 'Done' } },
+      { type: 'turn.completed' },
+    ];
+    let start = Date.parse(timestamp);
+    let result = codexTurnDiagnostics(events, stderr, 0, [record], start);
+    assert.deepEqual(result.errors, []);
+    assert.match(result.warnings[0], /patch did not match/);
+    assert.doesNotMatch(result.warnings.join('\n'), /let first|let second|let third/);
+    assert.equal(output[1].text, 'Script error:\n' + diagnostic);
+
+    let mismatched = { ...record, payload: { ...record.payload, output: [
+      { type: 'input_text', text: 'Script error:\n' + diagnostic.replace('third', 'other') },
+    ] } };
+    for (let [stream, code, records, since] of [
+      [stderr, 0, [], start],
+      [stderr, 0, [record], start + 1],
+      [stderr, 0, [mismatched], start],
+      [stderr + 'Error: transport failed\n', 0, [record], start],
+      [stderr + timestamp + ' ERROR codex_core::tools::router: error=transport failed\n', 0, [record], start],
+      [stderr, 1, [record], start],
+    ]) {
+      assert.ok(codexTurnDiagnostics(events, stream, code, records, since).errors.length);
+    }
+    assert.ok(codexTurnDiagnostics(events.slice(0, 1), stderr, 0, [record], start).errors.length);
+    assert.ok(codexTurnDiagnostics([...events, { type: 'error', message: 'failed' }],
+      stderr, 0, [record], start).errors.length);
+  });
+
+  it('loads the patch echo from the session file for snapshot recovery', () => {
+    let threadId = '12345678-1234-1234-1234-123456789abc';
+    let timestamp = '2026-12-20T11:37:20.616Z';
+    let diagnostic = 'apply_patch verification failed: Failed to find expected lines in src/example.js:\n'
+      + '  let first = 1;\n  let second = 2;\n  let third = 3;';
+    let record = {
+      type: 'response_item', timestamp,
+      payload: { type: 'custom_tool_call_output', output: [
+        { type: 'input_text', text: 'Script failed\nWall time 0.0 seconds\nOutput:\n' },
+        { type: 'input_text', text: 'Script error:\n' + diagnostic },
+      ] },
+    };
+    let dir = path.join(tmpDir, 'sessions', '2026', '12', '20');
+    fs.mkdirSync(dir, { recursive: true });
+    let file = path.join(dir, `rollout-test-${threadId}.jsonl`);
+    let events = [
+      { type: 'thread.started', thread_id: threadId },
+      { type: 'item.completed', item: { type: 'agent_message', text: 'Done' } },
+      { type: 'turn.completed' },
+    ];
+    let stderrData = timestamp + ' ERROR codex_core::tools::router: error=' + diagnostic + '\n';
+    let startedAt = Date.parse(timestamp);
+    let previousHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = tmpDir;
+    try {
+      let snapshot = (stderr = stderrData) =>
+        codexSnapshot(events, startedAt, null, { stderrData: stderr, code: 0 });
+      let write = item => fs.writeFileSync(file, item ? JSON.stringify(item) + '\n' : '');
+      write(record);
+      let result = snapshot();
+      assert.deepEqual(result.errors, []);
+      assert.match(result.warnings[0], /patch did not match/);
+      assert.doesNotMatch(result.warnings.join('\n'), /let first|let second|let third/);
+      assert.ok(snapshot(stderrData.replace('third', 'other')).errors.length);
+      assert.ok(snapshot(stderrData + 'Error: transport failed\n').errors.length);
+      write({ ...record, timestamp: '2026-12-20T11:37:19.616Z' });
+      assert.ok(snapshot().errors.length);
+      write(null);
+      assert.ok(snapshot().errors.length);
+    } finally {
+      if (previousHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previousHome;
+    }
+  });
+
+  it('recovers a single-line MCP denial after a script output part', () => {
+    let timestamp = '2026-12-20T11:37:20.616Z';
+    let denial = 'Tool call blocked by PreToolUse hook: [agent-pool run guard] Read only. '
+      + '.. Tool: mcp__codex_apps__google_drive__get_spreadsheet_range';
+    let stderr = timestamp + ' WARN codex_core::shell_snapshot: warning\n'
+      + timestamp + ' ERROR codex_core::tools::router: error=' + denial;
+    let output = [
+      { type: 'input_text', text: 'Script failed\nWall time 0.1 seconds\nOutput:\n' },
+      { type: 'input_text', text: 'Script error:\n' + denial },
+    ];
+    let records = [{
+      type: 'response_item', timestamp, payload: { type: 'custom_tool_call_output', output },
+    }];
+    let events = [
+      { type: 'item.completed', item: { type: 'agent_message', text: 'Done' } },
+      { type: 'turn.completed' },
+    ];
+    let result = codexTurnDiagnostics(events, stderr, 0, records, Date.parse(timestamp));
+    assert.deepEqual(result.errors, []);
+    assert.match(result.warnings[0], /blocked a tool request/);
+    assert.ok(!JSON.stringify(result.warnings).includes(denial));
+    assert.equal(output[1].text, 'Script error:\n' + denial);
+  });
+
+  it('accepts a completed follow-up plan after the orchestrate guard denies a command', async () => {
+    process.env.CODEX_RUNNER_MODE = 'follow-up-plan';
+    let guardError = '2026-12-17T00:29:09.120709Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: [agent-pool run guard] The orchestrate stage plans and delegates; it does not execute. Only read-only shell commands run here.';
+    process.env.CODEX_RUNNER_STDERR = guardError + '\nPut the plan in your answer (the execute stage runs it) or create child cards with the workflow_board decompose action.\n';
+
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+    assert.equal(result.exitCode, 0);
+    assert.match(result.response, /needs_follow_up/);
+    assert.deepEqual(result.errors, []);
+    assert.match(result.warnings[0], /blocked a tool request before execution/);
+    assert.equal(result.toolCalls.length, 1, 'the blocked request is separate from the executed command');
+
+    process.env.CODEX_RUNNER_STDERR += 'Error: unexpected failure\n';
+    result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+    assert.match(result.errors.join('\n'), /unexpected failure/);
   });
 
   it('fails and kills Codex when bootstrap output never becomes substantive', async () => {
@@ -298,6 +604,28 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     assert.ok(args.includes('mcp_servers.agent-portal-chat.tools.get_chat_task_result.approval_mode="approve"'));
   });
 
+  it('passes the task secret to the portal MCP server as an env-sourced header, not in argv', async () => {
+    let argsFile = path.join(tmpDir, 'args-chat-secret.json');
+    process.env.CODEX_RUNNER_ARGS_FILE = argsFile;
+    process.env.PORTAL_MCP_URL = 'http://127.0.0.1:52395/mcp?transport=stream';
+
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    await runCodexStreaming({
+      prompt: 'hello',
+      cwd: tmpDir,
+      chat_id: 'chat 123',
+      taskSecret: 'plain-secret-value',
+      timeout: 5,
+    });
+
+    let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
+    assert.ok(args.includes(
+      'mcp_servers.agent-portal-chat={url="http://127.0.0.1:52395/mcp?transport=stream&chatId=chat%20123",'
+      + 'env_http_headers={"X-Agent-Portal-Task-Secret"="AGENT_PORTAL_TASK_SECRET"}}',
+    ));
+    assert.equal(args.some(arg => arg.includes('plain-secret-value')), false);
+  });
+
   it('maps approval modes to Codex sandbox modes', async () => {
     let argsFile = path.join(tmpDir, 'args-plan.json');
     process.env.CODEX_RUNNER_ARGS_FILE = argsFile;
@@ -317,21 +645,48 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     assert.deepEqual(args.slice(0, 7), ['-a', 'never', 'exec', '--json', '--skip-git-repo-check', '-s', 'workspace-write']);
   });
 
-  it('uses codex exec resume when sessionId is provided', async () => {
-    let argsFile = path.join(tmpDir, 'args-resume.json');
+  it('preserves the selected sandbox on resume without changing approval policy', async () => {
+    let argsFile = path.join(tmpDir, 'args-resume-sandbox.json');
     process.env.CODEX_RUNNER_ARGS_FILE = argsFile;
-
     let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
-    await runCodexStreaming({ prompt: 'continue', cwd: tmpDir, sessionId: 'thread-test', timeout: 5 });
+    for (let [approvalMode, sandbox] of [['plan', 'read-only'], ['auto_edit', 'workspace-write']]) {
+      await runCodexStreaming({
+        prompt: 'continue', cwd: tmpDir, sessionId: 'thread-test', approvalMode, timeout: 5,
+      });
+      let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
+      assert.deepEqual(args.slice(0, 8), [
+        '-a', 'never', 'exec', 'resume', '--json', '--skip-git-repo-check',
+        '-c', `sandbox_mode="${sandbox}"`,
+      ]);
+      assert.equal(args[8], 'thread-test');
+      assert.match(args.at(-1), /continue$/);
+      assert.equal(args.includes('--dangerously-bypass-approvals-and-sandbox'), false);
+    }
+  });
 
-    let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
-    assert.deepEqual(args.slice(0, 7), ['-a', 'never', 'exec', 'resume', '--json', '--skip-git-repo-check', 'thread-test']);
-    assert.match(args.at(-1), /continue$/);
+  it('does not retry a resume after another failure or tool activity', async () => {
+    let argsFile = path.join(tmpDir, 'args-resume-failure.json');
+    process.env.CODEX_RUNNER_ARGS_FILE = argsFile;
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    for (let mode of ['resume-other-error', 'resume-tool-before-error']) {
+      process.env.CODEX_RUNNER_MODE = mode;
+      let result = await runCodexStreaming({
+        prompt: 'continue', cwd: tmpDir, sessionId: 'stale-thread',
+        approvalMode: 'auto_edit', timeout: 5,
+      });
+      let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
+      assert.equal(args[3], 'resume');
+      assert.notEqual(result.exitCode, 0);
+      assert.ok(result.errors.length > 0);
+    }
   });
 
   it('falls back to a fresh Codex thread when resume rollout is missing', async () => {
     let argsFile = path.join(tmpDir, 'args-missing-rollout.json');
+    let envFile = path.join(tmpDir, 'env-missing-rollout.json');
     process.env.CODEX_RUNNER_ARGS_FILE = argsFile;
+    process.env.CODEX_RUNNER_ENV_FILE = envFile;
+    process.env.PORTAL_MCP_URL = 'http://127.0.0.1:52395/mcp';
     process.env.CODEX_RUNNER_MODE = 'missing-rollout-on-resume';
 
     let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
@@ -339,7 +694,10 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
       prompt: 'continue',
       fallbackPrompt: 'FULL-BRIEF',
       cwd: tmpDir,
+      chat_id: 'chat-recovery',
+      taskSecret: 'fixture-task-identity',
       sessionId: 'stale-thread',
+      approvalMode: 'auto_edit',
       timeout: 5,
     });
 
@@ -348,9 +706,16 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     assert.equal(result.response, 'Codex response');
 
     let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
-    assert.deepEqual(args.slice(0, 7), ['-a', 'never', 'exec', '--json', '--skip-git-repo-check', '-s', 'danger-full-access']);
+    assert.deepEqual(args.slice(0, 7), [
+      '-a', 'never', 'exec', '--json', '--skip-git-repo-check', '-s', 'workspace-write',
+    ]);
     assert.equal(args.includes('stale-thread'), false);
     assert.equal(args.at(-1), 'FULL-BRIEF', 'the fresh thread receives the fallback brief');
+    assert.equal(JSON.parse(fs.readFileSync(envFile, 'utf8')).taskIdentityPreserved, true);
+    assert.ok(args.some(arg => arg.includes(
+      'env_http_headers={"X-Agent-Portal-Task-Secret"="AGENT_PORTAL_TASK_SECRET"}',
+    )));
+    assert.equal(args.some(arg => arg.includes('fixture-task-identity')), false);
   });
 
   it('surfaces non-zero exit code and stderr from CLI when invalid/unknown settings are rejected by Codex CLI', async () => {
