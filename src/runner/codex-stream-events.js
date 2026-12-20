@@ -101,15 +101,32 @@ function foldGuardEchoes(stderr, records, startedAt) {
       let text = typeof part === 'string' ? part : part?.text;
       if (typeof text !== 'string') continue;
       let denial = text.replace(/^Script error:\n/, '');
-      if (!denial.startsWith('Command blocked by PreToolUse hook: [agent-pool run guard]')) continue;
-      if (!denial.includes('. Command: ') || !denial.includes('\n')) continue;
-      let echo = 'error=' + denial;
-      let index = stderr.indexOf(echo);
-      if (index < 0 || (index + echo.length < stderr.length && stderr[index + echo.length] !== '\n')) continue;
-      stderr = stderr.replace(echo, 'error=Command blocked by PreToolUse hook: [agent-pool run guard]');
+      if (!isGuardEcho(denial)) continue;
+      let index = guardEchoIndex(stderr, denial);
+      if (index < 0) continue;
+      stderr = stderr.slice(0, index) + 'error=Command blocked by PreToolUse hook: [agent-pool run guard]'
+        + stderr.slice(index + ('error=' + denial).length);
     }
   }
   return stderr;
+}
+
+function isGuardEcho(denial) {
+  let command = denial.startsWith('Command blocked by PreToolUse hook: [agent-pool run guard]')
+    && denial.includes('. Command: ') && denial.includes('\n');
+  let tool = denial.startsWith('Tool call blocked by PreToolUse hook: [agent-pool run guard]')
+    && /\.\s+Tool: mcp__[\w-]+__[\w-]+$/.test(denial);
+  return command || tool;
+}
+
+function guardEchoIndex(stderr, denial) {
+  let echo = 'error=' + denial;
+  let index = stderr.indexOf(echo);
+  if (index < 0) return -1;
+  let prefix = stderr.slice(stderr.lastIndexOf('\n', index) + 1, index);
+  if (!/^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+codex_core::tools::router:\s*$/.test(prefix)) return -1;
+  let end = index + echo.length;
+  return end === stderr.length || stderr[end] === '\n' ? index : -1;
 }
 
 /**
@@ -122,7 +139,7 @@ function foldGuardEchoes(stderr, records, startedAt) {
  * @returns {{errors: string[], warnings?: string[]}}
  */
 export function codexTurnDiagnostics(events, stderrData, code, records = [], startedAt = Infinity) {
-  stderrData = foldGuardEchoes(stderrData, records, startedAt);
+  let recoveredStderr = foldGuardEchoes(stderrData, records, startedAt);
   let errors = extractErrors(events);
   let completed = hasCompletedFinalTurn(events);
   if (code === 0 && !completed && !errors.length) {
@@ -130,7 +147,7 @@ export function codexTurnDiagnostics(events, stderrData, code, records = [], sta
   }
   if (code === 0 && completed && !errors.length) {
     let warnings = new Set();
-    if (isRecoveredStderr(stderrData, warnings)) {
+    if (isRecoveredStderr(recoveredStderr, warnings)) {
       return warnings.size ? { errors, warnings: [...warnings] } : { errors };
     }
   }
@@ -223,12 +240,17 @@ function isRecoveredStderr(stderrData, warnings) {
     if (/^\d{4}-\d\d-\d\dT\S+\s+WARN\s+codex_[\w:]+:/.test(diagnostic)) return true;
     // The router reports tool failures even when the agent subsequently completes the turn.
     if (/^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+codex_core::tools::router:\s*error=/.test(diagnostic)) {
+      let unprovenToolDenial = /error=Tool call blocked by PreToolUse hook: \[agent-pool run guard\]/;
+      if (unprovenToolDenial.test(diagnostic)) return false;
       guardDiagnostic = /error=(?:Tool call|Command) blocked by PreToolUse hook(?::|$)/.test(diagnostic);
       if (guardDiagnostic) warnings.add(GUARD_NOTICE);
-      return true;
+      return guardDiagnostic || /error=apply_patch verification failed:/.test(diagnostic)
+        || /error=exec_command failed: CreateProcess \{ message: "Rejected\(permission denied\)" \}$/
+          .test(diagnostic);
     }
     if (/^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+/.test(diagnostic)) return false;
     diagnostic = diagnostic.replace(/^(?:Error:|error=)\s*/, '');
+    if (/^Tool call blocked by PreToolUse hook: \[agent-pool run guard\]/.test(diagnostic)) return false;
     if (/^(?:Tool call|Command) blocked by PreToolUse hook(?::|$)/.test(diagnostic)) {
       guardDiagnostic = true;
       warnings.add(GUARD_NOTICE);

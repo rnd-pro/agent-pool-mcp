@@ -13,6 +13,8 @@ import {
   claudeRunGuard,
   countGuardRefusals,
   decideToolUse,
+  hookMatchers,
+  hookResponse,
   isReadOnlyCheckCommand,
   isReadOnlyCommand,
 } from '../src/runner/claude-run-guard.js';
@@ -214,6 +216,23 @@ describe('native sub-agent or managed child', () => {
 });
 
 describe('orchestrate-only stages', () => {
+  it('keeps unrelated hook lists unchanged and scopes board worker hooks', () => {
+    let ordinary = claudeRunGuard({ stage: 'execute' }, policy);
+    assert.deepEqual(hookMatchers(ordinary), ['Agent', 'Task', 'Bash']);
+    assert.deepEqual(hookMatchers({}), ['Agent', 'Task']);
+    let worker = claudeRunGuard({ stage: 'execute', workItemId: 'card-1' }, policy);
+    let matchers = hookMatchers(worker);
+    assert.deepEqual(matchers.slice(0, 3), ['Agent', 'Task', 'Bash']);
+    let matcher = new RegExp(`^(?:${matchers.join('|')})$`);
+    for (let server of ['agent-portal', 'agent_portal_chat']) {
+      for (let tool of ['workflow_board', 'call_tool']) {
+        assert.ok(matcher.test(`mcp__${server}__${tool}`));
+      }
+    }
+    assert.equal(matcher.test('mcp__other__call_tool'), false);
+    assert.equal(matcher.test('mcp__agent_portal_chat__get_status'), false);
+  });
+
   it('removes the writing tools and guards the shell on orchestrate and scope', () => {
     for (let stage of ['orchestrate', 'scope']) {
       let guard = claudeRunGuard({
@@ -404,6 +423,68 @@ describe('orchestrate-only stages', () => {
       assert.match(decideToolUse(call({ action: 'complete_card' }), guard), /Only reading MCP tools/);
       assert.match(decideToolUse(own, missing), /Only reading MCP tools/);
       assert.match(decideToolUse(other, mismatch), /Only reading MCP tools/);
+    }
+  });
+
+  it('admits only typed stage requests for the orchestrator run card', () => {
+    let scope = { stage: 'orchestrate', workItemId: 'card-1' };
+    let guard = claudeRunGuard(scope, policy);
+    let direct = input => ({ tool_name: 'mcp__agent-portal__workflow_board', tool_input: input });
+    let hub = input => ({
+      tool_name: 'mcp__agent-portal__call_tool',
+      tool_input: { name: 'workflow_board', arguments: input },
+    });
+    let request = {
+      action: 'request_stage', cardId: 'card-1', runId: 'run-1', stage: 'execute', plan: 'Implement',
+    };
+    assert.match(decideToolUse({
+      tool_name: 'mcp__other__workflow_board', tool_input: request,
+    }, guard), /Only reading MCP tools/);
+    let scopeGuard = claudeRunGuard({ ...scope, stage: 'scope' }, policy);
+    assert.match(
+      decideToolUse(direct(request), scopeGuard), /Only the orchestrate stage may request a stage/,
+    );
+    for (let [tool_name, tool_input] of [
+      ['mcp__agent_portal_chat__workflow_board', request],
+      ['mcp__agent_portal_chat__call_tool', { name: 'workflow_board', arguments: request }],
+    ]) {
+      assert.equal(decideToolUse({ tool_name, tool_input }, guard), null);
+      let event = JSON.stringify({ tool_name, tool_input });
+      assert.equal(hookResponse(event, JSON.stringify(guard)), null);
+      let execute = claudeRunGuard({ ...scope, stage: 'execute' }, policy);
+      let matcher = new RegExp(`^(?:${hookMatchers(execute).join('|')})$`);
+      assert.ok(matcher.test(tool_name));
+      assert.equal(matcher.test('mcp__agent_portal_chat__get_status'), false);
+      let refusal = hookResponse(event, JSON.stringify(execute));
+      assert.match(refusal.hookSpecificOutput.permissionDecisionReason, /orchestrate/);
+      assert.match(decideToolUse({ tool_name, tool_input }, scopeGuard), /orchestrate/);
+      assert.match(decideToolUse({ tool_name, tool_input }, { ...guard, stage: 'execute' }), /orchestrate/);
+      assert.match(decideToolUse({ tool_name, tool_input }, { ...guard, workItemId: 'other' }), /MCP tools/);
+    }
+    for (let call of [direct, hub]) {
+      for (let stage of ['execute', 'audit']) {
+        assert.equal(decideToolUse(call({ ...request, stage }), guard), null);
+      }
+      for (let patch of [
+        { cardId: 'card-2' }, { runId: '  ' }, { runId: 1 }, { plan: '' }, { plan: {} },
+        { stage: 'commit' }, { stage: ['execute'] }, { extra: true }, { action: 'update_item' },
+      ]) {
+        assert.match(decideToolUse(call({ ...request, ...patch }), guard), /Only reading MCP tools/);
+      }
+      let missingPlan = { ...request };
+      delete missingPlan.plan;
+      assert.match(decideToolUse(call(missingPlan), guard), /Only reading MCP tools/);
+      let noCard = claudeRunGuard({ stage: 'orchestrate' }, policy);
+      assert.match(decideToolUse(call(request), noCard), /Only reading MCP tools/);
+      let blankCard = claudeRunGuard({ ...scope, workItemId: ' ' }, policy);
+      assert.match(decideToolUse(call({ ...request, cardId: ' ' }), blankCard), /Only reading MCP tools/);
+      for (let stage of ['execute', 'audit']) {
+        let ordinary = claudeRunGuard({ ...scope, stage }, policy);
+        assert.match(decideToolUse(call(request), { ...ordinary, readOnly: false }), /orchestrate/);
+      }
+      let audit = claudeRunGuard({ ...scope, stage: 'audit', readOnly: true }, policy);
+      assert.equal(audit.readOnly, true);
+      assert.match(decideToolUse(call(request), audit), /orchestrate/);
     }
   });
 

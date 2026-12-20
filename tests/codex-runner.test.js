@@ -228,7 +228,8 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
       'Tool call blocked by PreToolUse hook: command denied',
       '2026-12-16T21:06:44.511794Z ERROR codex_core::tools::router: error=Tool call blocked by PreToolUse hook: command denied',
       '2026-12-16T21:09:31.564876Z ERROR codex_core::tools::router: error=apply_patch verification failed: Failed to find expected lines',
-      '2026-12-17T00:35:09.019604Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: "Rejected(permission denied)" }',
+      '2026-12-17T00:35:09.019604Z ERROR codex_core::tools::router: error=exec_command failed: '
+        + 'CreateProcess { message: "Rejected(permission denied)" }',
     ]) {
       process.env.CODEX_RUNNER_STDERR = diagnostic + '\n';
       let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
@@ -287,6 +288,68 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     assert.ok(codexTurnDiagnostics(events, stderr + 'x', 0, records, start).errors.length);
     assert.ok(codexTurnDiagnostics(events, stderr + '\nError: failed', 0, records, start).errors.length);
     assert.ok(codexTurnDiagnostics(events, stderr, 1, records, start).errors.length);
+  });
+
+  it('requires same-invocation proof for multiline MCP guard echoes', () => {
+    let events = [
+      { type: 'item.completed', item: { type: 'agent_message', text: 'Done' } },
+      { type: 'turn.completed' },
+    ];
+    let timestamp = '2026-12-20T11:37:20.616Z';
+    let denial = 'Tool call blocked by PreToolUse hook: [agent-pool run guard] Read only.\n'
+      + 'Only reading MCP tools run here. .. Tool: mcp__codex_apps__google_drive__get_spreadsheet_range';
+    let router = timestamp + ' ERROR codex_core::tools::router: error=' + denial;
+    let warning = timestamp + ' WARN codex_core::shell_snapshot: Failed to create shell snapshot';
+    let stderr = warning + '\n' + router + '\n';
+    let record = {
+      type: 'response_item', timestamp,
+      payload: {
+        type: 'function_call_output',
+        output: [{ type: 'input_text', text: 'Script error:\n' + denial }],
+      },
+    };
+    let start = Date.parse(timestamp);
+    let result = codexTurnDiagnostics(events, stderr, 0, [record], start);
+    assert.deepEqual(result.errors, []);
+    assert.ok(result.warnings.every(warning => !warning.includes(denial)));
+    assert.equal(record.payload.output[0].text, 'Script error:\n' + denial);
+    for (let [stream, code, records, since] of [
+      [stderr, 0, [], start],
+      [stderr, 0, [record], start + 1],
+      [stderr.replace('Read only.', 'Different.'), 0, [record], start],
+      [stderr + 'Error: transport failed', 0, [record], start],
+      [stderr + timestamp + ' ERROR codex_core::tools::router: error=transport failed', 0, [record], start],
+      [stderr, 1, [record], start],
+    ]) {
+      assert.ok(codexTurnDiagnostics(events, stream, code, records, since).errors.length);
+    }
+    assert.ok(codexTurnDiagnostics(events.slice(0, 1), stderr, 0, [record], start).errors.length);
+    let failed = [...events, { type: 'turn.failed' }];
+    assert.ok(codexTurnDiagnostics(failed, stderr, 0, [record], start).errors.length);
+  });
+
+  it('recovers a single-line MCP denial after a script output part', () => {
+    let timestamp = '2026-12-20T11:37:20.616Z';
+    let denial = 'Tool call blocked by PreToolUse hook: [agent-pool run guard] Read only. '
+      + '.. Tool: mcp__codex_apps__google_drive__get_spreadsheet_range';
+    let stderr = timestamp + ' WARN codex_core::shell_snapshot: warning\n'
+      + timestamp + ' ERROR codex_core::tools::router: error=' + denial;
+    let output = [
+      { type: 'input_text', text: 'Script failed\nWall time 0.1 seconds\nOutput:\n' },
+      { type: 'input_text', text: 'Script error:\n' + denial },
+    ];
+    let records = [{
+      type: 'response_item', timestamp, payload: { type: 'custom_tool_call_output', output },
+    }];
+    let events = [
+      { type: 'item.completed', item: { type: 'agent_message', text: 'Done' } },
+      { type: 'turn.completed' },
+    ];
+    let result = codexTurnDiagnostics(events, stderr, 0, records, Date.parse(timestamp));
+    assert.deepEqual(result.errors, []);
+    assert.match(result.warnings[0], /blocked a tool request/);
+    assert.ok(!JSON.stringify(result.warnings).includes(denial));
+    assert.equal(output[1].text, 'Script error:\n' + denial);
   });
 
   it('accepts a completed follow-up plan after the orchestrate guard denies a command', async () => {
