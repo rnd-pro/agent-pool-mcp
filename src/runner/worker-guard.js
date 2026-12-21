@@ -1,13 +1,13 @@
 /**
- * Git history guard of workflow workers. Claude Code and Codex runs carry a pre-tool hook that refuses shell
- * git history writes (claude-run-guard.js, codex-run-guard.js). OpenCode uses process-local permissions.
- * A sandbox alone cannot prevent Git history writes inside a writable checkout. Runners without
- * that protection cannot execute a workflow card.
+ * Git history guard of workflow workers. Claude Code, Codex and Antigravity runs carry a pre-tool hook
+ * that refuses shell git history writes (claude-run-guard.js, codex-run-guard.js, antigravity-run-guard.js).
+ * OpenCode uses process-local permissions. A sandbox alone cannot prevent Git history writes inside a
+ * writable checkout. Runners without that protection cannot execute a workflow card.
  *
  * @module agent-pool/runner/worker-guard
  */
 
-export const HOOK_GUARDED_PROVIDERS = Object.freeze(['claude', 'codex', 'opencode']);
+export const HOOK_GUARDED_PROVIDERS = Object.freeze(['claude', 'codex', 'opencode', 'antigravity']);
 
 /**
  * @param {string[]} providers providers the launch may run on (the route and its fallbacks)
@@ -22,7 +22,7 @@ export function unguardedWorkerRefusal(providers, { stage, workItemId }) {
     kind: 'routing',
     reason: 'unguarded_worker',
     message: `Agent Pool installs no pre-tool hook for the ${provider} runner, so it cannot run the execute stage of a card: `
-      + 'it could write git history. Route the card to a Claude Code or Codex provider.',
+      + 'it could write git history. Route the card to a Claude Code, Codex, OpenCode or Antigravity provider.',
     provider,
     stage,
   };

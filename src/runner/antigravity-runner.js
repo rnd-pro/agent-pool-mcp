@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { trackChild, killGroup, untrackChild } from './process-manager.js';
 import { getRunner, loadConfig, withRouteHardLimit } from './config.js';
@@ -10,6 +12,11 @@ import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { withTeamInstructions } from './team-instructions.js';
 import { sessionDiagnostic, startFreshSessionOnMissing } from './missing-session.js';
 import { createAntigravityStreamNormalizer } from './antigravity-stream.js';
+import { antigravityRunControls, countAntigravityGuardRefusals } from './antigravity-run-guard.js';
+import { readModelRouting } from './model-routing.js';
+import { observedModelVerdict } from './provider-availability.js';
+import { runControlFile, takeSuspension } from './run-controls.js';
+import { clearWakes } from './run-wakes.js';
 
 const ANTIGRAVITY_BINARY = 'agy';
 const DEFAULT_APPROVAL_MODE = 'yolo';
@@ -26,7 +33,48 @@ function withExecutionNotes(prompt, policy, includeDirs) {
   return `[AGENT POOL EXECUTION NOTES]\n${notes.join('\n')}\n[/AGENT POOL EXECUTION NOTES]\n\n${prompt}`;
 }
 
-function buildAntigravityArgs({ prompt, model, approvalMode, sessionId, policy, includeDirs, teamInstructions, runContext, runGuard = null }) {
+function buildAntigravitySettings({ hubTmpDir = null, runGuard = null, effectiveApproval = DEFAULT_APPROVAL_MODE, hasPortalMcp = false }) {
+  let deny = [];
+  let allow = [];
+  if (hubTmpDir) {
+    let roots = [path.resolve(hubTmpDir)];
+    try {
+      let real = fs.realpathSync(hubTmpDir);
+      if (real && !roots.includes(real)) roots.push(real);
+    } catch { /* non-critical */ }
+    for (let root of roots) {
+      deny.push(`read_file(${root})`, `write_file(${root})`);
+    }
+  }
+  if (runGuard?.orchestrateOnly || runGuard?.readOnly || runGuard?.consultation) {
+    deny.push('write_file(*)');
+  }
+  if (hasPortalMcp && effectiveApproval !== 'yolo' && runGuard?.consultation?.mode !== 'advisory') {
+    allow.push('mcp(agent-portal/*)');
+  }
+  if (!allow.length && !deny.length) return null;
+  return {
+    permissions: {
+      ...(allow.length ? { allow } : {}),
+      ...(deny.length ? { deny } : {}),
+    },
+  };
+}
+
+function buildAntigravityArgs({
+  prompt,
+  model,
+  approvalMode,
+  sessionId,
+  policy,
+  includeDirs,
+  hubTmpDir = null,
+  hasPortalMcp = false,
+  isRemote = false,
+  teamInstructions,
+  runContext,
+  runGuard = null,
+}) {
   let finalPrompt = withExecutionNotes(withTeamInstructions(prompt, {
     teamInstructions,
     runContext,
@@ -38,23 +86,50 @@ function buildAntigravityArgs({ prompt, model, approvalMode, sessionId, policy, 
   for (let dir of includeDirs ?? []) {
     if (dir) args.push('--add-dir', dir);
   }
+  if (hubTmpDir) {
+    args.push('--add-dir', hubTmpDir);
+  }
 
   let effectiveModel = model || loadConfig().defaultModel;
   if (effectiveModel && effectiveModel !== 'default') {
     args.push('--model', effectiveModel);
   }
 
-  let effectiveApproval = (runGuard?.readOnly || runGuard?.orchestrateOnly)
-    ? 'plan'
-    : (approvalMode ?? DEFAULT_APPROVAL_MODE);
-  if (effectiveApproval === 'yolo') {
+  let effectiveApproval;
+  if (runGuard?.consultation?.mode === 'advisory') {
+    effectiveApproval = 'plan';
+  } else if (isRemote && (runGuard?.readOnly || runGuard?.orchestrateOnly)) {
+    effectiveApproval = 'plan';
+  } else {
+    effectiveApproval = approvalMode ?? DEFAULT_APPROVAL_MODE;
+  }
+
+  // In headless `-p` mode, `--mode plan` and `--mode accept-edits` leave shell commands on
+  // interactive Ask, which aborts the turn (blocking read-only audit checks like `git diff` and
+  // tests, and execute checks). When a local PreToolUse runGuard is installed (other than an
+  // advisory no-tools consultation), use `--dangerously-skip-permissions` so allowed checks and
+  // Portal MCP calls execute while the PreToolUse hook and `--settings` deny rules enforce all
+  // read-only, orchestrate-only, git-history, and hub boundaries.
+  let hookEnforcedLocal = !isRemote && Boolean(runGuard) && runGuard?.consultation?.mode !== 'advisory';
+  if (effectiveApproval === 'yolo' || hookEnforcedLocal) {
     args.push('--dangerously-skip-permissions');
   } else if (effectiveApproval === 'auto_edit') {
     args.push('--mode', 'accept-edits');
   } else if (effectiveApproval === 'plan') {
     args.push('--mode', 'plan');
   }
-  if (runGuard) {
+
+  let settings = !isRemote ? buildAntigravitySettings({
+    hubTmpDir,
+    runGuard,
+    effectiveApproval,
+    hasPortalMcp,
+  }) : null;
+  if (settings) {
+    args.push('--settings', JSON.stringify(settings));
+  }
+
+  if (isRemote && runGuard) {
     args.push('--sandbox');
   }
   return args;
@@ -86,6 +161,7 @@ function extractToolCalls(events) {
   return events
     .filter((e) => e.type === 'tool_use')
     .map((t) => ({
+      ...(t.id ? { id: t.id } : {}),
       name: t.name ?? t.tool_name ?? t.toolCall?.name ?? t.tool_call?.name ?? t.function?.name ?? 'unknown',
       args: t.arguments ?? t.parameters ?? t.toolCall?.arguments ?? t.tool_call?.arguments ?? {},
     }));
@@ -95,14 +171,65 @@ function extractToolResults(events) {
   return events
     .filter((e) => e.type === 'tool_result')
     .map((t) => ({
+      ...(t.tool_use_id ? { id: t.tool_use_id } : {}),
       name: t.name ?? t.tool_name ?? t.toolCall?.name ?? t.tool_call?.name ?? t.function?.name ?? 'unknown',
       output: t.output
         ? (typeof t.output === 'string' ? t.output.substring(0, 500) : JSON.stringify(t.output)?.substring(0, 500))
         : t.status ?? '',
+      ...(t.status ? { status: t.status } : {}),
     }));
 }
 
-function buildRunResult({ events, plainText, deltaText, stderrData, code, sessionId, softTimeout, timeoutSeconds, stopped }) {
+function buildAntigravityStats({ resultEvent, initEvent, events, runGuard, resumed }) {
+  let rawUsage = resultEvent?.usage ?? resultEvent?.stats ?? null;
+  let tokens = rawUsage ? {
+    input: Number(rawUsage.input_tokens ?? 0) || 0,
+    output: Number(rawUsage.output_tokens ?? 0) || 0,
+    cacheRead: Number(rawUsage.cache_read_tokens ?? 0) || 0,
+    reasoning: Number(rawUsage.thinking_tokens ?? 0) || 0,
+    total: Number(rawUsage.total_tokens ?? ((Number(rawUsage.input_tokens ?? 0) || 0) + (Number(rawUsage.output_tokens ?? 0) || 0))) || 0,
+  } : null;
+  let initModel = typeof initEvent?.model === 'string' && initEvent.model ? initEvent.model : null;
+  let observed = initModel ? {
+    apiKeySource: null,
+    initModel,
+    mainModels: [initModel],
+    models: [initModel],
+    rateLimit: null,
+  } : null;
+  let guard = runGuard ? {
+    stage: runGuard.stage ?? null,
+    orchestrateOnly: Boolean(runGuard.orchestrateOnly),
+    consultation: runGuard.consultation?.mode ?? null,
+    refused: countAntigravityGuardRefusals(events),
+  } : null;
+  if (!rawUsage && !observed && !guard) return null;
+  return {
+    ...(rawUsage ?? {}),
+    ...(tokens ? { tokens } : {}),
+    ...(observed ? { observed } : {}),
+    ...(guard ? { guard } : {}),
+    ...(resultEvent?.durationMs != null ? { durationMs: resultEvent.durationMs } : {}),
+    ...(resultEvent?.turns != null ? { turns: resultEvent.turns } : {}),
+    scope: resumed ? 'resumed_session' : 'new_session',
+  };
+}
+
+function buildRunResult({
+  events,
+  plainText,
+  deltaText,
+  stderrData,
+  code,
+  sessionId,
+  softTimeout,
+  timeoutSeconds,
+  stopped,
+  runGuard,
+  resumed,
+  violation,
+  suspended,
+}) {
   let resultEvent = events.find((e) => e.type === 'result');
   let initEvent = events.find((e) => e.type === 'init');
   let errors = events
@@ -113,7 +240,7 @@ function buildRunResult({ events, plainText, deltaText, stderrData, code, sessio
   return {
     sessionId: initEvent?.session_id || resultEvent?.session_id || sessionId || null,
     response: extractResponse(events, plainText, deltaText),
-    stats: resultEvent?.stats ?? null,
+    stats: buildAntigravityStats({ resultEvent, initEvent, events, runGuard, resumed }),
     toolCalls: extractToolCalls(events),
     toolResults: extractToolResults(events),
     errors,
@@ -122,15 +249,37 @@ function buildRunResult({ events, plainText, deltaText, stderrData, code, sessio
     softTimeout: Boolean(softTimeout),
     ...(timeoutSeconds ? { timeoutSeconds } : {}),
     ...(stopped ? { stopped } : {}),
+    ...(violation ? { routeViolation: violation } : {}),
+    ...(suspended ? { suspended } : {}),
   };
 }
 
-export function runAntigravityStreaming({ prompt, fallbackPrompt = null, cwd, model, approvalMode, timeout, sessionId, taskId, runner: runnerId, policy, includeDirs, chat_id, taskSecret, teamInstructions = null, runContext = null, hardTimeoutSeconds = null, resumeFallbackAttempted = false, runGuard = null }) {
+export function runAntigravityStreaming({
+  prompt,
+  fallbackPrompt = null,
+  cwd,
+  model,
+  approvalMode,
+  timeout,
+  sessionId,
+  taskId,
+  runner: runnerId,
+  policy,
+  includeDirs,
+  chat_id,
+  taskSecret,
+  teamInstructions = null,
+  runContext = null,
+  hardTimeoutSeconds = null,
+  resumeFallbackAttempted = false,
+  route = null,
+  runGuard = null,
+}) {
   return new Promise((resolve) => {
     let runner = getRunner(runnerId);
     let isRemote = runner.type === 'ssh';
     let effectiveCwd = cwd ?? process.cwd();
-    let args = buildAntigravityArgs({ prompt, model, approvalMode, sessionId, policy, includeDirs, teamInstructions, runContext, runGuard });
+    let controlFile = !isRemote && taskId ? runControlFile(taskId) : null;
 
     let config = withRouteHardLimit(loadConfig(), hardTimeoutSeconds);
     let effectiveTimeout = timeout ?? config.limits.timeout;
@@ -142,36 +291,67 @@ export function runAntigravityStreaming({ prompt, fallbackPrompt = null, cwd, mo
     let hubTmpDir = null;
 
     if (isRemote) {
+      let args = buildAntigravityArgs({
+        prompt,
+        model,
+        approvalMode,
+        sessionId,
+        policy,
+        includeDirs,
+        isRemote: true,
+        teamInstructions,
+        runContext,
+        runGuard,
+      });
       let ssh = buildSshSpawn(runner, args, effectiveCwd, ANTIGRAVITY_BINARY);
       spawnCmd = ssh.command;
       spawnArgs = ssh.args;
       spawnOpts = { stdio: ['pipe', 'pipe', 'pipe'], detached: true };
     } else {
-      spawnCmd = ANTIGRAVITY_BINARY;
-      spawnArgs = args;
       let currentDepth = parseInt(process.env.AGENT_POOL_DEPTH ?? '0');
       let portalUrl = resolvePortalUrl();
       if (portalUrl && chat_id) {
         portalUrl += (portalUrl.includes('?') ? '&' : '?') + 'chatId=' + encodeURIComponent(chat_id);
       }
-      let envOverrides = {};
-      if (portalUrl) {
-        // Antigravity carries only a URL env var (no MCP config file), so it
-        // cannot attach the per-task secret header; its connections resolve to
-        // the anonymous read-only principal at the portal.
-        let hub = createAntigravityEnv(portalUrl);
-        hubTmpDir = hub.tmpDir;
-        envOverrides = hub.envOverrides;
-      }
 
+      // Build hooks config first so the hub directory holds both `.agents/mcp_config.json` and
+      // `.agents/hooks.json`, then bind the created `hubTmpDir` path into `AGENT_POOL_RUN_GUARD`
+      // so the hook denies any agent attempt to read or modify the hub config.
+      let baseGuardControls = runGuard ? antigravityRunControls(runGuard, { controlFile }) : null;
+      let hub = createAntigravityEnv(portalUrl, taskSecret, {
+        hooksConfig: baseGuardControls?.hooksConfig ?? null,
+      });
+      hubTmpDir = hub.tmpDir;
+      let guardControls = runGuard
+        ? antigravityRunControls(runGuard, { hubDir: hubTmpDir, controlFile })
+        : { env: {} };
+
+      let args = buildAntigravityArgs({
+        prompt,
+        model,
+        approvalMode,
+        sessionId,
+        policy,
+        includeDirs,
+        hubTmpDir,
+        hasPortalMcp: Boolean(portalUrl),
+        isRemote: false,
+        teamInstructions,
+        runContext,
+        runGuard,
+      });
+
+      spawnCmd = ANTIGRAVITY_BINARY;
+      spawnArgs = args;
       spawnOpts = {
         cwd: effectiveCwd,
         env: createProviderRuntimeEnv({
           ...process.env,
           TERM: 'dumb',
           CI: '1',
+          ...guardControls.env,
           AGENT_POOL_DEPTH: String(currentDepth + 1),
-          ...envOverrides,
+          ...hub.envOverrides,
           // Set last and unconditionally: the freshly minted per-task secret, or
           // undefined to scrub any value inherited from the parent process so a
           // child can never impersonate the parent's verified slug. Local leg
@@ -209,9 +389,36 @@ export function runAntigravityStreaming({ prompt, fallbackPrompt = null, cwd, mo
     let stepCount = 0;
     let normalizeEvent = createAntigravityStreamNormalizer();
     let pendingFailure = null;
+    let violation = null;
     let resumeOnly = Boolean(sessionId && !resumeFallbackAttempted);
     // The answer text streamed so far: the response of a run that ends before its result line.
     let deltaText = '';
+
+    function checkObservedModel(modelName) {
+      if (violation || !route?.model || typeof modelName !== 'string' || !modelName) return;
+      let verdict = observedModelVerdict(modelName, {
+        route,
+        subagentModel: null,
+        policy: readModelRouting(),
+      });
+      if (verdict !== 'unauthorized') return;
+      violation = {
+        reason: 'model_unauthorized',
+        model: modelName,
+        message: `❌ The run reported ${modelName} where its route requested ${route.model}${route.tier ? ` (${route.tier} tier)` : ''}; this model is not authorized, so the run was stopped before any further step.`,
+      };
+      if (taskId) {
+        pushTaskEvent(taskId, {
+          type: 'route_violation',
+          reason: violation.reason,
+          message: violation.message,
+          stopped: true,
+          requested: route.model,
+          actual: [modelName],
+        });
+      }
+      if (child.pid && child.exitCode === null) killGroup(child.pid);
+    }
 
     function acceptLine(parsed) {
       if (resumeOnly) {
@@ -236,6 +443,7 @@ export function runAntigravityStreaming({ prompt, fallbackPrompt = null, cwd, mo
       }
       for (let event of normalizeEvent(parsed)) {
         events.push(event);
+        if (event.type === 'init' && event.model) checkObservedModel(event.model);
         if (taskId && event.session_id) setTaskSessionId(taskId, event.session_id);
         if (taskId && !resumeOnly) pushTaskEvent(taskId, event);
       }
@@ -252,6 +460,9 @@ export function runAntigravityStreaming({ prompt, fallbackPrompt = null, cwd, mo
         sessionId,
         softTimeout: true,
         timeoutSeconds: effectiveTimeout,
+        runGuard,
+        resumed: Boolean(sessionId),
+        violation,
       });
       result.response ||= '[WAIT] Agent is still working (soft inactivity timeout reached). Partial results returned.';
       resolve(result);
@@ -261,6 +472,8 @@ export function runAntigravityStreaming({ prompt, fallbackPrompt = null, cwd, mo
       if (resolved) return;
       resolved = true;
       if (watchdog) watchdog.stop();
+      if (hubTmpDir) cleanupTmpConfig(hubTmpDir);
+      clearWakes(controlFile);
 
       let errMsg = `Failed to start agent process: ${err.message}`;
       if (taskId) pushTaskStderr(taskId, errMsg);
@@ -336,6 +549,7 @@ export function runAntigravityStreaming({ prompt, fallbackPrompt = null, cwd, mo
       if (hubTmpDir) {
         try { cleanupTmpConfig(hubTmpDir); } catch { /* non-critical */ }
       }
+      let suspended = takeSuspension(controlFile);
 
       let trimmed = buffer.trim();
       if (trimmed) {
@@ -354,7 +568,19 @@ export function runAntigravityStreaming({ prompt, fallbackPrompt = null, cwd, mo
         }
       }
 
-      let result = buildRunResult({ events, plainText, deltaText, stderrData, code, sessionId, ...runLimitRecord(watchdog) });
+      let result = buildRunResult({
+        events,
+        plainText,
+        deltaText,
+        stderrData,
+        code,
+        sessionId,
+        runGuard,
+        resumed: Boolean(sessionId),
+        violation,
+        suspended,
+        ...runLimitRecord(watchdog),
+      });
       if (!resolved && startFreshSessionOnMissing({
         taskId,
         sessionId,
@@ -383,11 +609,13 @@ export function runAntigravityStreaming({ prompt, fallbackPrompt = null, cwd, mo
           teamInstructions,
           runContext,
           hardTimeoutSeconds,
+          route,
           runGuard,
           resumeFallbackAttempted: true,
         }).then(resolve);
         return;
       }
+      clearWakes(controlFile);
       if (taskId && pendingFailure) {
         pushTaskEvent(taskId, { type: 'error', message: pendingFailure });
       }

@@ -119,6 +119,12 @@ export function isCommitDecisionCall(tool, input = {}, cardId = null) {
   return Boolean(cardId) && target.args.cardId === cardId;
 }
 
+const REQUEST_STAGE_TESTING_MODES = new Set([
+  'neutral',
+  'none',
+  'required',
+]);
+
 /**
  * @param {string} tool
  * @param {object} input
@@ -127,10 +133,12 @@ export function isCommitDecisionCall(tool, input = {}, cardId = null) {
  */
 export function isOwnStageRequestCall(tool, input, workItemId) {
   let { server, name, args } = mcpCallTarget(tool, input);
-  let keys = ['action', 'cardId', 'runId', 'stage', 'plan'];
+  let required = ['action', 'cardId', 'runId', 'stage', 'plan'];
   if (!PORTAL_SERVERS.has(server) || name !== BOARD_TOOL || Array.isArray(args)) return false;
-  if (Object.keys(args).length !== keys.length) return false;
-  if (!keys.every(key => Object.hasOwn(args, key))) return false;
+  let argKeys = Object.keys(args);
+  if (!required.every(key => Object.hasOwn(args, key))) return false;
+  if (argKeys.some(key => !required.includes(key) && key !== 'testingMode')) return false;
+  if (Object.hasOwn(args, 'testingMode') && !REQUEST_STAGE_TESTING_MODES.has(args.testingMode)) return false;
   let nonblank = value => typeof value === 'string' && Boolean(value.trim());
   return nonblank(workItemId) && args.cardId === workItemId && args.action === 'request_stage'
     && nonblank(args.runId) && nonblank(args.plan) && ['execute', 'audit'].includes(args.stage);

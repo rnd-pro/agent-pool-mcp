@@ -20,23 +20,69 @@ import { HARNESS_PROFILES } from '../runtime/paths.js';
 // never trusted as identity. Must match the portal handler that reads it.
 const TASK_SECRET_HEADER = 'X-Agent-Portal-Task-Secret';
 
+const ANTIGRAVITY_EAGER_PORTAL_TOOLS = Object.freeze([
+  'workflow_board',
+  'call_tool',
+  'discover_tools',
+  'get_portal_status',
+]);
+
 /**
- * Build Antigravity CLI env overrides.
- * Antigravity's documented MCP config locations are global/workspace files, not
- * an isolated env-var home, so the runner passes the resolved portal URL without
- * writing workspace files. Antigravity carries only a URL env var and no MCP
- * config file, so it cannot send the per-task secret header — its connections
- * resolve to the anonymous read-only principal at the portal.
+ * Build a process-local Antigravity workspace hub directory loaded via `--add-dir`.
+ * Writes `.agents/mcp_config.json` (Streamable HTTP with optional per-task secret header)
+ * and/or `.agents/hooks.json` without touching the target workspace or global CLI config.
  *
- * @param {string} portalUrl - Portal MCP URL (e.g. "http://portal.local/mcp")
- * @returns {{ envOverrides: object, tmpDir: null }}
+ * @param {string|null} [portalUrl] - Portal MCP URL (e.g. "http://portal.local/mcp")
+ * @param {string|null} [taskSecret] - Per-task secret for verified identity
+ * @param {object} [options]
+ * @param {object|null} [options.hooksConfig] - Per-run `.agents/hooks.json` payload
+ * @param {number} [options.timeoutSeconds=15] - MCP client request timeout
+ * @returns {{ envOverrides: Record<string, string>, tmpDir: string|null, mcpConfigPath: string|null, hooksConfigPath: string|null }}
  */
-export function createAntigravityEnv(portalUrl) {
+export function createAntigravityEnv(portalUrl = null, taskSecret = null, options = {}) {
+  let hooksConfig = options?.hooksConfig && typeof options.hooksConfig === 'object' ? options.hooksConfig : null;
+  if (!portalUrl && !hooksConfig) {
+    return {
+      tmpDir: null,
+      mcpConfigPath: null,
+      hooksConfigPath: null,
+      envOverrides: {},
+    };
+  }
+
+  let tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antigravity-hub-'));
+  fs.chmodSync(tmpDir, 0o700);
+  let agentsDir = path.join(tmpDir, '.agents');
+  fs.mkdirSync(agentsDir, { recursive: true, mode: 0o700 });
+
+  let mcpConfigPath = null;
+  if (portalUrl) {
+    let eagerTools = Object.fromEntries(ANTIGRAVITY_EAGER_PORTAL_TOOLS.map(name => [name, { eager: true }]));
+    let mcpConfig = {
+      mcpServers: {
+        'agent-portal': {
+          serverUrl: portalUrl,
+          timeoutSeconds: Number.isFinite(options.timeoutSeconds) ? options.timeoutSeconds : 15,
+          ...(taskSecret ? { headers: { [TASK_SECRET_HEADER]: taskSecret } } : {}),
+          tools: eagerTools,
+        },
+      },
+    };
+    mcpConfigPath = path.join(agentsDir, 'mcp_config.json');
+    fs.writeFileSync(mcpConfigPath, JSON.stringify(mcpConfig, null, 2), { mode: 0o600 });
+  }
+
+  let hooksConfigPath = null;
+  if (hooksConfig) {
+    hooksConfigPath = path.join(agentsDir, 'hooks.json');
+    fs.writeFileSync(hooksConfigPath, JSON.stringify(hooksConfig, null, 2), { mode: 0o600 });
+  }
+
   return {
-    tmpDir: null,
-    envOverrides: {
-      PORTAL_MCP_URL: portalUrl,
-    },
+    tmpDir,
+    mcpConfigPath,
+    hooksConfigPath,
+    envOverrides: portalUrl ? { PORTAL_MCP_URL: portalUrl } : {},
   };
 }
 

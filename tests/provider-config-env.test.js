@@ -14,13 +14,36 @@ describe('Provider Config Injector', () => {
     tmpDirsToCleanup = [];
   });
 
-  it('createAntigravityEnv returns portal URL env overrides without writing project config', async () => {
+  it('createAntigravityEnv builds an isolated hub dir with authenticated MCP config and optional hooks', async () => {
     let { createAntigravityEnv } = await import('../src/runner/provider-config.js');
-    
-    let { tmpDir, envOverrides } = createAntigravityEnv('http://portal.local/mcp');
 
-    assert.equal(tmpDir, null);
+    let empty = createAntigravityEnv();
+    assert.equal(empty.tmpDir, null);
+    assert.deepEqual(empty.envOverrides, {});
+
+    let hooksConfig = { 'agent-pool-guard': { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: 'node guard.js' }] }] } };
+    let { tmpDir, envOverrides, mcpConfigPath, hooksConfigPath } = createAntigravityEnv(
+      'http://portal.local/mcp',
+      'secret-agy',
+      { hooksConfig },
+    );
+    tmpDirsToCleanup.push(tmpDir);
+
+    assert.ok(tmpDir.includes('antigravity-hub-'));
     assert.deepEqual(envOverrides, { PORTAL_MCP_URL: 'http://portal.local/mcp' });
+    let mcp = JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8'));
+    assert.equal(mcp.mcpServers['agent-portal'].serverUrl, 'http://portal.local/mcp');
+    assert.deepEqual(mcp.mcpServers['agent-portal'].headers, {
+      'X-Agent-Portal-Task-Secret': 'secret-agy',
+    });
+    assert.equal(mcp.mcpServers['agent-portal'].tools.workflow_board.eager, true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(hooksConfigPath, 'utf8')), hooksConfig);
+
+    let anon = createAntigravityEnv('http://portal.local/mcp');
+    tmpDirsToCleanup.push(anon.tmpDir);
+    let anonMcp = JSON.parse(fs.readFileSync(anon.mcpConfigPath, 'utf8'));
+    assert.equal('headers' in anonMcp.mcpServers['agent-portal'], false);
+    assert.equal(anon.hooksConfigPath, null);
   });
 
   it('createProviderRuntimeEnv preserves a writable explicit npm cache', async () => {
