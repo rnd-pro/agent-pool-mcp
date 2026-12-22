@@ -151,6 +151,48 @@ describe('claude usage', () => {
     assert.equal(stats.helper.tokens, null);
   });
 
+  it('measures the session context by the last main-thread call, not by a sub-agent or an empty message', () => {
+    let call = (input, extra = {}) => ({
+      type: 'assistant',
+      message: {
+        content: [],
+        usage: {
+          input_tokens: 2,
+          cache_read_input_tokens: input,
+          cache_creation_input_tokens: 100,
+          output_tokens: 10,
+        },
+      },
+      ...extra,
+    });
+    let result = {
+      type: 'result',
+      result: 'done',
+      usage: {
+        input_tokens: 4,
+        cache_read_input_tokens: 700_000,
+      },
+    };
+    let events = [
+      call(390_000),
+      call(310_000),
+      call(5_000, { parent_tool_use_id: 'toolu_1' }),
+      {
+        type: 'assistant',
+        message: {
+          content: [],
+          usage: {
+            input_tokens: 0,
+            output_tokens: 0,
+          },
+        },
+      },
+      result,
+    ];
+    assert.equal(extractClaudeStats(events, { resumed: true }).contextTokens, 310_112);
+    assert.equal(extractClaudeStats([result]).contextTokens, null);
+  });
+
   it('reports unknown usage (null), not zero, when the run printed no result', () => {
     assert.equal(extractClaudeStats([{ type: 'system', subtype: 'init' }]), null);
   });

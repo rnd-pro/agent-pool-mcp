@@ -12,6 +12,8 @@
  *   sub-agents and helper calls; on `--resume` they include the earlier runs of the session.
  * - A sub-agent reports its own total in `system/task_notification.usage.total_tokens` (background)
  *   or in the Agent tool result `tool_use_result.totalTokens` (foreground).
+ * - Every assistant message carries the usage of its own model call, so the last one of the main thread
+ *   gives the size of the session's context.
  *
  * - The non-main usage of a run is its sub-agents (their reports) plus Claude Code's helper calls on the
  *   small-fast model, which no sub-agent report covers; the helper share is the remainder.
@@ -259,6 +261,19 @@ function sessionShare(current, previous) {
 }
 
 /**
+ * The size of the session's context after the run: the prompt and the answer of the main thread's last model
+ * call. A sub-agent has its own context. Null when no call reported usage (unknown, not zero).
+ *
+ * @param {object[]} events
+ * @returns {number|null}
+ */
+function sessionContextTokens(events) {
+  let last = events.findLast(event => event?.type === 'assistant' && !event.parent_tool_use_id
+    && fromResultUsage(event.message?.usage ?? {}).total > 0);
+  return last ? fromResultUsage(last.message.usage).total : null;
+}
+
+/**
  * Run statistics in the pool's common `stats` shape (`tokens.total` and `cost` are what the task
  * records read), or null when the run reported no result at all (usage unknown, not zero).
  *
@@ -319,6 +334,7 @@ export function extractClaudeStats(events, { resumed = false, previousSession = 
     scope: resumed ? 'resumed_session' : 'new_session',
     cost,
     costUsd: cost,
+    contextTokens: sessionContextTokens(events),
     sessionTotals: totals,
     durationMs: last.duration_ms ?? null,
     turns: results.reduce((total, result) => total + count(result.num_turns), 0) || null,
