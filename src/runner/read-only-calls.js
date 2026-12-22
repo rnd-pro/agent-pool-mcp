@@ -27,6 +27,11 @@ const BOARD_READ_OR_DELEGATE_ACTIONS = new Set([
 const HUB_CALL_TOOL = 'call_tool';
 const PORTAL_SERVERS = new Set(['agent-portal', 'agent_portal_chat']);
 const PLANNING_RECORD_PATCH_KEYS = new Set(['metadata', 'skillSelections', 'skill_selections']);
+const PROPOSAL_ACTIONS = new Set([
+  'list_proposals',
+  'record_proposal',
+  'revise_proposal',
+]);
 const COMMIT_DECISION_ACTIONS = new Set([
   'commit_review',
   'commit_card',
@@ -117,6 +122,19 @@ export function isCommitDecisionCall(tool, input = {}, cardId = null) {
   let target = mcpCallTarget(tool, input);
   if (target.name !== BOARD_TOOL || !COMMIT_DECISION_ACTIONS.has(String(target.args.action ?? ''))) return false;
   return Boolean(cardId) && target.args.cardId === cardId;
+}
+
+/**
+ * Whether an MCP call notes an improvement proposal for the owner on the Portal's `workflow_board`. It changes no card
+ * and starts no run; the Portal checks who calls and refuses it while the owner's switch is off.
+ *
+ * @param {string} tool
+ * @param {object} [input]
+ * @returns {boolean}
+ */
+export function isProposalCall(tool, input = {}) {
+  let { server, name, args } = mcpCallTarget(tool, input);
+  return PORTAL_SERVERS.has(server) && name === BOARD_TOOL && PROPOSAL_ACTIONS.has(String(args.action ?? ''));
 }
 
 const REQUEST_STAGE_TESTING_MODES = new Set([

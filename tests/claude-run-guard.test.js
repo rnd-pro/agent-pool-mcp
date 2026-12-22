@@ -426,6 +426,36 @@ describe('orchestrate-only stages', () => {
     }
   });
 
+  it('admits improvement proposals only on the orchestrate stage of the Portal board', () => {
+    let guard = claudeRunGuard({
+      stage: 'orchestrate',
+    }, policy);
+    let decide = (server, args, runGuard = guard) => [
+      {
+        tool_name: `mcp__${server}__workflow_board`,
+        tool_input: args,
+      },
+      {
+        tool_name: `mcp__${server}__call_tool`,
+        tool_input: {
+          name: 'workflow_board',
+          arguments: args,
+        },
+      },
+    ].map(event => decideToolUse(event, runGuard, {
+      admit: admitted,
+    }));
+    for (let action of ['list_proposals', 'record_proposal', 'revise_proposal']) {
+      assert.deepEqual(decide('agent-portal', { action }), [null, null]);
+      for (let refusal of [
+        ...decide('other', { action }),
+        ...decide('agent-portal', { action }, claudeRunGuard({ stage: 'scope' }, policy)),
+        ...decide('agent-portal', { action }, claudeRunGuard({ stage: 'audit', readOnly: true }, policy)),
+      ]) assert.ok(refusal, action);
+    }
+    for (let refusal of decide('agent-portal', { action: 'approve_proposal' })) assert.match(refusal, /Only reading MCP tools/);
+  });
+
   it('admits only typed stage requests for the orchestrator run card', () => {
     let scope = { stage: 'orchestrate', workItemId: 'card-1' };
     let guard = claudeRunGuard(scope, policy);
