@@ -143,7 +143,7 @@ describe('native sub-agent policy', () => {
     });
     let settings = JSON.parse(args[args.indexOf('--settings') + 1]);
     assert.deepEqual(Object.keys(settings), ['hooks']);
-    assert.equal(settings.hooks.PreToolUse[0].matcher, 'Agent|Task|Bash');
+    assert.equal(settings.hooks.PreToolUse[0].matcher, 'Agent|Task|Bash|Monitor');
     assert.equal(settings.hooks.PreToolUse[0].hooks[0].command, 'guard');
     assert.equal(args.includes('--disallowedTools'), false);
   });
@@ -211,18 +211,18 @@ describe('native sub-agent or managed child', () => {
       hookCommand: 'guard',
     });
     let settings = JSON.parse(args[args.indexOf('--settings') + 1]);
-    assert.equal(settings.hooks.PreToolUse[0].matcher, 'Agent|Task|Bash');
+    assert.equal(settings.hooks.PreToolUse[0].matcher, 'Agent|Task|Bash|Monitor');
   });
 });
 
 describe('orchestrate-only stages', () => {
   it('keeps unrelated hook lists unchanged and scopes board worker hooks', () => {
     let ordinary = claudeRunGuard({ stage: 'execute' }, policy);
-    assert.deepEqual(hookMatchers(ordinary), ['Agent', 'Task', 'Bash']);
-    assert.deepEqual(hookMatchers({}), ['Agent', 'Task']);
+    assert.deepEqual(hookMatchers(ordinary), ['Agent', 'Task', 'Bash', 'Monitor']);
+    assert.deepEqual(hookMatchers({}), ['Agent', 'Task', 'Bash', 'Monitor']);
     let worker = claudeRunGuard({ stage: 'execute', workItemId: 'card-1' }, policy);
     let matchers = hookMatchers(worker);
-    assert.deepEqual(matchers.slice(0, 3), ['Agent', 'Task', 'Bash']);
+    assert.deepEqual(matchers.slice(0, 4), ['Agent', 'Task', 'Bash', 'Monitor']);
     let matcher = new RegExp(`^(?:${matchers.join('|')})$`);
     for (let server of ['agent-portal', 'agent_portal_chat']) {
       for (let tool of ['workflow_board', 'call_tool']) {
@@ -245,7 +245,7 @@ describe('orchestrate-only stages', () => {
       let disallowed = args.indexOf('--disallowedTools');
       assert.deepEqual(args.slice(disallowed + 1, disallowed + 5), ['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
       let matcher = JSON.parse(args[args.indexOf('--settings') + 1]).hooks.PreToolUse[0].matcher;
-      assert.equal(matcher, 'Agent|Task|Edit|MultiEdit|Write|NotebookEdit|Bash|mcp__.*');
+      assert.equal(matcher, 'Agent|Task|Bash|Monitor|Edit|MultiEdit|Write|NotebookEdit|mcp__.*');
     }
     assert.equal(claudeRunGuard({
       stage: 'execute',

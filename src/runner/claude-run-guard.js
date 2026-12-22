@@ -37,6 +37,9 @@
  * narrow them further (consultation-guard.js): an advisory consultation runs no tool; an investigative or
  * review one reads only the granted resources, in its checkout, and never the board or a tracker.
  *
+ * Process protection (process-guard.js): no run stops the Portal's desktop app, backend or their children, by PID, name
+ * or port; every run carries this rule.
+ *
  * Google access (agent-access.js): with the Portal's agent scope on, every run refuses shell commands that
  * reach Google directly and any call that names a denied file, and starts without the profile's Google
  * credentials.
@@ -82,6 +85,7 @@ import { claimSubagentSlot, managedChildReason, MANAGED_CHILD_HINT, routeSubagen
 import { consultationBuiltInTools, decideConsultationTool } from './consultation-guard.js';
 import { operationGuardRefusal } from '../operations/command-classes.js';
 import { readPortalConfig } from '../runtime/paths.js';
+import { processStopRefusal, readProtectedProcesses } from './process-guard.js';
 import { takeWakes } from './run-wakes.js';
 
 export { isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall };
@@ -104,6 +108,11 @@ const WRITE_TOOLS = [
 const EDIT_TOOLS = [
   ...WRITE_TOOLS,
   'apply_patch',
+];
+
+const SHELL_TOOLS = [
+  'Bash',
+  'Monitor',
 ];
 
 const MCP_TOOL_MATCHER = 'mcp__.*';
@@ -134,6 +143,7 @@ export const SUSPEND_REACHED_SUFFIX = '.reached';
  * @property {string|null} [slotDir] the run's sub-agent slot directory (claudeRunControls)
  * @property {string|null} [controlFile] the run's suspension file (claudeRunControls)
  * @property {{mode: 'require', wrapper: string}|null} [operations] heavy shell commands must use `op run`
+ * @property {number} [launcherPid] the process that starts the run: it, what is above it and its other children are protected
  * @property {string|null} [workItemId] the workflow card the run works on; the role choice may only target it
  * @property {string|null} [commitDecisionCardId] the card whose commit decision the orchestrator may make
  */
@@ -187,6 +197,7 @@ export function claudeRunGuard({
   let effort = standingEffort(policy, stage);
   return {
     stage,
+    launcherPid: process.pid,
     ...(effort ? { effort } : {}),
     availableModels: provider === 'claude' ? claudeAvailableModels(policy) : null,
     orchestrateOnly,
@@ -256,10 +267,9 @@ export function hookMatchers(guard, controlFile = null) {
   if (controlFile || guard.consultation) return [ALL_TOOLS_MATCHER];
   return [...new Set([
     ...AGENT_TOOLS,
-    ...(guard.workerRun ? ['Bash'] : []),
-    ...(guard.orchestrateOnly || guard.readOnly ? [...WRITE_TOOLS, 'Bash', MCP_TOOL_MATCHER] : []),
-    ...(guard.access?.enforced ? ['Bash', MCP_TOOL_MATCHER] : []),
-    ...(guard.operations ? ['Bash', 'Monitor'] : []),
+    ...SHELL_TOOLS,
+    ...(guard.orchestrateOnly || guard.readOnly ? [...WRITE_TOOLS, MCP_TOOL_MATCHER] : []),
+    ...(guard.access?.enforced ? [MCP_TOOL_MATCHER] : []),
     ...(guard.workItemId && !guard.orchestrateOnly && !guard.readOnly && !guard.access?.enforced
       ? [PORTAL_BOARD_MATCHER] : []),
   ])];
@@ -341,12 +351,20 @@ export function claudeRunControls(guard, {
  * @param {RunGuard} guard
  * @param {object} [options]
  * @param {() => ReturnType<typeof evaluateHostAdmission>} [options.admit]
+ * @param {() => ReturnType<typeof readProtectedProcesses>} [options.readProtected]
  * @returns {string|null}
  */
-export function decideToolUse(event, guard, { admit = () => evaluateHostAdmission() } = {}) {
+export function decideToolUse(event, guard, {
+  admit = () => evaluateHostAdmission(),
+  readProtected = () => readProtectedProcesses(guard.launcherPid ?? null),
+} = {}) {
   let tool = String(event?.tool_name ?? '');
   let accessRefusal = decideAccess(tool, event?.tool_input, guard);
   if (accessRefusal) return accessRefusal;
+  if (SHELL_TOOLS.includes(tool)) {
+    let refusal = processStopRefusal(event?.tool_input?.command, readProtected);
+    if (refusal) return `${RUN_GUARD_MARK} ${refusal}`;
+  }
   if (guard.stage !== 'orchestrate' && tool.startsWith('mcp__')) {
     let target = mcpCallTarget(tool, event?.tool_input);
     if (target.name === BOARD_TOOL && target.args.action === 'request_stage') {
@@ -357,7 +375,7 @@ export function decideToolUse(event, guard, { admit = () => evaluateHostAdmissio
   if (guard.consultation) {
     return decideReadOnly(tool, event?.tool_input, guard) ?? decideConsultationTool(tool, event?.tool_input, guard.consultation, RUN_GUARD_MARK);
   }
-  if (guard.operations && (tool === 'Bash' || tool === 'Monitor')) {
+  if (guard.operations && SHELL_TOOLS.includes(tool)) {
     let refusal = operationGuardRefusal(event?.tool_input?.command, RUN_GUARD_MARK, guard.operations.wrapper);
     if (refusal) return refusal;
   }

@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 
 import { classifyCommand, commandSegments, operationGuardRefusal } from '../src/operations/command-classes.js';
-import { RUN_GUARD_ENV, claudeRunControls, claudeRunGuard, readOperationGuard } from '../src/runner/claude-run-guard.js';
+import { RUN_GUARD_ENV, claudeRunControls, claudeRunGuard, decideToolUse, readOperationGuard } from '../src/runner/claude-run-guard.js';
 import { calculateCapacity } from '../src/runner/process-manager.js';
 import { agentAdmissionMode } from '../src/operations/profiles.js';
 
@@ -79,13 +79,10 @@ describe('operation guard', () => {
     assert.match(operationGuardRefusal('npm test', '[mark]'), /agent-pool op run --profile heavy-test/);
   });
 
-  it('is off by default: no Bash hook is added for it and the guard has no operations', () => {
+  it('is off by default: the guard has no operations and allows an unwrapped heavy command', () => {
     assert.equal(readOperationGuard({}), null);
     let guard = claudeRunGuard({ stage: null, access: { enforced: false }, operations: null }, ROUTING);
-    let { args } = claudeRunControls(guard, { hookCommand: 'hook' });
-    let settings = args.includes('--settings') ? JSON.parse(args[args.indexOf('--settings') + 1]) : null;
-    let matchers = settings?.hooks?.PreToolUse?.map(entry => entry.matcher).join('|') ?? '';
-    assert.doesNotMatch(matchers, /Bash/);
+    assert.equal(decideToolUse({ tool_name: 'Bash', tool_input: { command: 'npm test' } }, guard), null);
   });
 
   it('when required, the injected hook denies an unwrapped heavy command and allows a wrapped one (stub CLI)', () => {

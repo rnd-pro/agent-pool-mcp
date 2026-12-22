@@ -38,35 +38,39 @@ export function resolvePortalUrl() {
 }
 
 /**
+ * The portal backends whose port file names a live process.
+ * @returns {Array<{pid: number, port?: number, project?: string, startedAt?: number}>}
+ */
+export function livePortalBackends() {
+  let files;
+  try {
+    files = fs.readdirSync(BACKENDS_DIR).filter(f => f.startsWith('portal-') && f.endsWith('.json'));
+  } catch {
+    return [];
+  }
+  let live = [];
+  for (let f of files) {
+    try {
+      let data = JSON.parse(fs.readFileSync(path.join(BACKENDS_DIR, f), 'utf8'));
+      process.kill(data.pid, 0);
+      live.push(data);
+    } catch { /* corrupt file or dead process — skip */ }
+  }
+  return live;
+}
+
+/**
  * Find the port of an active portal backend from port files.
  * @returns {number|null}
  */
 export function findActivePortalPort() {
-  if (!fs.existsSync(BACKENDS_DIR)) return null;
+  let live = livePortalBackends();
+  let cwd = path.resolve(process.cwd());
+  let current = live.find(entry => path.resolve(entry.project || '') === cwd);
+  if (current?.port) return current.port;
 
-  try {
-    let files = fs.readdirSync(BACKENDS_DIR).filter(f => f.startsWith('portal-') && f.endsWith('.json'));
-    let live = [];
-    for (let f of files) {
-      try {
-        let data = JSON.parse(fs.readFileSync(path.join(BACKENDS_DIR, f), 'utf8'));
-        // Verify process is alive
-        try {
-          process.kill(data.pid, 0);
-          live.push(data);
-        } catch { /* process dead — skip */ }
-      } catch { /* corrupt file — skip */ }
-    }
-
-    let cwd = path.resolve(process.cwd());
-    let current = live.find(entry => path.resolve(entry.project || '') === cwd);
-    if (current?.port) return current.port;
-
-    live.sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
-    return live[0]?.port || null;
-  } catch { /* dir read error */ }
-
-  return null;
+  live.sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+  return live[0]?.port || null;
 }
 
 /**

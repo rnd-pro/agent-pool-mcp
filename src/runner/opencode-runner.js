@@ -13,6 +13,7 @@ import { resolvePortalUrl } from './url-resolver.js';
 import { withTeamInstructions } from './team-instructions.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { readModelRouting } from './model-routing.js';
+import { processStopPatterns } from './process-guard.js';
 
 const GIT_HISTORY_DENY_PATTERNS = Object.freeze({
   '*': 'allow',
@@ -32,6 +33,14 @@ const GIT_HISTORY_DENY_PATTERNS = Object.freeze({
   'git am*': 'deny',
   'git update-ref*': 'deny',
 });
+
+/** @returns {Record<string, string>} the shell rules of a guarded run: no git history write, no stop of the Portal */
+function shellRules() {
+  return {
+    ...GIT_HISTORY_DENY_PATTERNS,
+    ...Object.fromEntries(processStopPatterns().map(pattern => [pattern, 'deny'])),
+  };
+}
 
 /**
  * Derive process-local OpenCode permission rules for orchestrate-only, read-only audit, or guarded execute runs.
@@ -63,12 +72,12 @@ export function openCodePermissionsForRun({ stage = null, runGuard = null, runCo
       edit: 'deny',
       write: 'deny',
       patch: 'deny',
-      bash: { ...GIT_HISTORY_DENY_PATTERNS },
+      bash: shellRules(),
     };
   }
   if (effectiveStage === 'execute') {
     return {
-      bash: { ...GIT_HISTORY_DENY_PATTERNS },
+      bash: shellRules(),
     };
   }
   return null;
