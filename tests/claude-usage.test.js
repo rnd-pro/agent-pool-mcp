@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { extractClaudeResponseText, extractClaudeStats } from '../src/runner/claude-usage.js';
+import { ANSWER_TURN_SEPARATOR, lastTurnMatching } from '../src/runner/run-answer.js';
 
 // Event shapes as Claude Code 2.1 prints them in stream-json (trimmed): the agent starts a background
 // sub-agent, ends its first query with an interim line, and answers in a second query.
@@ -33,8 +34,36 @@ function backgroundSubagentRun() {
 }
 
 describe('claude usage', () => {
-  it('takes the last result as the answer, not the interim first one', () => {
-    assert.equal(extractClaudeResponseText(backgroundSubagentRun()), 'DONE PONG');
+  it('answers with every turn in order when a background sub-agent continued the run', () => {
+    assert.equal(extractClaudeResponseText(backgroundSubagentRun()), `WAITING\n\n${ANSWER_TURN_SEPARATOR}\n\nDONE PONG`);
+  });
+
+  it('keeps the report when a finished background shell task gives the run another turn', () => {
+    let report = '## Rework report\n\nThe lamp fixture is repaired.\n\nWORKFLOW_RESULT: completed';
+    let remark = 'The background task has finished. Nothing new needs action.';
+    let events = [
+      { type: 'system', subtype: 'init', session_id: 's-3' },
+      { type: 'assistant', message: { id: 'm1', content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { run_in_background: true } }] } },
+      { type: 'system', subtype: 'task_started', task_id: 'shell-1', tool_use_id: 'toolu_1' },
+      { type: 'assistant', message: { id: 'm2', content: [{ type: 'text', text: report }] } },
+      { type: 'result', subtype: 'success', result: report, num_turns: 2 },
+      { type: 'system', subtype: 'task_notification', task_id: 'shell-1', tool_use_id: 'toolu_1', status: 'completed' },
+      { type: 'system', subtype: 'init', session_id: 's-3' },
+      { type: 'assistant', message: { id: 'm3', content: [{ type: 'text', text: remark }] } },
+      { type: 'result', subtype: 'success', result: remark, num_turns: 1 },
+    ];
+    let answer = extractClaudeResponseText(events);
+    assert.equal(answer, `${report}\n\n${ANSWER_TURN_SEPARATOR}\n\n${remark}`);
+    assert.equal(lastTurnMatching(answer, /^WORKFLOW_RESULT:/m).trim(), report);
+  });
+
+  it('returns a single result unchanged and skips a turn without text', () => {
+    let events = [
+      { type: 'result', result: '  only answer\n' },
+      { type: 'result', result: '' },
+      { type: 'result' },
+    ];
+    assert.equal(extractClaudeResponseText(events), '  only answer\n');
   });
 
   it('falls back to the assistant text when no result carries text', () => {

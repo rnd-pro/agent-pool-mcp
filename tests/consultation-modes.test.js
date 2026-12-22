@@ -13,6 +13,7 @@ import {
 import { claudeRunControls, claudeRunGuard, decideToolUse } from '../src/runner/claude-run-guard.js';
 import { taskScopeOf, consultationScope } from '../src/runner/agent-access.js';
 import { consultPeer, consultationAnswer, evidenceOf, peerPrompt } from '../src/tools/consult.js';
+import { joinAnswerTurns } from '../src/runner/run-answer.js';
 import { completeTask, createTask, listAllTasks, removeTask } from '../src/tools/results.js';
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-pool-consult-modes-'));
@@ -394,6 +395,20 @@ describe('consultation modes: prompt, answer and refusal', () => {
     assert.match(answer.content[0].text, /\(investigative\) finished/);
     assert.equal(evidenceOf('## Verdict: AGREE'), null);
     removeTask('modes-peer');
+  });
+
+  it('reads the verdict of the last turn that states one', () => {
+    let first = '## Verdict: AGREE\n\n## Evidence\n- first reading\n';
+    let revised = '## Verdict: DISAGREE\n\n## Evidence\n- second reading\n';
+    let remark = 'The background task has finished.';
+    createTask('turns-peer', 'peer', null, 'yolo', ROOT, 'peer-reviewer');
+    completeTask('turns-peer', {
+      response: joinAnswerTurns([first, revised, remark]),
+    });
+    let answer = consultationAnswer('turns-peer', null).structuredContent;
+    assert.equal(answer.verdict, 'DISAGREE');
+    assert.equal(answer.evidence, '- second reading');
+    removeTask('turns-peer');
   });
 
   it('refuses a mode the policy does not allow before anything starts', async () => {

@@ -1,9 +1,12 @@
 /**
  * Run outcome and token accounting from a Claude Code `stream-json` event list.
  *
- * Claude Code ends each query with a `result` event. A run whose agent starts background sub-agents
- * has several queries: the first ends with an interim line while the sub-agents work, and later
- * queries continue on their completion notices. The run's answer is therefore the LAST result.
+ * Claude Code ends each query with a `result` event. A run whose agent starts background work (a
+ * sub-agent or a shell command) has several queries: later ones continue on its completion notice.
+ * Either side can hold the report: the first query may end with an interim line, or it may end with
+ * the report and the notice add one closing remark. The run's answer is therefore the text of EVERY
+ * result, in order (run-answer.js). The event list holds one run, so earlier runs of a resumed
+ * session are never part of it.
  *
  * Usage facts Claude Code reports (verified with Claude Code 2.1):
  * - `result.usage` covers the main thread of that query only; summed over all results it is the
@@ -25,6 +28,8 @@
  *
  * @module agent-pool/runner/claude-usage
  */
+
+import { joinAnswerTurns } from './run-answer.js';
 
 /**
  * @typedef {object} TokenBreakdown
@@ -109,15 +114,17 @@ function resultEvents(events) {
 }
 
 /**
- * The run's final answer: the last result event that carries text, else the main thread's assistant text
+ * The run's final answer: the texts of its result events in order, else the main thread's assistant text
  * (a native sub-agent's text is its report to the main thread, not the answer).
  *
  * @param {object[]} events
  * @returns {string}
  */
 export function extractClaudeResponseText(events) {
-  let last = resultEvents(events).findLast(event => typeof event.result === 'string' && event.result);
-  if (last) return last.result;
+  let answers = resultEvents(events)
+    .map(event => event.result)
+    .filter(text => typeof text === 'string' && text.trim());
+  if (answers.length) return joinAnswerTurns(answers);
   return events
     .filter(event => event?.type === 'assistant' && event.message?.content && !event.parent_tool_use_id)
     .flatMap(event => event.message.content)

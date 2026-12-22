@@ -36,6 +36,9 @@ import { readModelRouting } from '../runner/model-routing.js';
 import { effectiveDelegationLimits } from '../runner/delegation-limits.js';
 import { admitAgent, registerAdmission } from '../runner/admission-queue.js';
 import { startWhenAdmitted } from './task-admission.js';
+import { lastTurnMatching } from '../runner/run-answer.js';
+
+const VERDICT_PATTERN = /##\s*Verdict:\s*\[?\s*(AGREE|SUGGEST_CHANGES|DISAGREE)/i;
 
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
@@ -211,7 +214,8 @@ export function consultationAnswer(taskId, parentId, grant = null) {
   let task = getTask(taskId);
   let status = task?.status ?? 'unknown';
   let response = String(task?.result?.response ?? '');
-  let verdict = /##\s*Verdict:\s*\[?\s*(AGREE|SUGGEST_CHANGES|DISAGREE)/i.exec(response)?.[1]?.toUpperCase() ?? null;
+  let verdictTurn = lastTurnMatching(response, VERDICT_PATTERN);
+  let verdict = VERDICT_PATTERN.exec(verdictTurn)?.[1]?.toUpperCase() ?? null;
   let stats = task?.result?.stats ?? null;
   let tokens = Number(stats?.tokens?.total ?? stats?.total_tokens);
   let structured = {
@@ -223,7 +227,7 @@ export function consultationAnswer(taskId, parentId, grant = null) {
     verdict,
     mode: grant?.mode ?? null,
     resources: grant?.resources ?? null,
-    evidence: evidenceOf(response),
+    evidence: evidenceOf(verdictTurn),
     guardRefusals: stats?.guard?.refused ?? null,
     // The route the peer ran on: provider, exact model, tier, and the executor requirement it met.
     routing: task?.routing ?? null,
