@@ -149,7 +149,11 @@ describe('antigravity PreToolUse run guard', () => {
     let auditGuard = claudeRunGuard({ stage: 'audit', provider: 'antigravity', readOnly: true, workItemId: 'card-1' }, policy);
     assert.ok(decideAntigravityToolUse(agyEvent('write_file', { Path: '/tmp/work/x.js' }), auditGuard));
     assert.equal(decideAntigravityToolUse(agyEvent('run_command', { CommandLine: 'git diff --stat' }), auditGuard), null);
-    assert.ok(decideAntigravityToolUse(agyEvent('run_command', { CommandLine: 'touch /tmp/work/x' }), auditGuard));
+    assert.equal(decideAntigravityToolUse(agyEvent('run_command', { CommandLine: 'npm run build > /tmp/build.log' }), auditGuard), null);
+    assert.equal(decideAntigravityToolUse(agyEvent('open_browser_url', { Url: 'http://127.0.0.1:1/' }), auditGuard), null);
+    assert.ok(decideAntigravityToolUse(agyEvent('run_command', { CommandLine: 'pkill node' }), auditGuard));
+    let research = claudeRunGuard({ stage: 'execute', provider: 'antigravity', readOnly: true, workItemId: 'card-1' }, policy);
+    assert.ok(decideAntigravityToolUse(agyEvent('run_command', { CommandLine: 'touch /tmp/work/x' }), research));
 
     let executeGuard = claudeRunGuard({ stage: 'execute', provider: 'antigravity', workItemId: 'card-1' }, policy);
     for (let tool of ['invoke_subagent', 'define_subagent', 'run_workflow', 'browser_subagent', 'swarm', 'schedule']) {

@@ -18,6 +18,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { accessEnv } from './agent-access.js';
 import {
+  isAuditGuard,
   decideToolUse,
   RUN_GUARD_ENV,
   RUN_GUARD_MARK,
@@ -455,7 +456,7 @@ export function decideAntigravityToolUse(event, guard, options = {}) {
 
   let rawName = normalized.rawName;
   if (
-    (guard.orchestrateOnly || guard.readOnly || guard.consultation)
+    (guard.orchestrateOnly || guard.readOnly || guard.consultation) && !isAuditGuard(guard)
     && (ANTIGRAVITY_MUTATING_TOOLS.has(rawName) || rawName.startsWith('browser_'))
   ) {
     let mode = guard.consultation ? `${guard.consultation.mode} consultation`

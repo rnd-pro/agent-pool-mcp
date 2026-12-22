@@ -29,9 +29,10 @@
  *
  * Read-only runs (`readOnlyStages` of the routing policy, and every independent audit) may not edit: the
  * edit tools are removed and refused, and so are MCP tools that are not reads and shell commands that are
- * neither reads nor checks. Checks still run: tests, lint, type checks and Project Graph reads. A check can
- * still write through the code it runs, so the Portal compares the worktree before and after the run and
- * does not accept a run that changed it.
+ * neither reads nor checks. An audit runs what the review needs: its shell is open (builds, tests, browser
+ * checks, temporary files, screenshots) and it may Write outside the checkout. What stays closed is the code
+ * under review: the Portal compares the checkout before and after the run and does not accept a run that
+ * changed it, whatever command did it.
  *
  * Consultation runs (consult_peer) are read-only too, and the mode and resources the resource policy granted
  * narrow them further (consultation-guard.js): an advisory consultation runs no tool; an investigative or
@@ -70,6 +71,7 @@
  */
 
 import fs from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { accessEnv, deniedIdIn, googleShellRefusal, readAgentAccess } from './agent-access.js';
 import { exactModel, modelTierOf, readModelRouting } from './model-routing.js';
@@ -136,7 +138,8 @@ export const SUSPEND_REACHED_SUFFIX = '.reached';
  * @property {boolean} workerRun a workflow worker (execute or audit stage, or a run on a card): its shell may not write git history
  * @property {string[]|null} [availableModels] the only Claude models the run may use (disabledModels set)
  * @property {string} [effort] the stage's standing reasoning effort, when the policy sets one
- * @property {boolean} [readOnly] edit tools, MCP writes and writing shell commands refused; reads and checks run
+ * @property {boolean} [readOnly] edit tools, MCP writes and writing shell commands refused; reads and checks run (an
+ *   audit's shell is open, see isAuditGuard)
  * @property {SubagentPolicy|null} subagents null when the provider has no model for the sub-agent tier
  * @property {import('./agent-access.js').AgentAccess} [access] Google access outside the Portal hub
  * @property {import('./consultation-guard.js').ConsultationGuard|null} [consultation] a consultation run's grant
@@ -217,6 +220,14 @@ export function claudeRunGuard({
       types: native.types,
     } : null,
   };
+}
+
+/**
+ * @param {RunGuard} guard
+ * @returns {boolean} a read-only audit: it may run any check and write outside the checkout, not edit the checkout
+ */
+export function isAuditGuard(guard) {
+  return Boolean(guard.readOnly) && guard.stage === 'audit' && !guard.consultation;
 }
 
 /**
@@ -336,7 +347,9 @@ export function claudeRunControls(guard, {
     };
   }
   if (Object.keys(settings).length) args.push('--settings', JSON.stringify(settings));
-  if (guard.orchestrateOnly || guard.readOnly) args.push('--disallowedTools', ...WRITE_TOOLS);
+  if (guard.orchestrateOnly || guard.readOnly) {
+    args.push('--disallowedTools', ...WRITE_TOOLS.filter(tool => tool !== 'Write' || !isAuditGuard(guard)));
+  }
   if (guard.consultation) args.push('--tools', consultationBuiltInTools(guard.consultation));
   return {
     env,
@@ -383,7 +396,7 @@ export function decideToolUse(event, guard, {
     let refusal = decideSubagent(event?.tool_input, guard, admit);
     if (refusal) return refusal;
   }
-  if (guard.readOnly) return decideReadOnly(tool, event?.tool_input, guard);
+  if (guard.readOnly) return decideReadOnly(tool, event?.tool_input, guard, event?.cwd);
   if (!guard.orchestrateOnly) return null;
   let orchestrateOnly = `${RUN_GUARD_MARK} The ${guard.stage} stage plans and delegates; it does not execute.`;
   let redirect = 'Put the plan in your answer (the execute stage runs it) or create child cards with the workflow_board decompose action.';
@@ -426,23 +439,37 @@ function decideAccess(tool, input, guard) {
 
 /**
  * A read-only run: no edit tool, no MCP write and no shell command that writes; reads and checks run
- * (the Portal's worktree check catches a write by the code a check runs).
+ * (the Portal's worktree check catches a write by the code a check runs). An audit's shell is open.
  *
  * @param {string} tool
  * @param {object|undefined} input
  * @param {RunGuard} guard
+ * @param {string} [cwd] the run's working directory, as the hook reports it
  * @returns {string|null}
  */
-function decideReadOnly(tool, input, guard) {
+function decideReadOnly(tool, input, guard, cwd) {
+  let audit = isAuditGuard(guard);
+  if (audit && tool === 'Write' && outsideCheckout(input?.file_path, cwd)) return null;
   let readOnly = `${RUN_GUARD_MARK} This ${guard.stage ?? 'review'} run is read-only.`;
   if (EDIT_TOOLS.includes(tool)) return `${readOnly} ${tool} is refused; report the change you would make in your answer.`;
   if (tool.startsWith('mcp__') && !isReadOnlyMcpCall(tool, input)) {
     return `${readOnly} Only reading MCP tools run here; report what should be written in your answer.`;
   }
-  if (tool === 'Bash' && !isReadOnlyCheckCommand(input?.command)) {
+  if (tool === 'Bash' && !audit && !isReadOnlyCheckCommand(input?.command)) {
     return `${readOnly} Only reads and checks (tests, lint, type checks, git log and diff, Project Graph reads) run here, without redirections; report the change you would make in your answer.`;
   }
   return null;
+}
+
+/**
+ * @param {string|undefined} file
+ * @param {string|undefined} cwd
+ * @returns {boolean} false when either is unknown
+ */
+function outsideCheckout(file, cwd) {
+  if (!file || !cwd) return false;
+  let relative = path.relative(cwd, path.resolve(cwd, file));
+  return relative.split(path.sep)[0] === '..';
 }
 
 /**

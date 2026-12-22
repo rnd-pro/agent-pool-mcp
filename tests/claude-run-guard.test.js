@@ -818,7 +818,7 @@ describe('read-only stage guard (configurable, off by default)', () => {
   });
 
   it('removes the edit tools and hooks edits, MCP tools and the shell', () => {
-    let controls = claudeRunControls(claudeRunGuard({ stage: 'audit', readOnly: true }, policy), {
+    let controls = claudeRunControls(claudeRunGuard({ stage: 'execute', readOnly: true }, policy), {
       hookCommand: 'hook',
     });
     let disallowed = controls.args.indexOf('--disallowedTools');
@@ -829,7 +829,7 @@ describe('read-only stage guard (configurable, off by default)', () => {
   });
 
   it('refuses edits, MCP writes and writing shell commands, allows reads and checks', () => {
-    let guard = claudeRunGuard({ stage: 'audit', readOnly: true }, policy);
+    let guard = claudeRunGuard({ stage: 'execute', readOnly: true }, policy);
     for (let tool of ['Edit', 'Write', 'NotebookEdit', 'MultiEdit']) {
       assert.match(decideToolUse(event(tool, { file_path: 'a.js' }), guard, { admit: admitted }), /read-only/);
     }
@@ -878,7 +878,7 @@ describe('read-only stage guard (configurable, off by default)', () => {
   });
 
   it('admits the Project Graph actions that only read, directly and through the hub call_tool', () => {
-    let guard = claudeRunGuard({ stage: 'audit', readOnly: true }, policy);
+    let guard = claudeRunGuard({ stage: 'execute', readOnly: true }, policy);
     let decide = (tool_name, tool_input) => decideToolUse(event(tool_name, tool_input), guard, { admit: admitted });
     assert.equal(decide('mcp__agent-portal__navigate', { action: 'usages', symbol: 'isReadOnlyMcpCall' }), null);
     assert.equal(decide('mcp__agent-portal__analyze', { action: 'dead_code', path: 'src' }), null);
@@ -898,7 +898,7 @@ describe('read-only stage guard (configurable, off by default)', () => {
   });
 
   it('refuses the Project Graph writes, the cache writers and unknown actions, directly and through the hub call_tool', () => {
-    let guard = claudeRunGuard({ stage: 'audit', readOnly: true }, policy);
+    let guard = claudeRunGuard({ stage: 'execute', readOnly: true }, policy);
     let decide = (tool_name, tool_input) => decideToolUse(event(tool_name, tool_input), guard, { admit: admitted });
     for (let [tool, input] of [
       ['mcp__agent-portal__set_custom_rule', { ruleSet: 'custom', rule: {} }],
@@ -920,7 +920,7 @@ describe('read-only stage guard (configurable, off by default)', () => {
   });
 
   it('admits Project Graph CLI reads by their command word and refuses writing commands that name a read in an argument', () => {
-    let guard = claudeRunGuard({ stage: 'audit', readOnly: true }, policy);
+    let guard = claudeRunGuard({ stage: 'execute', readOnly: true }, policy);
     let bash = command => decideToolUse(event('Bash', { command }), guard, { admit: admitted });
     assert.equal(bash('npx project-graph-mcp deadcode src'), null);
     for (let command of [
@@ -932,6 +932,35 @@ describe('read-only stage guard (configurable, off by default)', () => {
     ]) {
       assert.match(bash(command) ?? '', /read-only/, command);
     }
+  });
+
+  it('lets an audit build, test, probe a browser and write outside the checkout, never edit it', () => {
+    let guard = claudeRunGuard({ stage: 'audit', readOnly: true }, policy);
+    let decide = (tool_name, tool_input) => decideToolUse({
+      ...event(tool_name, tool_input),
+      cwd: '/work/checkout',
+    }, guard, { admit: admitted });
+    for (let command of [
+      'npm run build',
+      'npm test > "$TMPDIR/test.log" 2>&1',
+      'node demo/build.js --out "$TMPDIR/demo"',
+      'node "$TMPDIR/probe.mjs" --screenshot "$TMPDIR/page.png"',
+      'cat > /tmp/report.md <<EOF\nfindings\nEOF',
+    ]) {
+      assert.equal(decide('Bash', { command }), null, command);
+    }
+    assert.equal(decide('Write', { file_path: '/tmp/report.md' }), null);
+    assert.equal(decide('mcp__agent-portal__workflow_board', { action: 'get_board', cardId: 'card-1' }), null);
+    assert.equal(decide('mcp__agent-portal__get_chat_task_result', { taskId: 'task-1' }), null);
+    for (let file_path of ['src/a.js', '/work/checkout/src/a.js', undefined]) {
+      assert.match(decide('Write', { file_path }) ?? '', /read-only/);
+    }
+    assert.match(decide('Edit', { file_path: '/work/checkout/src/a.js' }), /read-only/);
+    assert.match(decide('Bash', { command: 'git commit -am x' }), /Git history writes/);
+    assert.match(decide('Bash', { command: 'pkill node' }), /Agent Portal/);
+    assert.match(decide('mcp__agent-portal__workflow_board', { action: 'update_item', cardId: 'card-1' }), /Only reading MCP tools/);
+    let { args } = claudeRunControls(guard, { hookCommand: 'hook' });
+    assert.deepEqual(args.slice(args.indexOf('--disallowedTools') + 1), ['Edit', 'MultiEdit', 'NotebookEdit']);
   });
 });
 

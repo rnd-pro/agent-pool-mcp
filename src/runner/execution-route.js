@@ -109,6 +109,20 @@ function stageToolCeiling(routing, stage) {
 }
 
 /**
+ * The permission mode of a read-only audit: the highest its tool ceilings allow, instead of a plan or edit mode a
+ * card or resource group asks for. Those modes refuse the builds, tests and browser checks a review runs; the run
+ * guard and the Portal's checkout comparison keep the code under review unchanged.
+ *
+ * @param {Array<string|null|undefined>} routeCeilings tool ceilings of the resolved routes
+ * @param {ModelRoutingPolicy} [routing]
+ * @returns {import('./model-routing.js').ApprovalMode}
+ */
+export function auditApprovalMode(routeCeilings, routing = readModelRouting()) {
+  let ceilings = [stageToolCeiling(routing, 'audit'), ...routeCeilings].filter(isApprovalMode);
+  return ceilings.reduce((lowest, mode) => (approvalRank(mode) < approvalRank(lowest) ? mode : lowest), 'yolo');
+}
+
+/**
  * The route of a launch that starts in Agent Pool without a resolved route: the configured default
  * provider (or the named one), the global tier of the stage under maxTier, or the caller's explicit
  * model. No project, role, complexity or escalation layer: those are the Portal's.

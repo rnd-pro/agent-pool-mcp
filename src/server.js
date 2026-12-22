@@ -22,12 +22,12 @@ import { runHistoryCleanup } from './runner/history-cleanup.js';
 import { getSystemLoad, getRateLimitCooldown, recordRateLimitFromResult } from './runner/process-manager.js';
 import { VALID_PROVIDERS, isValidProvider, unknownProviderMessage } from './runner/provider-registry.js';
 import { defaultProvider, isProviderEnabled, resolveProvider } from './runner/provider-policy.js';
-import { resolveExecutionRoute, routeRefusalResult } from './runner/execution-route.js';
+import { auditApprovalMode, resolveExecutionRoute, routeRefusalResult } from './runner/execution-route.js';
 import { explicitModel, readModelRouting } from './runner/model-routing.js';
 import { CLAUDE_REASONING_EFFORTS, boundedEffort, reasoningEffortSource } from './runner/reasoning-effort.js';
 import { checkAttemptRoute, preflightAttempt } from './runner/launch-preflight.js';
 import { effortCheck } from './runner/codex-effective-effort.js';
-import { claudeRunGuard } from './runner/claude-run-guard.js';
+import { claudeRunGuard, isAuditGuard } from './runner/claude-run-guard.js';
 import { accessOfTaskScope, taskScopeOf } from './runner/agent-access.js';
 import { describeRunLimit } from './runner/timeout-manager.js';
 import { unguardedWorkerRefusal } from './runner/worker-guard.js';
@@ -1046,12 +1046,19 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   // each checked against the policy (enabled provider, exact allowed model and tier, tool ceiling for
   // the permission mode, limits). Nothing below runs on a refused route.
   const forcedMode = normalizeApprovalMode(approvalMode);
-  const resolvedMode = normalizeApprovalMode(args.approval_mode)
-    ?? (approvalMode === 'plan' ? forcedMode : null)
-    ?? resourceGroupApprovalMode(resourceGroup)
-    ?? forcedMode
-    ?? 'yolo';
   const portalRoute = args.route && typeof args.route === 'object' ? args.route : null;
+  const auditRun = isAuditGuard(claudeRunGuard({
+    stage: portalRoute?.stage ?? args.stage ?? null,
+    readOnly: args.read_only === true,
+  }));
+  const resolvedMode = auditRun
+    ? auditApprovalMode([portalRoute, ...(args.resource_group_routes ?? []).map(entry => entry?.route)]
+      .map(route => route?.ceiling?.approvalMode))
+    : normalizeApprovalMode(args.approval_mode)
+      ?? (approvalMode === 'plan' ? forcedMode : null)
+      ?? resourceGroupApprovalMode(resourceGroup)
+      ?? forcedMode
+      ?? 'yolo';
   const runtimeProfiles = portalRoute
     ? [{
       provider: portalRoute.provider,
@@ -1153,10 +1160,12 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   // Inject role awareness into the agent's prompt
   const roleDescriptions = {
     yolo: 'FULL ACCESS — you can read/write files, run shell commands, and make any changes.',
-    auto_edit: 'AUTO-EDIT — you can read files and edit code, but shell commands require approval.',
+    auto_edit: 'AUTO-EDIT — you can read files, edit code and run shell commands. Nobody answers approval prompts in this run: a command its permissions do not allow fails at once, so run what the task needs and report a refusal only after it happened.',
     plan: 'READ-ONLY — you can only read files and analyze code. You CANNOT write files or run destructive commands.',
   };
-  const modeNotice = roleDescriptions[resolvedMode] ?? `Mode: ${resolvedMode}`;
+  const openAudit = auditRun && resolvedMode === 'yolo';
+  const auditNotice = 'AUDIT — review the work without changing it. You can run builds, tests, browser checks and other shell commands, and write temporary files, screenshots and reports outside the checkout (use the system temporary folder). Do not edit, create or delete files of the checkout under review: it is compared before and after the run, and a run that changed it does not count.';
+  const modeNotice = openAudit ? auditNotice : roleDescriptions[resolvedMode] ?? `Mode: ${resolvedMode}`;
   // Run limits of the route: the caller's or the group's timeout, at least the mode's minimum, never
   // above the route's hard cap, which the watchdog also gets.
   const routeLimits = primaryRoute.routing.limits ?? { softSeconds: config.limits.timeout, hardSeconds: config.limits.hardTimeoutMax };
@@ -1193,7 +1202,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     }
   }
 
-  const delegatePromptParts = { resolvedMode, modeNotice, scopeNotice, resolvedContextPackage, agentContext };
+  const delegatePromptParts = { resolvedMode: openAudit ? 'audit' : resolvedMode, modeNotice, scopeNotice, resolvedContextPackage, agentContext };
   prompt = buildDelegatePrompt({ ...delegatePromptParts, prompt });
   const fallbackPrompt = isNonEmptyString(args.fallback_prompt)
     ? buildDelegatePrompt({ ...delegatePromptParts, prompt: args.fallback_prompt })
