@@ -33,6 +33,21 @@ const DEFAULT_LOCK_MAX_HOLD_MS = 10000;  // a lock older than this is broken as 
 const DEFAULT_RESERVATION_TTL_MS = 60000; // an unredeemed reservation is swept after this
 const DEFAULT_SPIN_MS = 8;               // lock retry interval
 
+/**
+ * How long a started agent stays invisible to the host signals: the 1-minute load average is the slowest
+ * of them, so a launch younger than this still counts its expected load on top of the measured one.
+ */
+export const LAUNCH_SETTLE_MS = 60_000;
+
+/**
+ * @param {number|null|undefined} startedAt epoch ms
+ * @param {number} [now]
+ * @returns {boolean}
+ */
+export function isLaunching(startedAt, now = Date.now()) {
+  return Number(startedAt) > 0 && now - Number(startedAt) < LAUNCH_SETTLE_MS;
+}
+
 /** Thrown when the ledger lock cannot be acquired within the timeout. */
 export class LedgerLockTimeoutError extends Error {
   constructor(message) {
@@ -529,15 +544,26 @@ export class SlotLedger {
    * Lock-free count of every live slot, any group: the agent processes all launchers hold now. For
    * launchers that decide outside the lock (the pipeline daemon).
    *
-   * @param {(admissionId: string) => boolean} [include] which slots to count
+   * @param {(admissionId: string, slot: object) => boolean} [include] which slots to count
    * @returns {number}
    */
   liveCountSync(include = () => true) {
     let ledger = this._readLedger();
     let now = this._now();
-    return Object.values(ledger.slots).filter(slot => include(slot.admissionId) && (slot.status === 'running'
+    return Object.values(ledger.slots).filter(slot => include(slot.admissionId, slot) && (slot.status === 'running'
       ? this._isAlive(slot.pid, slot.host)
       : (now - slot.reservedAt) <= this._reservationTtlMs)).length;
+  }
+
+  /**
+   * Lock-free count of the live slots whose agent started too recently to show in the host signals.
+   *
+   * @param {(admissionId: string) => boolean} [include] which slots to count
+   * @returns {number}
+   */
+  launchingCountSync(include = () => true) {
+    let now = this._now();
+    return this.liveCountSync((admissionId, slot) => include(admissionId) && isLaunching(slot.reservedAt, now));
   }
 
   _sleep(ms) {

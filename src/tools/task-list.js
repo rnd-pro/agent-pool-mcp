@@ -5,6 +5,7 @@
  */
 
 import { getSystemLoad, listChildren, listChildrenForTask } from '../runner/process-manager.js';
+import { isLaunching } from '../runner/slot-ledger.js';
 import { countStartedTasks, taskStore } from './task-store.js';
 
 /**
@@ -26,7 +27,10 @@ export function listTaskState() {
   // Started tasks hold an agent process; tasks still waiting for admission do not.
   const runningTaskCount = countStartedTasks();
   const waitingTaskCount = taskList.tasks.filter((task) => task.status === 'running' && task.waitingFor).length;
-  const systemLoad = getSystemLoad({ runningTaskCount });
+  const systemLoad = getSystemLoad({
+    runningTaskCount,
+    launchingTaskCount: countStartedTasks(task => isLaunching(task.startedAt)),
+  });
   return {
     ...taskList,
     systemLoad: {

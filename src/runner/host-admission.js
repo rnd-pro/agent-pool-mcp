@@ -8,8 +8,8 @@
  * - `concurrency`: the configured `limits.maxConcurrent` is reached; retry when a task ends.
  * - `host_memory`, `host_cpu`: the host has no memory headroom or its load per CPU is at
  *   CONSTRAINED_LOAD_RATIO; retry when the host recovers.
- * - `host_processes`: the running agent count reached the load-derived parallel limit
- *   (`recommendedMaxParallelTasks`); retry when a task ends or the load drops.
+ * - `host_processes`: the running agent count reached the parallel limit derived from the measured
+ *   headroom (`recommendedMaxParallelTasks`); retry when a task ends or the load drops.
  * - `group_capacity`: a resource group's `max_agents` slots are taken (decided by the slot ledger).
  * - `quota`: the provider's quota window was reported used up (provider-availability.js); retry at `until`.
  * - `queued`: capacity is free, but waiters ranked ahead hold it (admission-queue.js); retry when one starts.
@@ -78,14 +78,20 @@ export const ADMISSION_RECHECK_MS = 15_000;
  * The same manual limit applies to locked agent launches and to the intake and display pre-checks.
  * @param {object} [options]
  * @param {number} [options.running] live agent slots including reservations
+ * @param {number} [options.launching] those of them too young to show in the host signals
  * @param {number} [options.percent]
  * @param {{state: string, recommendedMaxParallelTasks: number}} [options.capacity]
  * @returns {{percent: number, mode: ReturnType<typeof hostBudgetMode>, limit: number, available: number, running: number, draining: boolean}}
  */
 export function hostAgentBudget({
   running = getSlotLedger().liveCountSync(),
+  launching = getSlotLedger().launchingCountSync(),
   percent = readHostResourcesPolicy().budgetPercent,
-  capacity = getSystemLoad({ runningTaskCount: running, scanAgents: false }).capacity,
+  capacity = getSystemLoad({
+    runningTaskCount: running,
+    launchingTaskCount: launching,
+    scanAgents: false,
+  }).capacity,
 } = {}) {
   let mode = hostBudgetMode(percent);
   let safe = capacity.recommendedMaxParallelTasks;
@@ -145,6 +151,7 @@ export function admissionRefusal(reason, message, {
  *
  * @param {object} [options]
  * @param {number} [options.runningTaskCount] agent tasks this process already runs
+ * @param {number} [options.launchingTaskCount] those of them too young to show in the host signals
  * @param {number} [options.maxConcurrent] configured limit, 0 = off
  * @param {number} [options.budgetPercent] current manual share of safe host capacity
  * @param {string|null} [options.provider] provider of the run: it must be enabled, and its 429 cooldown applies
@@ -155,11 +162,13 @@ export function admissionRefusal(reason, message, {
  */
 export function evaluateHostAdmission({
   runningTaskCount = 0,
+  launchingTaskCount = 0,
   maxConcurrent = 0,
   budgetPercent = readHostResourcesPolicy().budgetPercent,
   provider = null,
   readLoad = () => getSystemLoad({
     runningTaskCount,
+    launchingTaskCount,
     scanAgents: false,
   }),
   providerSettings,
@@ -259,7 +268,7 @@ export function evaluateHostAdmission({
     return {
       admitted: false,
       ...admissionRefusal('host_processes',
-        `⏸️ Host is at its agent limit (${runningTaskCount} running, limit ${budget.limit} at ${budget.percent}% budget and load ${snapshot.loadRatio1m} per CPU). Task not started; it can start when capacity is free.`,
+        `⏸️ Host is at its agent limit (${runningTaskCount} running${launchingTaskCount ? `, ${launchingTaskCount} just started` : ''}, limit ${budget.limit} at ${budget.percent}% budget and load ${snapshot.loadRatio1m} per CPU). Task not started; it can start when capacity is free.`,
         {
           load: snapshot,
           now,

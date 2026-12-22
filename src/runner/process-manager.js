@@ -13,7 +13,7 @@ import os from 'node:os';
 
 import { createSafeJsonFile } from '../isolation/safe-json-file.js';
 import { getPortalStatePath } from '../runtime/paths.js';
-import { parseDarwinVmStatAvailableBytes, readHostSignals } from '../operations/host-signals.js';
+import { hostSignalReader, isKnown, parseDarwinVmStatAvailableBytes } from '../operations/host-signals.js';
 import { memoryConstraint } from '../operations/lease-scheduler.js';
 import { agentAdmissionMode, readHostResourcesPolicy } from '../operations/profiles.js';
 
@@ -28,6 +28,8 @@ const DEFAULT_MEMORY_RESERVE_BYTES = 512 * MIB;
 /** 1-minute load per CPU from which new tasks are throttled, and from which none start. */
 export const BUSY_LOAD_RATIO = 1;
 export const CONSTRAINED_LOAD_RATIO = 1.5;
+/** `kern.memorystatus_vm_pressure_level` of a macOS host without memory pressure. */
+const NORMAL_PRESSURE_LEVEL = 1;
 
 /**
  * Register a spawned child process for tracking.
@@ -180,11 +182,12 @@ export function countAgentProcesses(table, agentPath, { exclude = [] } = {}) {
 /**
  * Get system-wide Antigravity process load.
  * Counts all `agy` processes on the system, separating ours from external.
- * The agent limit follows the agent admission mode (profiles.js agentAdmissionMode): `cpu` (default,
- * unchanged) or `memory`, enabled only by the policy flag or AGENT_POOL_AGENT_ADMISSION=memory.
+ * The agent limit follows the agent admission mode (profiles.js agentAdmissionMode): `memory` (default,
+ * the measured headroom) or `cpu`, which also caps it at half the CPUs.
  *
  * @param {object} [options]
  * @param {number} [options.runningTaskCount]
+ * @param {number} [options.launchingTaskCount] running tasks too young to show in the signals
  * @param {boolean} [options.scanAgents]
  * @param {'cpu'|'memory'} [options.agentAdmission]
  * @param {ReturnType<typeof readHostSignals>} [options.signals] reuse an existing host snapshot
@@ -210,7 +213,9 @@ export function getSystemLoad(options = {}) {
 
   const ours = children.size;
   const external = notOurs;
-  let signals = options.signals;
+  const mode = options.agentAdmission ?? agentAdmissionMode();
+  let signals = options.signals
+    ?? (mode === 'memory' ? (options.readSignals ?? hostSignalReader(os.homedir()))() : undefined);
   let cpuCount = signals?.cpu.count ?? (os.cpus().length || 1);
   let loadAverage = os.loadavg();
   let load1m = signals?.cpu.load1m.value ?? loadAverage[0];
@@ -234,10 +239,7 @@ export function getSystemLoad(options = {}) {
     positiveIntegerEnv('AGENT_POOL_MEMORY_RESERVE_MB', DEFAULT_MEMORY_RESERVE_BYTES / MIB) * MIB,
   );
   const runningTaskCount = nonNegativeInteger(options.runningTaskCount, ours);
-  const mode = options.agentAdmission ?? agentAdmissionMode();
-  let memoryConstrained = mode === 'memory'
-    ? memoryConstraint(signals ?? options.readSignals?.() ?? readHostSignals(), readHostResourcesPolicy())
-    : null;
+  let memoryConstrained = mode === 'memory' ? agentMemoryConstraint(signals) : null;
   const capacity = calculateCapacity({
     mode,
     memoryConstrained,
@@ -247,6 +249,7 @@ export function getSystemLoad(options = {}) {
     external,
     trackedChildren: ours,
     runningTaskCount,
+    launchingTaskCount: options.launchingTaskCount,
     estimatedNewTaskBytes,
     memoryReserveBytes,
   });
@@ -294,18 +297,31 @@ export function getSystemLoad(options = {}) {
 }
 
 /**
+ * Why memory holds back new agents, or null. macOS grows its swap file on demand, so a nearly full one
+ * says nothing while the kernel reports normal pressure.
+ * @param {import('../operations/host-signals.js').HostSignals} signals
+ * @returns {string|null}
+ */
+function agentMemoryConstraint(signals) {
+  let pressure = signals.memory.pressureLevel;
+  if (isKnown(pressure) && pressure.unit === 'level' && pressure.value === NORMAL_PRESSURE_LEVEL) return null;
+  return memoryConstraint(signals, readHostResourcesPolicy());
+}
+
+/**
  * Calculate host capacity for new agent tasks.
  * `recommendedMaxParallelTasks` is total safe parallelism including already
  * running tracked children; already-started children do not consume memory twice.
- * It is half the CPUs on an idle host and shrinks linearly to 1 while the load per
- * CPU rises from BUSY_LOAD_RATIO to CONSTRAINED_LOAD_RATIO, so a host held busy by
- * other work admits fewer agents instead of any number.
- * In `memory` mode (behind the agent admission flag) an idle host has no CPU-derived cap: the limit is
- * the memory headroom (running agents plus the new ones that fit), scaled down the same way under load,
- * and a pressure or swap constraint refuses new agents.
+ * It is the measured headroom: the running agents plus the new ones that fit in the available memory.
+ * It shrinks linearly to 1 while the load per CPU rises from BUSY_LOAD_RATIO to
+ * CONSTRAINED_LOAD_RATIO, so a host held busy by other work admits fewer agents instead of any
+ * number, and a pressure or swap constraint refuses new agents.
+ * The signals lag behind launches, so each launching task still counts one core and its memory
+ * estimate on top of them: a burst stops at the free cores and continues as the load is measured.
+ * `cpu` mode (the agent admission setting) also caps the limit at half the CPUs.
  *
  * @param {object} input
- * @param {'cpu'|'memory'} [input.mode]
+ * @param {'cpu'|'memory'} [input.mode] default memory
  * @param {string|null} [input.memoryConstrained] memory mode: why memory is constrained (pressure, swap)
  * @param {number} input.cpuCount
  * @param {number} input.loadRatio1m
@@ -313,6 +329,7 @@ export function getSystemLoad(options = {}) {
  * @param {number} input.external
  * @param {number} input.trackedChildren
  * @param {number} input.runningTaskCount
+ * @param {number} [input.launchingTaskCount] running tasks too young to show in the signals
  * @param {number} input.estimatedNewTaskBytes
  * @param {number} input.memoryReserveBytes
  * @returns {{state: string, reason: string|null, availableForNewTasksBytes: number, deficitForNextTaskBytes: number, estimatedAdditionalTaskSlots: number, recommendedMaxParallelTasks: number}}
@@ -320,33 +337,32 @@ export function getSystemLoad(options = {}) {
 export function calculateCapacity(input) {
   const cpuCount = Math.max(1, nonNegativeInteger(input.cpuCount, 1));
   const loadRatio = Number.isFinite(input.loadRatio1m) ? input.loadRatio1m : 0;
-  const idleParallelLimit = Math.max(1, Math.floor(cpuCount / 2));
-  const loadHeadroom = (CONSTRAINED_LOAD_RATIO - loadRatio) / (CONSTRAINED_LOAD_RATIO - BUSY_LOAD_RATIO);
-  const cpuParallelLimit = loadRatio < BUSY_LOAD_RATIO
-    ? idleParallelLimit
-    : Math.max(1, Math.floor(idleParallelLimit * Math.min(1, Math.max(0, loadHeadroom))));
+  const launchingTaskCount = nonNegativeInteger(input.launchingTaskCount, 0);
+  const expectedLoadRatio = loadRatio + launchingTaskCount / cpuCount;
+  const loadHeadroom = Math.min(1, Math.max(0,
+    (CONSTRAINED_LOAD_RATIO - expectedLoadRatio) / (CONSTRAINED_LOAD_RATIO - BUSY_LOAD_RATIO)));
+  const scaledByLoad = limit => Math.max(1, Math.floor(limit * loadHeadroom));
   const availableMemoryBytes = Math.max(0, nonNegativeInteger(input.availableMemoryBytes, 0));
   const estimatedNewTaskBytes = Math.max(1, nonNegativeInteger(input.estimatedNewTaskBytes, DEFAULT_ESTIMATED_TASK_MEMORY_BYTES));
   const memoryReserveBytes = Math.max(0, nonNegativeInteger(input.memoryReserveBytes, DEFAULT_MEMORY_RESERVE_BYTES));
   const availableForNewTasksBytes = Math.max(0, availableMemoryBytes - memoryReserveBytes);
-  const estimatedAdditionalTaskSlots = Math.floor(availableForNewTasksBytes / estimatedNewTaskBytes);
+  const measuredTaskSlots = Math.floor(availableForNewTasksBytes / estimatedNewTaskBytes);
+  const estimatedAdditionalTaskSlots = Math.max(0, measuredTaskSlots - launchingTaskCount);
   const deficitForNextTaskBytes = Math.max(0, estimatedNewTaskBytes - availableForNewTasksBytes);
   const currentTaskSlots = Math.max(
     nonNegativeInteger(input.trackedChildren, 0),
     nonNegativeInteger(input.runningTaskCount, 0),
   );
   const memoryParallelLimit = currentTaskSlots + estimatedAdditionalTaskSlots;
-  const memoryMode = input.mode === 'memory';
-  const memoryModeLimit = loadRatio < BUSY_LOAD_RATIO
-    ? memoryParallelLimit
-    : Math.max(1, Math.floor(memoryParallelLimit * Math.min(1, Math.max(0, loadHeadroom))));
-  const recommendedMaxParallelTasks = memoryMode
-    ? Math.max(1, memoryModeLimit)
-    : Math.min(cpuParallelLimit, memoryParallelLimit);
+  const cpuMode = input.mode === 'cpu';
+  const recommendedMaxParallelTasks = Math.min(
+    memoryParallelLimit,
+    scaledByLoad(cpuMode ? Math.floor(cpuCount / 2) : memoryParallelLimit),
+  );
 
   let state = 'available';
   let reason = null;
-  if (estimatedAdditionalTaskSlots < 1 || (memoryMode && input.memoryConstrained)) {
+  if (measuredTaskSlots < 1 || (!cpuMode && input.memoryConstrained)) {
     state = 'constrained';
     reason = 'memory';
   } else if (loadRatio >= CONSTRAINED_LOAD_RATIO) {

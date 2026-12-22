@@ -74,12 +74,13 @@ export function getTaskMeta(taskId) {
 /**
  * Tasks that hold or will soon hold an agent process: running and not waiting for admission.
  *
+ * @param {(entry: object) => boolean} [include]
  * @returns {number}
  */
-export function countStartedTasks() {
+export function countStartedTasks(include = () => true) {
   let count = 0;
   for (const entry of taskStore.values()) {
-    if (entry.status === 'running' && !entry.waitingFor) count += 1;
+    if (entry.status === 'running' && !entry.waitingFor && include(entry)) count += 1;
   }
   return count;
 }

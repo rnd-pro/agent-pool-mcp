@@ -24,7 +24,7 @@ import { createClaudeDirectEnv } from '../runner/provider-config.js';
 import { providerBinary } from '../runner/provider-registry.js';
 import { boundedProcessError } from '../runner/process-error.js';
 import { getProjectStatePath, getTeamMemoryPath } from '../runtime/paths.js';
-import { getSlotLedger } from '../runner/slot-ledger.js';
+import { getSlotLedger, isLaunching } from '../runner/slot-ledger.js';
 import { readStateJson } from '../isolation/state-file.js';
 import { admitStep, redeemStepSlot, releaseStepSlot } from './step-capacity.js';
 import { evaluateHostAdmission } from '../runner/host-admission.js';
@@ -306,12 +306,16 @@ function updateSchedule(scheduleId, updates) {
 
 // ─── CLI execution ──────────────────────────────────────────
 
+/** Running schedule processes, counted by host admission. @type {Set<{startedAt: number}>} */
+const scheduleRuns = new Set();
+
 /**
  * Run a CLI task and save the result.
  * @param {object} schedule
  */
 function executeSchedule(schedule) {
   const timestamp = Date.now();
+  const run = { startedAt: timestamp };
   const dir = resultsDir();
   const resultFile = join(dir, `${schedule.id}_${timestamp}.json`);
   mkdirSync(dir, { recursive: true });
@@ -373,6 +377,7 @@ function executeSchedule(schedule) {
     detached: true,
   });
   claude?.attach(child);
+  scheduleRuns.add(run);
 
   let stdout = '';
   let stderr = '';
@@ -383,6 +388,7 @@ function executeSchedule(schedule) {
   child.stderr.on('data', (d) => { stderr += d.toString(); });
 
   child.on('close', (code) => {
+    scheduleRuns.delete(run);
     const { events, response } = extractResponse(provider, stdout);
     const check = claude?.finish(events) ?? null;
 
@@ -778,13 +784,16 @@ function isAlive(pid) {
  * Uses in-memory cache for state; persists to disk on changes.
  * @returns {boolean} true if any pipeline is actively running
  */
-/** Agent processes this daemon runs now: the running pipeline steps (one per parallel pid). */
-function runningStepCount() {
-  let count = 0;
+/**
+ * Agent processes this daemon runs now: the running schedules and pipeline steps (one per parallel pid).
+ * @param {(startedAt: number) => boolean} [include]
+ */
+function runningAgentCount(include = () => true) {
+  let count = [...scheduleRuns].filter(run => include(run.startedAt)).length;
   for (const run of runCache.values()) {
     if (run.status !== 'running') continue;
     for (const step of Object.values(run.steps ?? {})) {
-      if (step.status === 'running') count += Math.max(1, step.pids?.length ?? 0);
+      if (step.status === 'running' && include(Date.parse(step.startedAt))) count += Math.max(1, step.pids?.length ?? 0);
     }
   }
   return count;
@@ -798,10 +807,12 @@ function runningStepCount() {
  */
 function hostAdmission(provider) {
   let effective = provider || defaultProvider();
-  // Its own steps plus the agents other launchers hold in the shared ledger (its gated steps are counted once).
-  let otherAgents = getSlotLedger().liveCountSync(admissionId => !String(admissionId).startsWith('daemon:'));
+  // Its own runs plus the agents other launchers hold in the shared ledger (its gated steps are counted once).
+  let ledger = getSlotLedger();
+  let isOther = admissionId => !String(admissionId).startsWith('daemon:');
   return evaluateHostAdmission({
-    runningTaskCount: runningStepCount() + otherAgents,
+    runningTaskCount: runningAgentCount() + ledger.liveCountSync(isOther),
+    launchingTaskCount: runningAgentCount(startedAt => isLaunching(startedAt)) + ledger.launchingCountSync(isOther),
     provider: effective && isProviderEnabled(effective) ? effective : null,
   });
 }

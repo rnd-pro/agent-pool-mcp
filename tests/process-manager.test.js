@@ -51,7 +51,8 @@ Pages wired down:                              20.
   });
 
   it('shrinks the parallel limit with the host load instead of admitting any number below the gate', () => {
-    const limitAt = (loadRatio1m) => calculateCapacity({
+    const limitAt = (loadRatio1m, mode) => calculateCapacity({
+      mode,
       cpuCount: 14,
       loadRatio1m,
       availableMemoryBytes: 64 * 1024 * 1024 * 1024,
@@ -61,10 +62,46 @@ Pages wired down:                              20.
       estimatedNewTaskBytes: 512 * 1024 * 1024,
       memoryReserveBytes: 512 * 1024 * 1024,
     }).recommendedMaxParallelTasks;
-    assert.equal(limitAt(0.5), 7);
-    assert.equal(limitAt(1), 7);
-    assert.equal(limitAt(1.25), 3);
-    assert.equal(limitAt(1.4), 1);
+    assert.deepEqual([0.5, 1, 1.25, 1.4].map(ratio => limitAt(ratio)), [127, 127, 63, 25], 'the memory headroom, no count of its own');
+    assert.deepEqual([0.5, 1, 1.25, 1.4].map(ratio => limitAt(ratio, 'cpu')), [7, 7, 3, 1], 'the explicit cpu mode');
+  });
+
+  it('counts launches the measurement does not show yet, so a burst stops at the free cores or memory', () => {
+    // Every launch of the burst sees the same idle snapshot, as within the first minute.
+    const burst = (input) => {
+      let running = 0;
+      while (running < 500) {
+        const { recommendedMaxParallelTasks } = calculateCapacity({
+          cpuCount: 14,
+          loadRatio1m: 0.1,
+          external: 0,
+          trackedChildren: running,
+          runningTaskCount: running,
+          launchingTaskCount: running,
+          estimatedNewTaskBytes: 512 * 1024 * 1024,
+          memoryReserveBytes: 512 * 1024 * 1024,
+          ...input,
+        });
+        if (running >= recommendedMaxParallelTasks) break;
+        running += 1;
+      }
+      return running;
+    };
+    assert.equal(burst({ availableMemoryBytes: 5 * 1024 ** 3 }), 9, 'memory for nine agents');
+    const byCpu = burst({ availableMemoryBytes: 64 * 1024 ** 3 });
+    assert.ok(byCpu >= 12 && byCpu <= 21, `${byCpu} launches on 14 idle cores`);
+    const settled = calculateCapacity({
+      cpuCount: 14,
+      loadRatio1m: 0.3,
+      availableMemoryBytes: 56 * 1024 ** 3,
+      external: 0,
+      trackedChildren: byCpu,
+      runningTaskCount: byCpu,
+      launchingTaskCount: 0,
+      estimatedNewTaskBytes: 512 * 1024 * 1024,
+      memoryReserveBytes: 512 * 1024 * 1024,
+    });
+    assert.ok(settled.recommendedMaxParallelTasks > byCpu, 'once measured, the next ones may start');
   });
 
   it('reports no new task capacity when memory is below the per-task estimate', () => {

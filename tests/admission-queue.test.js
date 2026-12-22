@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { SlotLedger } from '../src/runner/slot-ledger.js';
+import { LAUNCH_SETTLE_MS, SlotLedger } from '../src/runner/slot-ledger.js';
 import {
   WAITER_TTL_MS,
   admissionQueueSnapshot,
@@ -15,7 +15,8 @@ import {
   releaseAgent,
   writeWaiterSpec,
 } from '../src/runner/admission-queue.js';
-import { admissionRefusal } from '../src/runner/host-admission.js';
+import { admissionRefusal, evaluateHostAdmission } from '../src/runner/host-admission.js';
+import { calculateCapacity } from '../src/runner/process-manager.js';
 import { createTask, getTask, setTaskPid, completeTask, cancelTask } from '../src/tools/results.js';
 import { startWhenAdmitted } from '../src/tools/task-admission.js';
 
@@ -133,6 +134,85 @@ describe('admission queue: one durable, fair queue and limiter', () => {
     assert.equal(a + b, 3);
     let slots = JSON.parse(fs.readFileSync(path.join(dir, 'slots.json'), 'utf8')).slots;
     assert.equal(Object.keys(slots).length, 3);
+  });
+
+  it('admits a burst by measured capacity, queues the rest with a reason and starts it as launches settle and slots free', async () => {
+    let signals = {
+      loadRatio1m: 0.1,
+      availableMemoryBytes: 64 * 1024 ** 3,
+    };
+    // The real policy on an injected 14-core host.
+    let evaluate = options => evaluateHostAdmission({
+      ...options,
+      budgetPercent: 100,
+      readLoad: () => ({
+        cpu: {
+          count: 14,
+          loadRatio1m: signals.loadRatio1m,
+        },
+        memory: {
+          availableBytes: signals.availableMemoryBytes,
+        },
+        capacity: calculateCapacity({
+          cpuCount: 14,
+          ...signals,
+          external: 0,
+          trackedChildren: 0,
+          runningTaskCount: options.runningTaskCount,
+          launchingTaskCount: options.launchingTaskCount,
+          estimatedNewTaskBytes: 512 * 1024 ** 2,
+          memoryReserveBytes: 512 * 1024 ** 2,
+        }),
+      }),
+    });
+    let requests = Array.from({ length: 40 }, (_, index) => `run-${String(index).padStart(2, '0')}`);
+    let admitted = new Set();
+    let pass = async () => {
+      let reasons = [];
+      for (let admissionId of requests.filter(id => !admitted.has(id))) {
+        let decision = await admitAgent({ admissionId, taskId: admissionId }, { ledger, evaluate });
+        if (!decision.admitted) {
+          reasons.push(decision.reason);
+          continue;
+        }
+        admitted.add(admissionId);
+        await ledger.redeem({ admissionId, taskId: admissionId, pid: process.pid });
+      }
+      return reasons;
+    };
+
+    let refused = await pass();
+    let first = admitted.size;
+    assert.ok(first > 8 && first < 40, `${first} started at once`);
+    assert.equal(refused.length, 40 - first);
+    assert.ok(refused.every(reason => reason === 'host_processes'));
+    await pass();
+    assert.equal(admitted.size, first, 'no launch storm: the idle measurement does not show the burst yet');
+
+    clock += LAUNCH_SETTLE_MS;
+    signals.loadRatio1m = 0.4;
+    await pass();
+    let second = admitted.size;
+    assert.ok(second > first, 'settled launches free the headroom they were expected to use');
+
+    // The host gets busy: nothing starts, the reason changes, and nobody loses their place.
+    clock += LAUNCH_SETTLE_MS;
+    signals.loadRatio1m = 1.6;
+    assert.deepEqual([...new Set(await pass())], ['host_cpu']);
+    signals = {
+      loadRatio1m: 0.4,
+      availableMemoryBytes: 600 * 1024 ** 2,
+    };
+    assert.deepEqual([...new Set(await pass())], ['host_memory']);
+    assert.equal(admitted.size, second);
+    signals.availableMemoryBytes = 64 * 1024 ** 3;
+    while (admitted.size < 40) {
+      let before = admitted.size;
+      await pass();
+      assert.ok(admitted.size > before, 'every settled wave starts more');
+      clock += LAUNCH_SETTLE_MS;
+    }
+    assert.deepEqual((await admissionQueueSnapshot({ ledger })).waiters, []);
   });
 
   it('classifies waits apart from failures and keeps no waiter for a terminal refusal', async () => {

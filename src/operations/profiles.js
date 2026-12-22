@@ -23,7 +23,7 @@ import { readPortalConfig } from '../runtime/paths.js';
 /** Exclusive key of the one shared headless browser on a host. */
 export const SHARED_BROWSER_KEY = 'browser:shared';
 
-/** Agent admission modes: `cpu` (half the CPUs on an idle host, the current default) or `memory`. */
+/** Agent admission modes: `memory` (the measured headroom, the default) or `cpu` (also at most half the CPUs). */
 export const AGENT_ADMISSION_MODES = Object.freeze(['cpu', 'memory']);
 
 /**
@@ -155,7 +155,7 @@ export const BUILT_IN_PROFILES = Object.freeze({
  * @property {number} swapHighRatio used swap fraction from which memory-heavy leases wait
  * @property {number} pressureHighLevel macOS memory pressure level from which memory-heavy leases wait
  * @property {number} historyLimit bounded operation history entries
- * @property {'cpu'|'memory'} agentAdmission agent admission mode (memory is behind this flag)
+ * @property {'cpu'|'memory'} agentAdmission agent admission mode
  * @property {Record<string, OperationProfile>} profiles
  */
 
@@ -179,7 +179,7 @@ export const BUILT_IN_HOST_POLICY = Object.freeze({
   swapHighRatio: 0.9,
   pressureHighLevel: 4,
   historyLimit: 200,
-  agentAdmission: 'cpu',
+  agentAdmission: 'memory',
 });
 
 const NUMBER_FIELDS = [
@@ -336,7 +336,7 @@ export function readHostResourcesPolicy(env = process.env) {
 }
 
 /**
- * The agent admission mode: AGENT_POOL_AGENT_ADMISSION, else the policy flag, else `cpu`.
+ * The agent admission mode: AGENT_POOL_AGENT_ADMISSION, else the policy setting, else the built-in one.
  *
  * @param {NodeJS.ProcessEnv} [env]
  * @returns {'cpu'|'memory'}
@@ -345,7 +345,7 @@ export function agentAdmissionMode(env = process.env) {
   let fromEnv = String(env.AGENT_POOL_AGENT_ADMISSION ?? '').trim().toLowerCase();
   if (AGENT_ADMISSION_MODES.includes(fromEnv)) return /** @type {'cpu'|'memory'} */ (fromEnv);
   let configured = readPortalConfig(env)?.agentPortal?.hostResources?.agentAdmission;
-  return configured === 'memory' ? 'memory' : 'cpu';
+  return AGENT_ADMISSION_MODES.includes(configured) ? configured : BUILT_IN_HOST_POLICY.agentAdmission;
 }
 
 /**

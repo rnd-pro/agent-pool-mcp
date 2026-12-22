@@ -3,8 +3,9 @@
  * reserves through. It lives in the slot ledger (slot-ledger.js), so the decision and the reservation
  * happen in one step under the ledger's cross-process lock:
  * - a slot is one agent process of any launcher; the host limit counts every live slot;
- * - host admission (host-admission.js) reads the actual CPU and memory load and the load-derived agent
- *   limit, so heavy builds and other processes lower the limit without worker estimates;
+ * - host admission (host-admission.js) reads the actual CPU and memory load and the agent limit they
+ *   leave, so heavy builds and other processes lower the limit; a slot reserved within the last minute
+ *   counts its expected load as well, so a burst of launches cannot outrun the measurement;
  * - a refused request becomes a durable waiter; free slots go to waiters in order: priority, then the
  *   project with fewer running agents (fairness between projects), then the oldest request;
  * - a waiting task of a direct caller (no own queue) keeps its launch spec beside the ledger, so an Agent
@@ -19,7 +20,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { ADMISSION_WAIT_CLASSES, admissionRefusal, evaluateHostAdmission } from './host-admission.js';
-import { getSlotLedger } from './slot-ledger.js';
+import { getSlotLedger, isLaunching } from './slot-ledger.js';
 import { priorityOrdinal } from './priority.js';
 
 export { priorityOrdinal };
@@ -110,7 +111,7 @@ function upsertWaiter(ledger, request, refusal, holder) {
  * @param {{slots: object, waiters: object}} ledger
  * @param {AdmissionRequest} request
  * @param {{pid: number, host: string, generation: string, now: number, isAlive: Function}} holder
- * @param {(runningTaskCount: number) => ReturnType<typeof evaluateHostAdmission>} evaluate
+ * @param {(runningTaskCount: number, launchingTaskCount: number) => ReturnType<typeof evaluateHostAdmission>} evaluate
  * @returns {{admitted: true, slot: object, load: object|null} | ({admitted: false, position?: number, existingTaskId?: string} & import('./host-admission.js').AdmissionRefusal)}
  */
 export function decideAdmission(ledger, request, holder, evaluate) {
@@ -133,7 +134,9 @@ export function decideAdmission(ledger, request, holder, evaluate) {
     };
   }
   let waiters = liveWaiters(ledger, holder);
-  let running = Object.keys(ledger.slots).length;
+  let slots = Object.values(ledger.slots);
+  let running = slots.length;
+  let launching = slots.filter(slot => isLaunching(slot.reservedAt, holder.now)).length;
   let refuse = (refusal) => {
     if (refusal.terminal) delete ledger.waiters[request.admissionId];
     else upsertWaiter(ledger, request, refusal, holder);
@@ -143,14 +146,14 @@ export function decideAdmission(ledger, request, holder, evaluate) {
     };
   };
   if (request.groupKey && Number.isFinite(request.groupLimit) && request.groupLimit >= 0) {
-    let inGroup = Object.values(ledger.slots).filter(slot => slot.groupKey === request.groupKey).length;
+    let inGroup = slots.filter(slot => slot.groupKey === request.groupKey).length;
     if (inGroup >= request.groupLimit) {
       return refuse(admissionRefusal('group_capacity',
         `⚠️ Resource group \`${request.groupKey}\` is at capacity (${inGroup}/${request.groupLimit} active tasks). Task not started; it can start when a task in the group ends.`,
         { now: holder.now }));
     }
   }
-  let decision = evaluate(running);
+  let decision = evaluate(running, launching);
   if (!decision.admitted) return refuse(decision);
   let limits = [
     decision.load?.parallelLimit,
@@ -209,8 +212,9 @@ export function decideAdmission(ledger, request, holder, evaluate) {
 export async function admitAgent(request, { ledger = getSlotLedger(), evaluate = evaluateHostAdmission } = {}) {
   try {
     return await ledger.transaction((data, holder) => decideAdmission(data, request, holder,
-      runningTaskCount => evaluate({
+      (runningTaskCount, launchingTaskCount) => evaluate({
         runningTaskCount,
+        launchingTaskCount,
         maxConcurrent: request.maxConcurrent ?? 0,
         provider: request.provider ?? null,
         now: holder.now,

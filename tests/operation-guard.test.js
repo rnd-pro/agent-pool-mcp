@@ -1,4 +1,4 @@
-// The optional operation guard of pool-launched Claude Code runs and the memory-based agent admission flag.
+// The optional operation guard of pool-launched Claude Code runs and the agent admission mode.
 // Coverage is shown with a stub CLI that applies the `--settings` hooks Agent Pool passes the way the
 // documented PreToolUse contract does (event JSON on stdin, a deny decision on stdout); no model is called
 // and no user or project settings file is read or written.
@@ -106,7 +106,7 @@ describe('operation guard', () => {
   });
 });
 
-describe('agent admission mode flag', () => {
+describe('agent admission mode setting', () => {
   let input = {
     cpuCount: 14,
     loadRatio1m: 0.1,
@@ -118,14 +118,14 @@ describe('agent admission mode flag', () => {
     memoryReserveBytes: 512 * 1024 ** 2,
   };
 
-  it('stays on the CPU-halves limit by default', () => {
-    assert.equal(agentAdmissionMode({}), 'cpu');
-    assert.equal(calculateCapacity(input).recommendedMaxParallelTasks, 7);
+  it('keeps the CPU-halves limit as an explicit choice', () => {
+    assert.equal(agentAdmissionMode({ AGENT_POOL_AGENT_ADMISSION: 'cpu' }), 'cpu');
+    assert.equal(calculateCapacity({ ...input, mode: 'cpu' }).recommendedMaxParallelTasks, 7);
   });
 
-  it('A10: in memory mode, ample memory admits 12 agents at once (more than the 7 of the default)', () => {
-    assert.equal(agentAdmissionMode({ AGENT_POOL_AGENT_ADMISSION: 'memory' }), 'memory');
-    let capacity = calculateCapacity({ ...input, mode: 'memory' });
+  it('A10: by default the measured memory and load decide, so ample memory admits 12 agents at once', () => {
+    assert.equal(agentAdmissionMode({}), 'memory');
+    let capacity = calculateCapacity(input);
     assert.ok(capacity.recommendedMaxParallelTasks >= 12, `limit ${capacity.recommendedMaxParallelTasks}`);
     let swapped = calculateCapacity({ ...input, mode: 'memory', memoryConstrained: 'swap 95% used' });
     assert.equal(swapped.state, 'constrained');

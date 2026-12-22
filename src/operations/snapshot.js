@@ -11,6 +11,7 @@ import { OperationLedger, publicLease } from './operation-ledger.js';
 import { ACTIVE_STATES, computeCapacity } from './lease-scheduler.js';
 import { sandboxBackend } from '../isolation/sandbox/sandbox-backend.js';
 import { hostAgentBudget } from '../runner/host-admission.js';
+import { isLaunching } from '../runner/slot-ledger.js';
 import { getSystemLoad } from '../runner/process-manager.js';
 
 function round(value, digits = 1) {
@@ -39,15 +40,18 @@ export function hostResourcesSnapshot({ operations = new OperationLedger(), hist
     .sort((a, b) => (a.wait?.position ?? Infinity) - (b.wait?.position ?? Infinity) || a.requestedAt - b.requestedAt);
   let history = operations.history().slice(-historyLimit).reverse();
   let slots = Object.values(data.slots);
+  let launching = slots.filter(slot => isLaunching(slot.reservedAt, now)).length;
   return {
     sampledAt: signals.sampledAt,
     host: operations.host,
     signals,
     budget: hostAgentBudget({
       running: slots.length,
+      launching,
       percent: policy.budgetPercent,
       capacity: getSystemLoad({
         runningTaskCount: slots.length,
+        launchingTaskCount: launching,
         scanAgents: false,
         signals,
       }).capacity,

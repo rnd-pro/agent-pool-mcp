@@ -56,14 +56,15 @@ describe('host admission', () => {
   it('admits on an idle host', () => {
     let decision = admission.evaluateHostAdmission({ readLoad: () => hostLoad() });
     assert.equal(decision.admitted, true);
-    assert.equal(decision.load.parallelLimit, 7);
+    assert.equal(decision.load.parallelLimit, 15, 'the agents that fit in the available memory');
   });
 
   it('applies manual reductions to new starts and reports the same limit to the admission queue', () => {
     let decide = (budgetPercent, runningTaskCount) => admission.evaluateHostAdmission({
       budgetPercent,
       runningTaskCount,
-      readLoad: () => hostLoad({ runningTaskCount }),
+      // Memory for seven agents in all; each running one holds its share.
+      readLoad: () => hostLoad({ runningTaskCount, availableMemoryBytes: (8 - runningTaskCount) * 512 * MIB }),
     });
     assert.equal(decide(0, 0).reason, 'host_processes');
     assert.equal(decide(1, 0).admitted, true);
@@ -101,10 +102,10 @@ describe('host admission', () => {
 
   it('derives the agent limit from the load: a busy host admits fewer agents', () => {
     let idle = hostLoad({ loadRatio1m: 0.5, runningTaskCount: 3 });
-    assert.equal(idle.capacity.recommendedMaxParallelTasks, 7);
+    assert.equal(idle.capacity.recommendedMaxParallelTasks, 18);
     assert.equal(admission.evaluateHostAdmission({ runningTaskCount: 3, readLoad: () => idle }).admitted, true);
 
-    let busy = hostLoad({ loadRatio1m: 1.25, runningTaskCount: 3 });
+    let busy = hostLoad({ loadRatio1m: 1.4, runningTaskCount: 3 });
     assert.equal(busy.capacity.recommendedMaxParallelTasks, 3);
     let refused = admission.evaluateHostAdmission({ runningTaskCount: 3, readLoad: () => busy });
     assert.equal(refused.admitted, false);
@@ -179,5 +180,26 @@ describe('host admission', () => {
     assert.deepEqual(slept, [20_000]);
     assert.equal(waited.admitted, false);
     assert.equal(waited.cancelled, true);
+  });
+
+  it('reads a nearly full macOS swap file as memory pressure only when the kernel reports pressure', async () => {
+    let { injectedSignals } = await import('../src/operations/host-signals.js');
+    let stateAt = pressureLevel => processManager.getSystemLoad({
+      agentAdmission: 'memory',
+      scanAgents: false,
+      runningTaskCount: 0,
+      signals: injectedSignals({
+        cpuCount: 14,
+        load1m: 1,
+        totalMb: 24576,
+        availableMb: 8192,
+        pressureLevel,
+        swapTotalMb: 3072,
+        swapUsedMb: 3000,
+      }),
+    }).capacity.state;
+    assert.equal(stateAt(1), 'available');
+    assert.equal(stateAt(2), 'constrained');
+    assert.equal(stateAt(null), 'constrained', 'without a pressure signal swap still counts');
   });
 });
