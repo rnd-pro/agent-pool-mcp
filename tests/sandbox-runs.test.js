@@ -281,6 +281,42 @@ describe('check 11: common tools work inside', { skip: SKIP_SANDBOX }, () => {
     });
     assert.deepEqual(result.stdout.trim().split('\n'), ['node-test-ok', 'git-ok', 'npm-ok', 'served'], result.stderr);
   });
+
+  it('starts scripts with a readable node when PATH leads to an unreadable one, and keeps a readable choice', async () => {
+    let unreadable = path.join(dir, 'other-node');
+    fs.mkdirSync(unreadable);
+    fs.copyFileSync(NODE, path.join(unreadable, 'node'), fs.constants.COPYFILE_FICLONE);
+    let run = async (folder) => {
+      let linked = null;
+      let result = await runSandboxed({
+        argv: ['/usr/bin/env', 'node', '-e', 'process.title = "synthetic"; console.log(process.execPath)'],
+        env: {
+          ...process.env,
+          PATH: `${folder}:/usr/bin:/bin`,
+        },
+        inspect: (root) => {
+          linked = fs.existsSync(path.join(root, 'bin', 'node'));
+        },
+      });
+      return {
+        linked,
+        status: result.status,
+        stdout: result.stdout.trim(),
+      };
+    };
+    let expected = {
+      status: 0,
+      stdout: fs.realpathSync(NODE),
+    };
+    assert.deepEqual(await run(unreadable), {
+      ...expected,
+      linked: true,
+    });
+    assert.deepEqual(await run(path.dirname(fs.realpathSync(NODE))), {
+      ...expected,
+      linked: false,
+    });
+  });
 });
 
 describe('check 12: lease, registry and cleanup of a Sandbox operation', { skip: SKIP_SANDBOX }, () => {

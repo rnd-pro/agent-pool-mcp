@@ -6,7 +6,7 @@
  * starts.
  *
  * Run root layout: `home`, `tmp` and the policy's work folders are writable; `sandbox` (profile, canary),
- * `bin` (the refusing `security` shim) and the registry marker are not.
+ * `bin` (the refusing `security` shim, a `node` link when PATH leads to an unreadable one) and the registry marker are not.
  *
  * @module agent-pool/isolation/sandbox/seatbelt-backend
  */
@@ -91,6 +91,24 @@ function readInputs({ readPaths, argv, env, home, protectedPaths }) {
 }
 
 /**
+ * Link `node` in the run's `bin` folder (first on PATH, not writable by the run) to this process's Node.js when
+ * the one PATH leads to is unreadable inside: a script that starts through `env node` would run it anyway, since
+ * exec needs no read access, and macOS crashes a program that sets its process title without reading its own files.
+ * @param {string} root
+ * @param {NodeJS.ProcessEnv} env
+ * @param {(target: string) => boolean} readable
+ */
+function linkReadableNode(root, env, readable) {
+  let found = resolveProgram('node', env);
+  if (!found) return;
+  let folder = canonicalPath(path.dirname(found));
+  if (readable(folder) && readable(canonicalPath(found))) return;
+  let bin = path.join(root, 'bin');
+  fs.mkdirSync(bin, { recursive: true, mode: 0o700 });
+  fs.symlinkSync(canonicalPath(process.execPath), path.join(bin, 'node'));
+}
+
+/**
  * @param {object} [options]
  * @param {string} [options.executable]
  * @param {string} [options.platform]
@@ -150,10 +168,10 @@ export function createSeatbeltBackend({ executable = SEATBELT_EXECUTABLE, platfo
     };
     let runCwd = cwd ? canonicalPath(cwd) : path.join(realRoot, 'home');
     let sharedTemps = [...new Set([canonicalPath(os.tmpdir()), ...SHARED_TEMPS])];
-    let readable = isInside(runCwd, realRoot)
-      || found.inputs.some(input => isInside(runCwd, input.path))
-      || ![home, ...sharedTemps].some(top => isInside(runCwd, top));
-    if (!readable) return refuse('cwd-unreadable', `The working folder ${cwd} is not readable inside the sandbox; use the run root or a read path.`);
+    let readable = target => isInside(target, realRoot)
+      || found.inputs.some(input => isInside(target, input.path))
+      || ![home, ...sharedTemps].some(top => isInside(target, top));
+    if (!readable(runCwd)) return refuse('cwd-unreadable', `The working folder ${cwd} is not readable inside the sandbox; use the run root or a read path.`);
     let profile;
     try {
       profile = buildSeatbeltProfile({
@@ -170,6 +188,7 @@ export function createSeatbeltBackend({ executable = SEATBELT_EXECUTABLE, platfo
       if (error instanceof ProfileInputError) return refuse('profile-input-invalid', error.message);
       throw error;
     }
+    linkReadableNode(realRoot, runEnv, readable);
     let policyDir = path.join(realRoot, 'sandbox');
     fs.mkdirSync(policyDir, { mode: 0o700 });
     let profilePath = path.join(policyDir, 'run.sb');

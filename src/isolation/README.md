@@ -33,6 +33,7 @@ The first backend is macOS Seatbelt: `/usr/bin/sandbox-exec` by absolute path wi
 - no access to credential folders, harness profiles and keychains, also through an input;
 - no keychain service lookups, LaunchServices launches, Apple Events or launchd jobs, and no exec of `security`, `open`, `osascript` and `launchctl`;
 - network `offline`, or `local`: loopback on the run's leased ports only; unix sockets only inside the run root;
+- `node` on PATH is one the run can read: when PATH leads to another installation in the account home, a link in the run's `bin` folder points to the Node.js runtime already granted. It adds no read, write or network access;
 - an allowlisted environment (`sandbox-policy.js`); secret-like and MCP variables only when the profile's policy allows them and the caller names them.
 
 Admission, before anything starts:
