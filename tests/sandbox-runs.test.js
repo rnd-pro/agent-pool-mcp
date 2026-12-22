@@ -1,7 +1,7 @@
 // Sandbox mode on macOS Seatbelt, synthetic checks 7 to 12: children (also detached and with a scrubbed
 // environment), the stripped environment, network restrictions, a tampered profile, compatibility of common
 // tools, and the lease, registry and cleanup of a Sandbox operation. Synthetic data only; loopback listeners use
-// ports 49011 to 49014. Checks 1 to 6 are in sandbox-seatbelt.test.js.
+// free ports. Checks 1 to 6 are in sandbox-seatbelt.test.js.
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -20,13 +20,30 @@ import { SlotLedger } from '../src/runner/slot-ledger.js';
 import { NODE, PROFILE, SKIP_SANDBOX, nodeJson, runSandboxed, sandboxPolicy } from './_sandbox-fixtures.js';
 
 const HOME = fs.realpathSync(os.userInfo().homedir);
-const PORT_LEASED = 49011;
-const PORT_OTHER = 49012;
-const PORT_FREE_LEASED = 49013;
-const PORT_FREE_OTHER = 49014;
+const [
+  PORT_LEASED,
+  PORT_OTHER,
+  PORT_FREE_LEASED,
+  PORT_FREE_OTHER,
+] = await freePorts(4);
 
 let dir;
 let servers = [];
+
+/**
+ * @param {number} count
+ * @returns {Promise<number[]>} different loopback ports that were free a moment ago
+ */
+async function freePorts(count) {
+  let probes = await Promise.all(Array.from({ length: count }, () => new Promise((resolve, reject) => {
+    let probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => resolve(probe));
+  })));
+  let ports = probes.map(probe => probe.address().port);
+  await Promise.all(probes.map(probe => new Promise(resolve => probe.close(resolve))));
+  return ports;
+}
 
 /**
  * @param {number|string} where a loopback port or a socket path

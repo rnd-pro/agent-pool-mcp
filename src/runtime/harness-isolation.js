@@ -39,10 +39,15 @@ export const HARNESS_PATH_VARIABLES = Object.freeze([
   'CODEX_HOME',
 ]);
 
-/** Dropped from an isolated child besides the paths: a backend role it must not take over. */
+/**
+ * Dropped from an isolated child besides the paths: a backend role it must not take over, and the port of the Portal
+ * that started it, so a server under test listens on a free port.
+ */
 export const HARNESS_CLEAR_VARIABLES = Object.freeze([
   ...HARNESS_PATH_VARIABLES,
   'PORTAL_BACKEND',
+  'AGENT_PORTAL_PORT',
+  'PORTAL_PORT',
 ]);
 
 /**

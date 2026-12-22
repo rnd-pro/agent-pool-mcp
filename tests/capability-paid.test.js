@@ -13,7 +13,7 @@ import { clearAvailabilityCache } from '../src/capabilities/availability.js';
 import { adapterDispatches, invokeCapability } from '../src/capabilities/invoke.js';
 import { readRecord, recordsDir, writeRecord } from '../src/capabilities/records.js';
 import { secretStoreFromEnv } from '../src/capabilities/secret-store.js';
-import { AUTHORIZATION, FAKE_SECRET, STUB_PORT, capabilityFixture, deps, withPolicy } from './_capability-fixtures.js';
+import { AUTHORIZATION, FAKE_SECRET, capabilityFixture, deps, withPolicy } from './_capability-fixtures.js';
 
 describe('paid capability routes', () => {
   let ctx;
@@ -36,12 +36,12 @@ describe('paid capability routes', () => {
         res.end(req.url.endsWith('/audio/speech') ? Buffer.alloc(64) : JSON.stringify({ words: [] }));
       });
     });
-    await new Promise(resolve => stub.listen(STUB_PORT, '127.0.0.1', resolve));
+    await new Promise(resolve => stub.listen(0, '127.0.0.1', resolve));
   });
   after(() => new Promise(resolve => stub.close(resolve)));
 
   beforeEach(() => {
-    ctx = capabilityFixture();
+    ctx = capabilityFixture({ stubBaseUrl: `http://127.0.0.1:${stub.address().port}/api/v1` });
     stubRequests = [];
     stubStatus = 200;
     adapterDispatches.clear();

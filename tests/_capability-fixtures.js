@@ -14,8 +14,8 @@ import { artifactStore } from '../src/capabilities/artifacts.js';
 import { solidPng } from '../src/capabilities/png.js';
 import { resolveCapabilityPolicy } from '../src/capabilities/policy.js';
 
-export const STUB_PORT = 48601;
-export const STUB_BASE_URL = `http://127.0.0.1:${STUB_PORT}/api/v1`;
+// A suite that serves the API stub passes its own address; port 1 answers nothing.
+const NO_STUB_BASE_URL = 'http://127.0.0.1:1/api/v1';
 
 const SIGNALS = injectedSignals({
   cpuCount: 14,
@@ -78,7 +78,7 @@ export function writeStubCli(dir, name) {
  * @param {{imageCli: string, browserCli: string}} binaries
  * @returns {Record<string, any>}
  */
-export function rawPolicy({ imageCli, browserCli }) {
+export function rawPolicy({ imageCli, browserCli, stubBaseUrl = NO_STUB_BASE_URL }) {
   return {
     costCeiling: 'subscription',
     credentials: {
@@ -130,7 +130,7 @@ export function rawPolicy({ imageCli, browserCli }) {
         cost: 'paid',
         credential: 'openrouter',
         options: {
-          baseUrl: STUB_BASE_URL,
+          baseUrl: stubBaseUrl,
         },
       },
       'openrouter-asr': {
@@ -144,7 +144,7 @@ export function rawPolicy({ imageCli, browserCli }) {
         cost: 'paid',
         credential: 'openrouter',
         options: {
-          baseUrl: STUB_BASE_URL,
+          baseUrl: stubBaseUrl,
         },
       },
       'mock-tts': {
@@ -233,15 +233,16 @@ export function rawPolicy({ imageCli, browserCli }) {
 
 /**
  * A fresh fixture: temporary directory, stub CLIs, ledger with injected metrics, artifact store, policy.
- * @param {{mutate?: (raw: Record<string, any>) => void}} [options]
+ * @param {{mutate?: (raw: Record<string, any>) => void, stubBaseUrl?: string}} [options]
  */
-export function capabilityFixture({ mutate } = {}) {
+export function capabilityFixture({ mutate, stubBaseUrl } = {}) {
   let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'capabilities-'));
   let imageCli = writeStubCli(dir, 'stub-image-cli');
   let browserCli = writeStubCli(dir, 'stub-browser-cli');
   let raw = rawPolicy({
     imageCli,
     browserCli,
+    stubBaseUrl,
   });
   mutate?.(raw);
   let hostPolicy = resolveHostResourcesPolicy({
