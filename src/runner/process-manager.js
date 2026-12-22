@@ -450,7 +450,7 @@ process.on('SIGINT', () => {
 // so a restart does not forget them; a successful answer never opens one.
 
 const HTTP_THROTTLE = /(?:^|\bhttp(?:\/[\d.]+)?\s+|\b(?:status(?:[ _-]?code)?|code|error)["']?\s*[:=]?\s*["']?)429(?=$|[ \t,}]|["']|:(?!\d))/im;
-const QUOTA_ERROR = /\b(?:too many requests|resource[ _]exhausted|quota[ _](?:exceeded|exhausted)|rate[ _-]?limit(?:ed|[ _-](?:error|exceeded|reached|hit)))\b/i;
+const QUOTA_ERROR = /\b(?:too many requests|resource[ _]exhausted|quota[ _](?:exceeded|exhausted|reached)|rate[ _-]?limit(?:ed|[ _-](?:error|exceeded|reached|hit)))\b/i;
 const RATE_LIMIT_STATUS = /^(?:error:\s*)?rate[ _-]?limit[.!]?\s*$/im;
 const DEFAULT_RATE_LIMIT_MS = 60_000;
 const ANY_PROVIDER = '*';
@@ -499,6 +499,13 @@ export function parseRetryDelayMs(text, now = Date.now()) {
   if (date) {
     let at = Date.parse(date[1]);
     if (at > now) return at - now;
+  }
+  let resetDuration = text.match(/resets?\s+in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?/i);
+  if (resetDuration && (resetDuration[1] || resetDuration[2] || resetDuration[3])) {
+    let totalMs = ((Number(resetDuration[1] || 0) * 3600)
+      + (Number(resetDuration[2] || 0) * 60)
+      + Number(resetDuration[3] || 0)) * 1000;
+    if (totalMs > 0) return totalMs;
   }
   let reset = text.match(/reset(?:s|_at|s_at)?[^0-9]{0,12}(\d{10,13})\b/i);
   if (!reset) return null;
