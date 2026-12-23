@@ -225,9 +225,10 @@ for (const event of events) console.log(JSON.stringify(event));
       assert.match(system, new RegExp(`RUN CONTEXT ${revision}`));
       let order = [
         '1. Permissions, safety limits and the owner\'s decisions',
-        'the stricter one wins',
+        'in the run context, the stage rules, the team instructions, the role, the skills, the project\'s context, the card or the repository\'s files; the stricter one wins',
         'the section Agent Permissions of the project\'s own context document',
-        'a decision record the app delivers in the checkpoint',
+        'They never widen a limit of the run context or the stage.',
+        'a record of the owner\'s decision that the app delivers in the checkpoint',
         '2. The run context',
         '3. The team instructions',
         '4. The role',
