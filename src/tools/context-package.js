@@ -121,6 +121,29 @@ function formatFocusGraphLines(focusGraph = {}) {
   return lines.length > 1 ? lines : [];
 }
 
+function addActiveContexts(lines, contexts) {
+  addLines(lines, 'Active contexts', contexts, context => {
+    let workspace = context.workspace ? ` workspace=${context.workspace}` : '';
+    return `- ${context.id || 'unknown'} scope=${context.scope || 'unknown'}${workspace} path=${context.path || ''}`;
+  });
+}
+
+function addSkills(lines, title, skills) {
+  addLines(lines, title, skills, skill => {
+    let tier = skill.tier || skill.tokenCost || 'unknown';
+    let category = skill.category || 'uncategorized';
+    let description = compactText(skill.description, 150);
+    return `- ${skill.name} category=${category} tier=${tier}${description ? ` desc=${description}` : ''}`;
+  });
+}
+
+function addWorkflows(lines, title, workflows) {
+  addLines(lines, title, workflows, workflow => {
+    let description = compactText(workflow.description, 150);
+    return `- ${workflow.id}${description ? ` desc=${description}` : ''}`;
+  });
+}
+
 function capContextText(text, maxChars) {
   if (text.length <= maxChars) return text;
   const marker = '\n... [truncated to fit context package limit]\n[/Resolved Context Package]';
@@ -128,13 +151,16 @@ function capContextText(text, maxChars) {
 }
 
 /**
- * Build a compact context package for delegated agents.
+ * Build a compact context package for delegated agents. A run context (`run_context`) decides the contexts, skills and
+ * workflows of the run and how they are loaded, so the package then claims no precedence and no selection: it adds the
+ * focus and what the metadata resolver found.
  * @param {object} args
  * @param {string} defaultCwd
  * @returns {{plan: object, text: string}}
  */
 export function buildResolvedContextPackage(args = {}, defaultCwd = process.cwd()) {
   let cwd = path.resolve(args.cwd || defaultCwd);
+  let hasRunContext = Boolean(args.run_context);
   let files = normalizeFiles(args.files).map(file => relPath(cwd, file).replaceAll(path.sep, '/'));
   let plan = resolveContext({
     ...args,
@@ -149,38 +175,34 @@ export function buildResolvedContextPackage(args = {}, defaultCwd = process.cwd(
     '[Resolved Context Package]',
     'Source: Agent Portal metadata resolver',
     'Mode: orchestration',
-    'Precedence: this package overrides generic bootstrap instructions to broadly scan team memory for this delegated task.',
-    'Child-agent policy: trust this package first; load only referenced skills/workflows unless the task proves context is missing.',
-    'Missing context: call resolve_context or `mcp-agent-portal context resolve` when available; shell inspection is emergency-only and must inspect frontmatter only.',
+    ...(hasRunContext ? [
+      'The run context decides the role, contexts, skills and workflows of this run; this package only adds the focus of the task and related metadata.',
+    ] : [
+      'Precedence: this package overrides generic bootstrap instructions to broadly scan team memory for this delegated task.',
+      'Child-agent policy: trust this package first; load only referenced skills/workflows unless the task proves context is missing.',
+      'Missing context: call resolve_context or `mcp-agent-portal context resolve` when available; shell inspection is emergency-only and must inspect frontmatter only.',
+    ]),
     `Zones: ${(plan.zones || []).join(', ') || 'none'}`,
     `Tool profile: ${plan.toolProfile || 'implementation'}`,
   ];
 
-  addLines(lines, 'Active contexts', plan.contexts || [], context => {
-    let workspace = context.workspace ? ` workspace=${context.workspace}` : '';
-    return `- ${context.id || 'unknown'} scope=${context.scope || 'unknown'}${workspace} path=${context.path || ''}`;
-  });
-
+  let { contexts = [], skills = [], workflows = [] } = plan;
+  if (!hasRunContext || contexts.length) addActiveContexts(lines, contexts);
   addLines(lines, 'Focus files', files, file => `- ${file}`);
   let focusGraphLines = formatFocusGraphLines(args.focus_graph || args.focusGraph);
   if (focusGraphLines.length) lines.push(...focusGraphLines);
 
-  addLines(lines, 'Selected skills', plan.skills || [], skill => {
-    let tier = skill.tier || skill.tokenCost || 'unknown';
-    let category = skill.category || 'uncategorized';
-    let description = compactText(skill.description, 150);
-    return `- ${skill.name} category=${category} tier=${tier}${description ? ` desc=${description}` : ''}`;
-  });
-
-  addLines(lines, 'Selected workflows', plan.workflows || [], workflow => {
-    let description = compactText(workflow.description, 150);
-    return `- ${workflow.id}${description ? ` desc=${description}` : ''}`;
-  });
-
-  lines.push('Explicit mode instructions:');
-  lines.push('- Do not load full markdown skill/workflow bodies during startup.');
-  lines.push('- Use referenced metadata first; enrich one skill, workflow, or file context only when needed.');
-  lines.push('- `context_mode: "off"` is the only supported opt-out from package injection.');
+  if (!hasRunContext) {
+    addSkills(lines, 'Selected skills', skills);
+    addWorkflows(lines, 'Selected workflows', workflows);
+    lines.push('Explicit mode instructions:');
+    lines.push('- Do not load full markdown skill/workflow bodies during startup.');
+    lines.push('- Use referenced metadata first; enrich one skill, workflow, or file context only when needed.');
+    lines.push('- `context_mode: "off"` is the only supported opt-out from package injection.');
+  } else {
+    if (skills.length) addSkills(lines, 'Related skills (metadata only, not assigned)', skills);
+    if (workflows.length) addWorkflows(lines, 'Related workflows (metadata only, not assigned)', workflows);
+  }
   lines.push('[/Resolved Context Package]');
 
   let requestedMax = Number.isFinite(args.max_chars) ? args.max_chars : DEFAULT_MAX_CHARS;

@@ -9,6 +9,7 @@ export function buildDelegatePrompt(input = {}) {
     modeNotice,
     scopeNotice,
     resolvedContextPackage,
+    hasRunContext = false,
     agentContext,
     prompt,
   } = input;
@@ -17,7 +18,7 @@ export function buildDelegatePrompt(input = {}) {
   if (scopeNotice) promptParts.push(scopeNotice);
   if (resolvedContextPackage) promptParts.push(resolvedContextPackage);
   if (agentContext) {
-    let contextPrecedence = resolvedContextPackage
+    let contextPrecedence = resolvedContextPackage && !hasRunContext
       ? 'Context routing note: role instructions in this section do not override [Resolved Context Package] metadata, focus files, or context-loading policy.'
       : '';
     promptParts.push(`[Agent Context]\n${[contextPrecedence, agentContext].filter(Boolean).join('\n\n')}\n[/Agent Context]`);
