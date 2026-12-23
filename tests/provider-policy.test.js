@@ -256,6 +256,17 @@ describe('enabled-provider and model routing policies on every pool launch path'
     assert.deepEqual(launches().slice(before).map(launch => launch.cli), ['claude']);
     let group = await callTool('delegate_to_group', { cwd: PROJECT, group: 'mixed', prompt: 'p', context_mode: 'off' });
     assert.match(group.content[0].text, /1 of 1 agent\(s\) accepted/);
+    // The group answer names its tasks only in the text. A run left open would launch in the next test.
+    let [, taskId] = group.content[0].text.match(/`([0-9a-f-]{36})`/);
+    await settle({
+      structuredContent: {
+        taskId,
+      },
+    });
+    assert.deepEqual(launches().slice(before).map(launch => launch.cli), [
+      'claude',
+      'claude',
+    ]);
   });
 
   it('runs no agent for a deterministic operation', async () => {
