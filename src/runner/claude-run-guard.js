@@ -87,7 +87,7 @@ import { evaluateHostAdmission } from './host-admission.js';
 import {
   BOARD_TOOL, gitHistoryWrite, isCardOrderingCall, isCommitDecisionCall, isOwnCardTransitionCall, isOwnStageRequestCall, isProposalCall,
   isOwnerAnswerCall, isPlanningRecordCall, isReadOnlyCheckCommand, isReadOnlyCommand,
-  isReadOnlyMcpCall, mcpCallTarget,
+  isReadOnlyMcpCall, mcpCallTarget, decomposeCarriesApproval,
 } from './read-only-calls.js';
 import { claimSubagentSlot, managedChildReason, MANAGED_CHILD_HINT, routeSubagentCall } from './subagent-routing.js';
 import { consultationBuiltInTools, decideConsultationTool } from './consultation-guard.js';
@@ -463,6 +463,9 @@ function decidePolicy(event, guard, { admit, readProtected }) {
     if (target.name === BOARD_TOOL && target.args.action === 'request_stage') {
       return `${RUN_GUARD_MARK} Only the orchestrate stage may request a stage.`;
     }
+  }
+  if (tool.startsWith('mcp__') && decomposeCarriesApproval(tool, event?.tool_input)) {
+    return `${RUN_GUARD_MARK} A child card cannot carry modelAuthorization: only a person approves a model. A standing approval of the owner for the role (premiumRoles in the model routing) applies by itself; leave the field out, and report a missing one as a missing setting.`;
   }
   if (guard.workerRun && SHELL_TOOLS.includes(tool) && gitHistoryWrite(event?.tool_input?.command)) return `${RUN_GUARD_MARK} Git history writes (commit, push, merge, rebase, tag) are refused in this run: report the change in your answer, and the project orchestrator commits it through workflow_board commit_card.`;
   if (guard.consultation) {

@@ -1057,6 +1057,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     stage: portalRoute?.stage ?? args.stage ?? null,
     approvalMode: resolvedMode,
     authorization: args.model_authorization ?? null,
+    approvalRole: portalRoute?.approvalRole ?? null,
   });
   if (!routed.ok) return routeRefusalResult(routed.refusal);
   const primaryRoute = routed.profiles[0];

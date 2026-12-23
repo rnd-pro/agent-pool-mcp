@@ -24,6 +24,8 @@ const BOARD_READ_OR_DELEGATE_ACTIONS = new Set([
   'list_events',
   'decompose',
 ]);
+const CHILD_ITEM_KEYS = ['childItems', 'child_items', 'children', 'items', 'subtasks'];
+const MODEL_APPROVAL_KEYS = ['modelAuthorization', 'model_authorization'];
 const HUB_CALL_TOOL = 'call_tool';
 const PORTAL_SERVERS = new Set(['agent-portal', 'agent_portal_chat']);
 const PLANNING_RECORD_PATCH_KEYS = new Set(['metadata', 'skillSelections', 'skill_selections']);
@@ -56,6 +58,20 @@ export function isReadOnlyMcpCall(tool, input = {}) {
   if (name === BOARD_TOOL) return BOARD_READ_OR_DELEGATE_ACTIONS.has(String(args.action ?? ''));
   if (isProjectGraphMcpRead(name, String(args.action ?? ''))) return true;
   return READ_ONLY_MCP_TOOL.test(name.replace(WORKSPACE_TOOL_PREFIX, ''));
+}
+
+/**
+ * Whether a `workflow_board` decompose call writes a model approval on a child card. Only a person writes one.
+ *
+ * @param {string} tool
+ * @param {object} [input]
+ * @returns {boolean}
+ */
+export function decomposeCarriesApproval(tool, input = {}) {
+  let { name, args } = mcpCallTarget(tool, input);
+  if (name !== BOARD_TOOL || args.action !== 'decompose') return false;
+  return CHILD_ITEM_KEYS.flatMap(key => (Array.isArray(args[key]) ? args[key] : []))
+    .some(child => child && typeof child === 'object' && MODEL_APPROVAL_KEYS.some(key => Object.hasOwn(child, key)));
 }
 
 /**

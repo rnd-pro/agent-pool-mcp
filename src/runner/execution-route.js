@@ -27,7 +27,7 @@ import {
   tierRank,
 } from './model-routing.js';
 import { loadConfig } from './config.js';
-import { isModelDisabled } from './model-restrictions.js';
+import { isModelDisabled, roleApproval } from './model-restrictions.js';
 
 /**
  * @typedef {import('./model-routing.js').ModelRoutingPolicy} ModelRoutingPolicy
@@ -40,13 +40,16 @@ import { isModelDisabled } from './model-restrictions.js';
  * @property {string|null} tier
  * @property {string} stage
  * @property {string|null} [role]
+ * @property {string|null} [approvalRole] the role the Portal's board resolved for its stage run; the only role
+ *   a `premiumRoles` approval applies to (`role` may name an agent a caller asked for)
  * @property {string|null} [projectId]
  * @property {string} [complexity]
  * @property {string} source policy | override | escalation | deterministic
  * @property {string} reason
  * @property {{maxTier: string, approvalMode: string}} [ceiling]
  * @property {RunLimit} [limits]
- * @property {{approvedBy: string, reason: string}|null} [authorization]
+ * @property {{approvedBy: string, reason: string, decision?: string, source?: string}|null} [authorization]
+ *   the approval the run used; `source` is card, role:<role> or stage:<stage>
  * @property {Record<string, string>} [sources] the policy layer each value came from
  * @property {'portal'|'agent-pool'} [resolvedBy]
  *
@@ -88,6 +91,30 @@ function refuse(reason, message, { provider = null, model = null, tier = null, s
 
 function authorized(record) {
   return Boolean(String(record?.approvedBy ?? '').trim() && String(record?.reason ?? '').trim());
+}
+
+/**
+ * The approval of a run above the approved tier: the card's record, else the standing approval of its role,
+ * else of its stage. A standing approval on a checked route is read from the policy again, so a retry gets the
+ * answer of the current policy.
+ *
+ * @param {Array<object|null|undefined>} records records given with the run
+ * @param {ModelRoutingPolicy} routing
+ * @param {{role: string|null, stage: string, model: string}} run
+ * @returns {{approvedBy: string, reason: string, decision?: string, source: string}|null}
+ */
+function approvalOf(records, routing, run) {
+  let card = records.find(record => authorized(record) && !/^(role|stage):/.test(String(record.source ?? '')));
+  let role = card ? null : roleApproval(routing, run);
+  let record = card ?? role ?? routing.premiumStages?.[run.stage];
+  if (!authorized(record)) return null;
+  let decision = String(record.decision ?? '').trim();
+  return {
+    approvedBy: String(record.approvedBy),
+    reason: String(record.reason),
+    ...(decision ? { decision } : {}),
+    source: card ? 'card' : role ? `role:${run.role}` : `stage:${run.stage}`,
+  };
 }
 
 /**
@@ -253,7 +280,7 @@ export function launchPathRoute(request = {}, {
  * that does not pass is refused.
  *
  * @param {ResolvedRoute} route
- * @param {RoutePolicies & {approvalMode?: string|null, authorization?: object|null, source?: string}} [options]
+ * @param {RoutePolicies & {approvalMode?: string|null, authorization?: object|null, approvalRole?: string|null, source?: string}} [options]
  * @returns {{ok: true, route: ResolvedRoute} | {ok: false, refusal: RouteRefusalRecord}}
  */
 export function enforceRoute(route, {
@@ -262,6 +289,7 @@ export function enforceRoute(route, {
   hardLimitMax = loadConfig().limits.hardTimeoutMax,
   approvalMode = null,
   authorization = null,
+  approvalRole = null,
   source = 'route',
 } = {}) {
   let stage = String(route?.stage || 'delegate');
@@ -378,19 +406,24 @@ export function enforceRoute(route, {
     return refuse('tier_mismatch', `Model ${model} is ${classified ?? 'unclassified'}, not ${route.tier} as the route says.`, details);
   }
   let tier = route.tier && fits ? route.tier : classified ?? 'unclassified';
-  let record = route.authorization ?? authorization ?? routing.premiumStages?.[stage] ?? null;
-  let isAuthorized = authorized(record);
-  if (tier === 'premium' && !(routing.allowPremium && isAuthorized)) {
-    return refuse('tier_guard', `Model ${model} is premium tier: it needs allowPremium in the installation's model routing and an authorization record (approvedBy, reason) on the task.`, {
-      ...details,
-      tier,
+  let role = route.approvalRole ?? approvalRole;
+  let approval = null;
+  let premium = tier === 'premium';
+  if (premium || (isTier(tier) && tierRank(tier) > tierRank(maxTier))) {
+    approval = approvalOf([route.authorization, authorization], routing, {
+      role,
+      stage,
+      model,
     });
-  }
-  if (isTier(tier) && tierRank(tier) > tierRank(maxTier) && !isAuthorized) {
-    return refuse('tier_guard', `Model ${model} (${tier}) is above the approved tier ${maxTier}; it needs an authorization record (approvedBy, reason).`, {
-      ...details,
-      tier,
-    });
+    let cause = premium && !routing.allowPremium
+      ? 'is premium tier and allowPremium is off in the installation\'s model routing.'
+      : `(${tier}) is above the approved tier ${maxTier} and no owner approval covers role ${role ?? route.role ?? 'none'}, stage ${stage}, model ${model}.`;
+    if (!approval || (premium && !routing.allowPremium)) {
+      return refuse('tier_guard', `Model ${model} ${cause} Agents cannot add an approval; if the owner has already decided this, report it as a missing setting.`, {
+        ...details,
+        tier,
+      });
+    }
   }
   return {
     ok: true,
@@ -398,7 +431,8 @@ export function enforceRoute(route, {
       ...checked,
       model,
       tier,
-      ...(isAuthorized ? { authorization: { approvedBy: String(record.approvedBy), reason: String(record.reason) } } : {}),
+      authorization: approval,
+      ...(role ? { approvalRole: role } : {}),
     },
   };
 }
@@ -414,6 +448,7 @@ export function enforceRoute(route, {
  * @param {string|null} [request.stage]
  * @param {string|null} [request.approvalMode] permission mode the run asks for
  * @param {object|null} [request.authorization]
+ * @param {string|null} [request.approvalRole] see `ResolvedRoute.approvalRole`
  * @param {string} [request.source]
  * @param {RoutePolicies} [policies]
  * @returns {{ok: true, provider: string|null, model: string|null, routing: ResolvedRoute} | {ok: false, refusal: RouteRefusalRecord}}
@@ -438,6 +473,7 @@ export function resolveExecutionRoute(request = {}, policies = {}) {
     ...resolved,
     approvalMode: request.approvalMode ?? null,
     authorization: request.authorization ?? null,
+    approvalRole: request.approvalRole ?? null,
     source: request.source ?? 'route',
   });
   if (!checked.ok) return checked;
