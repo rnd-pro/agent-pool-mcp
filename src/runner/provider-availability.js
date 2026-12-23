@@ -47,7 +47,26 @@ import { modelTierOf, readModelRouting, tierRank } from './model-routing.js';
  * @property {string|null} apiKeySource
  * @property {RateLimitReport|null} rateLimit
  * @property {number} observedAt epoch ms
+ * @property {ProviderLimit[]} [limits] one per used-up window; a report changes only its own window
+ *
+ * @typedef {object} ProviderLimit
+ * @property {string|null} type the reported window, or `overloaded`
+ * @property {number} until epoch ms: the reported reset, else a wait that grows with each repeat
+ * @property {number} [strikes] repeats without a reported reset
  */
+
+const MINUTE_MS = 60_000;
+const OVERLOADED = 'overloaded';
+const UNKNOWN_RESET_WAIT = {
+  baseMs: 5 * MINUTE_MS,
+  maxMs: 60 * MINUTE_MS,
+};
+const OVERLOAD_WAIT = {
+  baseMs: MINUTE_MS,
+  maxMs: 15 * MINUTE_MS,
+};
+// An ended wait is remembered this long, so a repeat waits longer than the one before it.
+const REPEAT_MEMORY_MS = 60 * MINUTE_MS;
 
 /**
  * @param {NodeJS.ProcessEnv} [env]
@@ -114,16 +133,48 @@ export function claudeRunObservation(events = []) {
 }
 
 /**
- * Keep the latest login and quota report of a provider. Reports without either are ignored.
+ * @param {Partial<AvailabilityRecord>|null} record
+ * @returns {ProviderLimit[]}
+ */
+function limitsOf(record) {
+  if (Array.isArray(record?.limits)) return record.limits;
+  let { status, resetsAt, rateLimitType } = record?.rateLimit ?? {};
+  return status === 'rejected' && resetsAt ? [{ type: rateLimitType ?? null, until: resetsAt * 1000 }] : [];
+}
+
+/**
+ * @param {ProviderLimit[]} limits
+ * @param {{status?: string|null, rateLimitType?: string|null, resetsAt?: number|null}|null|undefined} report
+ * @param {number} now
+ * @returns {ProviderLimit[]}
+ */
+function nextLimits(limits, report, now) {
+  let kept = limits.filter(limit => limit.until + REPEAT_MEMORY_MS > now);
+  let type = report?.rateLimitType ?? null;
+  let others = kept.filter(limit => limit.type !== type);
+  if (report?.status?.startsWith('allowed')) return others;
+  if (report?.status !== 'rejected') return kept;
+  let until = (report.resetsAt ?? 0) * 1000;
+  if (until > now) return [...others, { type, until }];
+  let prior = kept.find(limit => limit.type === type);
+  if (prior?.until > now) return kept;
+  let strikes = (prior?.strikes ?? 0) + 1;
+  let { baseMs, maxMs } = type === OVERLOADED ? OVERLOAD_WAIT : UNKNOWN_RESET_WAIT;
+  return [...others, { type, until: now + Math.min(baseMs * 2 ** (strikes - 1), maxMs), strikes }];
+}
+
+/**
+ * Keep the latest login and quota report of a provider, and its used-up windows. An observation without
+ * a login, a quota report or an overload is ignored.
  *
  * @param {string} provider
- * @param {Partial<RunObservation>} observation
+ * @param {Partial<RunObservation> & {overloaded?: boolean}} observation
  * @param {object} [options]
  * @param {NodeJS.ProcessEnv} [options.env]
  * @param {number} [options.now]
  */
 export function recordProviderObservation(provider, observation, { env = process.env, now = Date.now() } = {}) {
-  if (!provider || (!observation?.apiKeySource && !observation?.rateLimit)) return;
+  if (!provider || (!observation?.apiKeySource && !observation?.rateLimit && !observation?.overloaded)) return;
   try {
     // A damaged store throws here and is left as it is: this advisory record is skipped, never written over it.
     let store = readStore(env);
@@ -146,6 +197,9 @@ export function recordProviderObservation(provider, observation, { env = process
       apiKeySource: observation.apiKeySource ?? previous.apiKeySource ?? null,
       rateLimit: report ?? prior ?? null,
       observedAt: now,
+      limits: nextLimits(limitsOf(previous), observation.overloaded
+        ? { status: 'rejected', rateLimitType: OVERLOADED }
+        : observation.rateLimit, now),
     };
     let file = storeFile(env);
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -193,8 +247,8 @@ export function loginViolation(provider, report, policy = readModelRouting()) {
 }
 
 /**
- * Admission input from the latest report: a terminal refusal on a login violation, a wait until the
- * reset when the quota window is rejected, else null.
+ * Admission input from the kept reports: a terminal refusal on a login violation, a wait until the end
+ * of the longest used-up window or overload, else null.
  *
  * @param {string|null} provider
  * @param {object} [options]
@@ -220,15 +274,17 @@ export function availabilityRefusal(provider, { policy = readModelRouting(), env
       terminal: true,
     };
   }
-  if (record.rateLimit?.status === 'rejected' && resetMs && resetMs > now) {
-    return {
-      reason: 'quota',
-      message: `⏸️ ${provider} quota window (${record.rateLimit.rateLimitType ?? 'unknown'}) is used up until ${new Date(resetMs).toISOString()}. Task not started; it can start after the reset.`,
-      until: resetMs,
-      terminal: false,
-    };
-  }
-  return null;
+  let [limit] = limitsOf(record).filter(item => item.until > now).sort((a, b) => b.until - a.until);
+  if (!limit) return null;
+  let until = new Date(limit.until).toISOString();
+  return {
+    reason: limit.strikes ? 'cooldown' : 'quota',
+    message: limit.strikes
+      ? `⏸️ Provider "${provider}" cooldown active until ${until} after ${limit.type === OVERLOADED ? 'an overload' : 'a usage limit without a reported reset'}. Task not started.`
+      : `⏸️ ${provider} quota window (${limit.type ?? 'unknown'}) is used up until ${until}. Task not started; it can start after the reset.`,
+    until: limit.until,
+    terminal: false,
+  };
 }
 
 /**

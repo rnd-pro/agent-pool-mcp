@@ -16,6 +16,7 @@ import { getPortalStatePath } from '../runtime/paths.js';
 import { hostSignalReader, isKnown, parseDarwinVmStatAvailableBytes } from '../operations/host-signals.js';
 import { memoryConstraint } from '../operations/lease-scheduler.js';
 import { agentAdmissionMode, readHostResourcesPolicy } from '../operations/profiles.js';
+import { recordProviderObservation } from './provider-availability.js';
 
 export { parseDarwinVmStatAvailableBytes };
 
@@ -460,15 +461,20 @@ process.on('SIGINT', () => {
 // A failed run that reports 429 / RESOURCE_EXHAUSTED opens a cooldown for its
 // provider; new dispatches to that provider fail closed (or fall back to the
 // next profile) until it elapses. The wait comes from the error itself
-// (retryDelayMs, retryDelay, Retry-After, a reset time) and is capped, so a
-// bad number cannot lock a provider for years. Windows are persisted to
+// (retryDelayMs, retryDelay, Retry-After, a reset time) and is capped at the
+// longest quota window, so a bad number cannot lock a provider for years.
+// An overload (529) without a wait grows with each repeat in the availability
+// record (provider-availability.js). Windows are persisted to
 // AGENT_POOL_COOLDOWN_FILE (default <portal home>/rate-limit-cooldown.json),
 // so a restart does not forget them; a successful answer never opens one.
 
 const HTTP_THROTTLE = /(?:^|\bhttp(?:\/[\d.]+)?\s+|\b(?:status(?:[ _-]?code)?|code|error)["']?\s*[:=]?\s*["']?)429(?=$|[ \t,}]|["']|:(?!\d))/im;
 const QUOTA_ERROR = /\b(?:too many requests|resource[ _]exhausted|quota[ _](?:exceeded|exhausted|reached)|rate[ _-]?limit(?:ed|[ _-](?:error|exceeded|reached|hit)))\b/i;
 const RATE_LIMIT_STATUS = /^(?:error:\s*)?rate[ _-]?limit[.!]?\s*$/im;
+const HTTP_OVERLOAD = new RegExp(HTTP_THROTTLE.source.replace('429', '529'), 'im');
+const OVERLOAD_ERROR = /\boverloaded_error\b/i;
 const DEFAULT_RATE_LIMIT_MS = 60_000;
+const LONGEST_WINDOW_MS = 7 * 24 * 60 * 60_000;
 const ANY_PROVIDER = '*';
 
 /**
@@ -480,7 +486,7 @@ export function isRateLimitDiagnostic(text) {
 }
 
 function maxCooldownMs() {
-  return positiveIntegerEnv('AGENT_POOL_RATE_LIMIT_MAX_MS', 15 * 60_000);
+  return positiveIntegerEnv('AGENT_POOL_RATE_LIMIT_MAX_MS', LONGEST_WINDOW_MS);
 }
 
 function cooldownStore() {
@@ -590,7 +596,10 @@ export function recordRateLimitFromResult(result, provider = ANY_PROVIDER) {
   let errors = Array.isArray(result.errors) ? result.errors : [];
   if (!result.exitCode && !errors.length) return false;
   let text = [...errors, result.stderr].join('\n');
-  if (!isRateLimitDiagnostic(text)) return false;
-  recordRateLimit({ provider, waitMs: parseRetryDelayMs(text) });
+  let overloaded = HTTP_OVERLOAD.test(text) || OVERLOAD_ERROR.test(text);
+  if (!overloaded && !isRateLimitDiagnostic(text)) return false;
+  let waitMs = parseRetryDelayMs(text);
+  if (overloaded && waitMs === null) recordProviderObservation(provider, { overloaded });
+  else recordRateLimit({ provider, waitMs });
   return true;
 }

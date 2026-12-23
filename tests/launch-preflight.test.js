@@ -9,6 +9,7 @@ import path from 'node:path';
 
 import { builtInModelRouting, mergeModelRouting } from '../src/runner/model-routing.js';
 import { createModelWatch } from '../src/runner/model-watch.js';
+import { clearRateLimitCooldown, recordRateLimitFromResult } from '../src/runner/process-manager.js';
 import {
   availabilityRefusal,
   claudeRunObservation,
@@ -234,6 +235,61 @@ describe('launch preflight, login and quota, and observed models', () => {
     assert.equal(quota.terminal, false);
     assert.equal(quota.until, resetsAt * 1000);
     assert.equal(availabilityRefusal('claude', { policy, env, now: resetsAt * 1000 + 1 }), null, 'the window has reset');
+  });
+
+  it('waits longer with each limit that names no reset, up to an hour, and starts over after an allowed report', () => {
+    let env = { AGENT_POOL_AVAILABILITY_FILE: path.join(TEST_CWD, 'unknown-reset.json') };
+    let now = Date.UTC(2026, 11, 13, 4, 30);
+    let policy = builtInModelRouting();
+    let reject = () => recordProviderObservation('claude', claudeRunObservation([rateLimit({ status: 'rejected', resetsAt: undefined })]), { env, now });
+    let waits = [];
+    for (let step = 0; step < 6; step++) {
+      reject();
+      reject();
+      let refusal = availabilityRefusal('claude', { policy, env, now });
+      assert.equal(refusal.reason, 'cooldown');
+      assert.equal(refusal.terminal, false);
+      waits.push((refusal.until - now) / 60_000);
+      now = refusal.until;
+      assert.equal(availabilityRefusal('claude', { policy, env, now }), null);
+    }
+    assert.deepEqual(waits, [5, 10, 20, 40, 60, 60]);
+    recordProviderObservation('claude', claudeRunObservation([rateLimit()]), { env, now });
+    reject();
+    assert.equal(availabilityRefusal('claude', { policy, env, now }).until, now + 5 * 60_000);
+  });
+
+  it('keeps a known limit when another window reports allowed', () => {
+    let env = { AGENT_POOL_AVAILABILITY_FILE: path.join(TEST_CWD, 'two-windows.json') };
+    let now = Date.UTC(2026, 11, 13, 4, 30);
+    let policy = builtInModelRouting();
+    let resetsAt = now / 1000 + 3600;
+    let record = info => recordProviderObservation('claude', claudeRunObservation([rateLimit(info)]), { env, now });
+    record({ status: 'rejected', rateLimitType: 'seven_day', resetsAt });
+    record({ rateLimitType: 'five_hour' });
+    assert.equal(availabilityRefusal('claude', { policy, env, now }).until, resetsAt * 1000);
+    record({ rateLimitType: 'seven_day' });
+    assert.equal(availabilityRefusal('claude', { policy, env, now }), null);
+  });
+
+  it('makes the next launch wait after an overload, longer each time, and honours its Retry-After', async () => {
+    fs.rmSync(AVAILABILITY, { force: true });
+    let fail = text => recordRateLimitFromResult({ exitCode: 1, errors: [text] }, 'claude');
+    assert.equal(fail('SyntaxError at src/example.js:529:5'), false);
+    assert.equal(fail('API Error: 529 {"type":"error","error":{"type":"overloaded_error"}}'), true);
+    let refusal = admission.evaluateHostAdmission({ provider: 'claude' });
+    assert.equal(refusal.reason, 'cooldown');
+    assert.ok(refusal.retryAfterMs > 50_000 && refusal.retryAfterMs <= 60_000);
+    assert.equal(availabilityRefusal('codex'), null);
+    let store = JSON.parse(fs.readFileSync(AVAILABILITY, 'utf8'));
+    store.claude.limits[0].until = Date.now() - 1;
+    fs.writeFileSync(AVAILABILITY, JSON.stringify(store));
+    fail('API Error: 529 overloaded_error');
+    assert.ok(admission.evaluateHostAdmission({ provider: 'claude' }).retryAfterMs > 110_000);
+    fs.rmSync(AVAILABILITY, { force: true });
+    fail('API Error: 529 overloaded_error, Retry-After: 7200');
+    assert.ok(admission.evaluateHostAdmission({ provider: 'claude' }).retryAfterMs > 7_100_000);
+    clearRateLimitCooldown('claude');
   });
 
   it('keeps a group choice bound to the selected model and stage during admission', async () => {

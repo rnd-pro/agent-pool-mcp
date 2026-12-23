@@ -87,7 +87,7 @@ describe('rate-limit cooldown', () => {
     assert.equal(getRateLimitCooldown().active, false);
   });
 
-  it('uses relative and absolute retry hints and caps a distant reset', () => {
+  it('uses relative and absolute retry hints, honours a reset hours away and caps one past the longest window', () => {
     let date = 'Wed, 21 Oct 2015 07:28:00 GMT';
     assert.equal(parseRetryDelayMs('Retry-After: ' + date, Date.parse(date) - 12_000), 12_000);
     assert.equal(parseRetryDelayMs('HTTP 429, Retry-After: 300'), 300_000);
@@ -96,8 +96,11 @@ describe('rate-limit cooldown', () => {
     let now = Date.now();
     let reset = { exitCode: 1, errors: ['429 rate limit, resets_at ' + (now + 8_000_000)] };
     assert.equal(recordRateLimitFromResult(reset, 'kimi'), true);
-    assert.ok(getRateLimitCooldown('kimi').until >= now + 900_000);
-    assert.ok(getRateLimitCooldown('kimi').until <= Date.now() + 900_000);
+    assert.ok(Math.abs(getRateLimitCooldown('kimi').until - (now + 8_000_000)) < 1_000);
+    let week = 7 * 24 * 60 * 60_000;
+    recordRateLimitFromResult({ exitCode: 1, errors: ['429, resets_at ' + (now + 5 * week)] }, 'opencode');
+    assert.ok(getRateLimitCooldown('opencode').until >= now + week);
+    assert.ok(getRateLimitCooldown('opencode').until <= Date.now() + week);
     let retry = { exitCode: 1, stderr: 'HTTP 429 Retry-After: 120' };
     recordRateLimitFromResult(retry, 'claude');
     let until = getRateLimitCooldown('claude').until;
