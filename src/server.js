@@ -38,7 +38,7 @@ import { getTaskSecretStore } from './runner/task-secret-store.js';
 import { createTask, completeTask, failTask, formatTaskResult, getActiveTasks, getTask, listTaskState, cancelTask, finishTask, setNotifyCallback, pushTaskEvent } from './tools/results.js';
 import { releaseSuspend, requestSuspend, runControlFile } from './runner/run-controls.js';
 import { requestWake } from './runner/run-wakes.js';
-import { admissionRefusalResult } from './runner/host-admission.js';
+import { admissionRefusal, admissionRefusalResult } from './runner/host-admission.js';
 import { availabilityRefusal } from './runner/provider-availability.js';
 import {
   admitAgent, adoptOrphanWaiters, admissionQueueSnapshot, registerAdmission, releaseUnstarted,
@@ -228,10 +228,10 @@ function discoverModels() {
   });
 }
 
-const ANTIGRAVITY_REQUIRED_ERROR = {
-  content: [{
-    type: 'text',
-    text: `❌ Antigravity CLI is not installed or not in PATH.
+const PROVIDER_CLIS = {
+  antigravity: {
+    binary: 'agy',
+    missing: `❌ Antigravity CLI is not installed or not in PATH.
 
 **To fix:**
 1. Install: \`curl -fsSL https://antigravity.google/cli/install.sh | bash\`
@@ -239,15 +239,11 @@ const ANTIGRAVITY_REQUIRED_ERROR = {
 3. Verify: \`agy --version\`
 4. Restart your IDE to reload the MCP server.
 
-Docs: https://antigravity.google/docs/cli`
-  }],
-  isError: true,
-};
-
-const CLAUDE_REQUIRED_ERROR = {
-  content: [{
-    type: 'text',
-    text: `❌ Claude Code CLI is not installed or not in PATH.
+Docs: https://antigravity.google/docs/cli`,
+  },
+  claude: {
+    binary: 'claude',
+    missing: `❌ Claude Code CLI is not installed or not in PATH.
 
 **To fix:**
 1. Install Claude Code CLI.
@@ -255,10 +251,34 @@ const CLAUDE_REQUIRED_ERROR = {
 3. Verify: \`claude --version\`.
 4. Restart your IDE to reload the MCP server.
 
-Docs: https://code.claude.com/docs/en/cli-reference`
-  }],
-  isError: true,
+Docs: https://code.claude.com/docs/en/cli-reference`,
+  },
+  codex: {
+    binary: 'codex',
+    missing: '❌ Codex CLI is not installed or not in PATH.',
+  },
+  kimi: {
+    binary: 'kimi',
+    missing: '❌ Kimi Code CLI is not installed or not in PATH.',
+  },
+  opencode: {
+    binary: 'opencode',
+    missing: '❌ OpenCode CLI is not installed or not in PATH.',
+  },
 };
+
+/**
+ * @param {string|null} provider
+ * @returns {object|null} the "not started" refusal of a provider whose CLI is missing: a caller with its own queue waits
+ */
+function missingCliRefusal(provider) {
+  let cli = Object.hasOwn(PROVIDER_CLIS, provider ?? '') ? PROVIDER_CLIS[provider] : null;
+  if (!cli || isCliInstalled(cli.binary)) return null;
+  return admissionRefusalResult({
+    ...admissionRefusal('cli_missing', cli.missing),
+    provider,
+  });
+}
 
 /** Tools that can require a local CLI provider to be installed */
 const PROVIDER_TOOLS = new Set([
@@ -307,24 +327,13 @@ function guardToolCall(name, args = {}) {
   if (!isDelegateTool) {
     let antigravity = resolveProvider('antigravity', { source: name });
     if (!antigravity.ok) return routeRefusalResult({ kind: 'provider', ...antigravity });
-    return isCliInstalled('agy') ? null : ANTIGRAVITY_REQUIRED_ERROR;
+    return missingCliRefusal('antigravity');
   }
 
   const provider = args.provider || null;
   // A disabled provider is refused with its policy reason by the handler, not as a missing CLI.
   if (provider && !isProviderEnabled(provider)) return null;
-  if (provider === 'antigravity' && !isCliInstalled('agy')) return ANTIGRAVITY_REQUIRED_ERROR;
-  if (provider === 'opencode' && !isCliInstalled('opencode')) {
-    return { content: [{ type: 'text', text: '❌ OpenCode CLI is not installed or not in PATH.' }], isError: true };
-  }
-  if (provider === 'codex' && !isCliInstalled('codex')) {
-    return { content: [{ type: 'text', text: '❌ Codex CLI is not installed or not in PATH.' }], isError: true };
-  }
-  if (provider === 'claude' && !isCliInstalled('claude')) return CLAUDE_REQUIRED_ERROR;
-  if (provider === 'kimi' && !isCliInstalled('kimi')) {
-    return { content: [{ type: 'text', text: '❌ Kimi Code CLI is not installed or not in PATH.' }], isError: true };
-  }
-  return null;
+  return missingCliRefusal(provider);
 }
 
 function providerRequirementError(provider) {
@@ -332,18 +341,7 @@ function providerRequirementError(provider) {
     return { content: [{ type: 'text', text: unknownProviderMessage(provider, 'run profile') }], isError: true };
   }
   if (isDepthExceeded() && provider === 'antigravity') return DEPTH_EXCEEDED_ERROR;
-  if (provider === 'antigravity' && !isCliInstalled('agy')) return ANTIGRAVITY_REQUIRED_ERROR;
-  if (provider === 'opencode' && !isCliInstalled('opencode')) {
-    return { content: [{ type: 'text', text: '❌ OpenCode CLI is not installed or not in PATH.' }], isError: true };
-  }
-  if (provider === 'codex' && !isCliInstalled('codex')) {
-    return { content: [{ type: 'text', text: '❌ Codex CLI is not installed or not in PATH.' }], isError: true };
-  }
-  if (provider === 'claude' && !isCliInstalled('claude')) return CLAUDE_REQUIRED_ERROR;
-  if (provider === 'kimi' && !isCliInstalled('kimi')) {
-    return { content: [{ type: 'text', text: '❌ Kimi Code CLI is not installed or not in PATH.' }], isError: true };
-  }
-  return null;
+  return missingCliRefusal(provider);
 }
 
 function errorResponseText(response) {
@@ -1311,9 +1309,8 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     chat_id: args.chat_id,
   };
 
-  const hasRuntimeFallback = routedProfiles.length > 1;
   let providerError = providerRequirementError(provider);
-  if (providerError && !hasRuntimeFallback) {
+  if (providerError && routedProfiles.every(profile => providerRequirementError(profile.provider))) {
     await releaseUnstarted(ledgerAdmissionId, taskId);
     return providerError;
   }

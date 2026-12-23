@@ -12,6 +12,7 @@
  *   headroom (`recommendedMaxParallelTasks`); retry when a task ends or the load drops.
  * - `group_capacity`: a resource group's `max_agents` slots are taken (decided by the slot ledger).
  * - `quota`: the provider's quota window was reported used up (provider-availability.js); retry at `until`.
+ * - `cli_missing`: the provider's CLI is not on PATH (server.js decides it before the host checks); retry later.
  * - `queued`: capacity is free, but waiters ranked ahead hold it (admission-queue.js); retry when one starts.
  *
  * Three reasons are not a wait but `terminal`; the work must not wait for them and never falls back:
@@ -38,6 +39,7 @@ export const ADMISSION_REASONS = [
   'group_capacity',
   'quota',
   'queued',
+  'cli_missing',
   'provider_disabled',
   'auth_mode',
   'paid_credits',
@@ -57,6 +59,7 @@ export const ADMISSION_WAIT_CLASSES = Object.freeze({
   host_processes: 'resource',
   group_capacity: 'resource',
   queued: 'resource',
+  cli_missing: 'resource',
 });
 
 /** Interval of the deterministic re-check while a task waits for admission. */
