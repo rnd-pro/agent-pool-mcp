@@ -42,7 +42,7 @@ import { admissionRefusal, admissionRefusalResult } from './runner/host-admissio
 import { availabilityRefusal } from './runner/provider-availability.js';
 import {
   admitAgent, adoptOrphanWaiters, admissionQueueSnapshot, registerAdmission, releaseUnstarted,
-  removeWaiterSpec, writeWaiterSpec,
+  removeWaiterSpec, withdrawWaiter, writeWaiterSpec,
 } from './runner/admission-queue.js';
 import { startWhenAdmitted } from './tools/task-admission.js';
 import { listSkills, getSkillContent, createSkill, deleteSkill, provisionSkill } from './tools/skills.js';
@@ -1140,8 +1140,18 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   // other caller gets its task id now; the task waits as a durable waiter, without model calls, and an
   // Agent Pool restart adopts it from the spec kept beside the ledger.
   const callerQueues = isNonEmptyString(args.admission_id) || args.wait_for_capacity === false;
+  const ledgerAdmissionId = isNonEmptyString(args.admission_id) ? args.admission_id : taskId;
+  // Asked before the host: a missing CLI is the same answer on a busy host. A task that already runs under
+  // this admission is answered with its id below.
+  if (routedProfiles.every(profile => providerRequirementError(profile.provider))) {
+    const running = await getSlotLedger().lookup({ admissionId: ledgerAdmissionId }).catch(() => null);
+    if (!running?.alive) {
+      await withdrawWaiter(ledgerAdmissionId);
+      return providerRequirementError(primaryRoute.provider);
+    }
+  }
   const admissionRequest = {
-    admissionId: isNonEmptyString(args.admission_id) ? args.admission_id : taskId,
+    admissionId: ledgerAdmissionId,
     project: args.admission_project ?? portalRoute?.projectId ?? null,
     priority: args.admission_priority ?? null,
     provider: primaryRoute.provider,
@@ -1164,7 +1174,6 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     };
   }
   if (!admission.admitted && callerQueues) return admissionRefusalResult(admission);
-  const ledgerAdmissionId = admissionRequest.admissionId;
 
   // Direct skill activation when no agent_slug is provided.
   if (!agentContext && args.skill) {
@@ -1308,12 +1317,6 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     skill: args.skill,
     chat_id: args.chat_id,
   };
-
-  let providerError = providerRequirementError(provider);
-  if (providerError && routedProfiles.every(profile => providerRequirementError(profile.provider))) {
-    await releaseUnstarted(ledgerAdmissionId, taskId);
-    return providerError;
-  }
 
   const executionConfig = {
     resourceGroup: resourceGroupName,

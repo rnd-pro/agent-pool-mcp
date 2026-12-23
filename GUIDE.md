@@ -20,7 +20,9 @@ Provider waits are shared across workers using the same state directory and kept
 
 To end a wait by hand, remove the provider's entry from `provider-availability.json`. Waiting tasks start within a minute, waiting board cards within 15 minutes.
 
-When capacity runs out, `delegate_task` returns the task id. The task starts automatically when capacity returns. Callers that keep their own queue pass `wait_for_capacity: false` or a board `admission_id` and get `structuredContent.admission` with `reason` and, for a cooldown, `until`. A missing provider CLI is refused the same way with the reason `cli_missing`; it is looked up again on every call. `consult_peer`, pipeline steps and scheduled runs wait the same way.
+When capacity runs out, `delegate_task` returns the task id. The task starts automatically when capacity returns. Callers that keep their own queue pass `wait_for_capacity: false` or a board `admission_id` and get `structuredContent.admission` with `reason` and, for a cooldown, `until`. `consult_peer`, pipeline steps and scheduled runs wait the same way.
+
+A missing provider CLI is refused at once with the reason `cli_missing`, before the host is asked, and leaves no task or waiter. A group is refused only when none of its profiles has a CLI. Agent Pool does not wait for the CLI in any tool, `consult_peer` included: the caller tries again, and each call looks the CLI up anew.
 
 While a board admission is active, a repeat delegation with the same `admission_id` and project returns the existing task id. A different project cannot take over that reservation.
 

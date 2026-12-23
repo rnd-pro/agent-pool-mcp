@@ -9,10 +9,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { createGroup } from '../src/tools/groups.js';
+import { admissionQueueSnapshot } from '../src/runner/admission-queue.js';
+import { getSlotLedger } from '../src/runner/slot-ledger.js';
+import { countStartedTasks } from '../src/tools/results.js';
+
 // These tests exercise providers that are disabled by default (src/runner/provider-policy.js).
 process.env.AGENT_POOL_PROVIDERS = 'claude,codex,antigravity,opencode,kimi';
-// A busy host would answer before the CLI check.
-process.env.AGENT_POOL_ADMISSION = 'off';
 
 const CLIS = {
   antigravity: 'agy',
@@ -73,38 +76,75 @@ describe('provider CLI lookup', () => {
     });
   });
 
-  it('refuses a group none of whose profiles has a CLI, and leaves no task or slot', async () => {
-    let { createGroup } = await import('../src/tools/groups.js');
-    let { admissionQueueSnapshot } = await import('../src/runner/admission-queue.js');
-    let { countStartedTasks } = await import('../src/tools/results.js');
-    createGroup(root, {
-      name: 'missing',
+  function createClaudeGroup(name, secondProvider) {
+    return createGroup(root, {
+      name,
       provider: 'claude',
+      rotate_on_error: true,
       profiles: [
         {
           provider: 'claude',
           model: 'claude-sonnet-5-5',
         },
-        {
-          provider: 'claude',
-          model: 'claude-haiku-4-5',
-        },
+        secondProvider,
       ],
     });
-    let before = await admissionQueueSnapshot();
-    let response = await callTool('delegate_task', {
-      cwd: root,
-      resource_group: 'missing',
-      prompt: 'p',
-      admission_id: 'missing-group',
+  }
+
+  let delegateToGroup = group => callTool('delegate_task', {
+    cwd: root,
+    resource_group: group,
+    prompt: 'p',
+    admission_id: `card-of-${group}`,
+  });
+
+  it('names the missing CLI of a whole group on a free and on a full host, and leaves no task, slot or waiter', async (t) => {
+    createClaudeGroup('missing', {
+      provider: 'claude',
+      model: 'claude-haiku-4-5',
     });
-    assert.equal(response.isError, true, response.content[0].text);
-    assert.equal(response.structuredContent?.admission?.reason, 'cli_missing', response.content[0].text);
-    assert.deepEqual(await admissionQueueSnapshot(), before);
+    let loadavg = t.mock.method(os, 'loadavg');
+    for (let load of [
+      0,
+      9999,
+      0,
+      9999,
+    ]) {
+      loadavg.mock.mockImplementation(() => [
+        load,
+        load,
+        load,
+      ]);
+      let response = await delegateToGroup('missing');
+      assert.equal(response.isError, true);
+      assert.equal(response.structuredContent?.admission?.reason, 'cli_missing', response.content[0].text);
+    }
+    let queue = await admissionQueueSnapshot();
+    assert.equal(queue.running, 0);
+    assert.deepEqual(queue.waiters, []);
     assert.equal(countStartedTasks(), 0);
   });
 
-  for (let [provider, binary] of Object.entries(CLIS)) {
+  it('returns the running task of an admission although the CLI is gone', async () => {
+    createClaudeGroup('running', {
+      provider: 'claude',
+      model: 'claude-haiku-4-5',
+    });
+    await getSlotLedger().acquire({
+      admissionId: 'card-of-running',
+    });
+    await getSlotLedger().redeem({
+      admissionId: 'card-of-running',
+      taskId: 'running-task',
+    });
+    let response = await delegateToGroup('running');
+    await getSlotLedger().release({
+      admissionId: 'card-of-running',
+    });
+    assert.equal(response.structuredContent?.taskId, 'running-task', response.content[0].text);
+  });
+
+  let itFinds = (provider, binary) => {
     it(`finds ${binary} installed after a refusal and keeps it found`, async () => {
       let refused = await delegate(provider);
       assert.match(refused.content[0].text, MISSING);
@@ -119,5 +159,25 @@ describe('provider CLI lookup', () => {
       fs.rmSync(stub(binary));
       assert.match(await answerOf(provider), REFUSED);
     });
-  }
+  };
+
+  // Claude comes last: a found CLI stays found, and the group test needs Codex without Claude.
+  let { claude, ...others } = CLIS;
+  for (let [provider, binary] of Object.entries(others)) itFinds(provider, binary);
+
+  it('asks the host for a group with one CLI left', async (t) => {
+    createClaudeGroup('one-left', {
+      provider: 'codex',
+      model: 'gpt-5.6-sol',
+    });
+    t.mock.method(os, 'loadavg', () => [
+      9999,
+      9999,
+      9999,
+    ]);
+    let response = await delegateToGroup('one-left');
+    assert.match(String(response.structuredContent?.admission?.reason), /^host_/, response.content[0].text);
+  });
+
+  itFinds('claude', claude);
 });
