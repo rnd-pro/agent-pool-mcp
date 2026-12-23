@@ -131,15 +131,17 @@ export function resolveGroupRole(group, roleOrStage) {
 }
 
 /**
- * Prefer the column binding. The workflow stage still controls permissions, skills and tier.
+ * The binding of a run: on the execute stage the one named like the assigned agent, then the one of the column, then
+ * the one of the stage. The workflow stage still controls permissions, skills and tier.
  * @param {object|null} group
  * @param {string|null|undefined} column
  * @param {string|null|undefined} stage
+ * @param {string|null} [agent] the slug of the assigned agent
  * @returns {string|null|undefined}
  */
-export function groupRoleKey(group, column, stage) {
-  let key = String(column || '').toLowerCase();
-  return key && Object.hasOwn(group?.roles ?? {}, key) ? key : stage;
+export function groupRoleKey(group, column, stage, agent = null) {
+  let named = [stage === 'execute' ? agent : null, column].map(name => String(name || '').toLowerCase());
+  return named.find(key => key && Object.hasOwn(group?.roles ?? {}, key)) ?? stage;
 }
 
 /**
