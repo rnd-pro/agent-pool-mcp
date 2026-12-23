@@ -958,7 +958,12 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     || null;
   const rawResourceGroup = resourceGroupName ? getGroup(cwd, resourceGroupName) : null;
   const columnRole = args.resource_group_role;
-  const resourceGroupRole = groupRoleKey(rawResourceGroup, columnRole, args.stage || args.role || args.agent || args.agent_slug);
+  const resourceGroupRole = groupRoleKey(
+    rawResourceGroup,
+    columnRole,
+    args.stage || args.role || args.agent || args.agent_slug,
+    args.agent_slug || args.agent,
+  );
   if (rawResourceGroup && columnRole && !boundRoleProfiles(rawResourceGroup.roles?.[resourceGroupRole]).length) {
     return {
       isError: true,

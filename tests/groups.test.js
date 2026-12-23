@@ -353,6 +353,18 @@ describe('groups.js', () => {
     }
   });
 
+  it('binds an execute run by its agent, then its column, then its stage', async () => {
+    let { groupRoleKey } = await import('../src/tools/groups.js');
+    let binding = { profiles: [{ provider: 'codex', model: 'fixture' }] };
+    let group = { roles: { execute: binding, audit: binding, review: binding, 'ui-designer': binding } };
+    assert.equal(groupRoleKey(group, 'review', 'execute', 'ui-designer'), 'ui-designer');
+    assert.equal(groupRoleKey(group, 'review', 'execute', 'qa-engineer'), 'review');
+    assert.equal(groupRoleKey(group, 'in-progress', 'execute', 'qa-engineer'), 'execute');
+    assert.equal(groupRoleKey(group, 'review', 'audit', 'ui-designer'), 'review', 'only the execute stage');
+    assert.equal(groupRoleKey(group, 'review', 'execute'), 'review');
+    assert.equal(groupRoleKey(null, 'review', 'execute', 'ui-designer'), 'execute');
+  });
+
   it('refuses a cleared Portal column before any fallback to the generic group model', async () => {
     createGroup(TEST_CWD, {
       name: 'missing-route',

@@ -460,6 +460,43 @@ describe('launch preflight, login and quota, and observed models', () => {
     fs.rmSync(AVAILABILITY, { force: true });
   });
 
+  it('runs an execute role on its own group binding, with its fallback, and keeps the tier guard', async () => {
+    let { createGroup } = await import('../src/tools/groups.js');
+    let bind = (...models) => ({ profiles: models.map(model => ({ provider: 'claude', model })) });
+    createGroup(PROJECT, {
+      name: 'role-bound',
+      roles: { execute: bind(HAIKU), review: bind(HAIKU), 'ui-designer': bind(SONNET, HAIKU), 'lead-designer': bind('claude-opus-5-5') },
+    });
+    let delegate = (agent, extra = {}) => callTool('delegate_task', {
+      cwd: PROJECT, prompt: 'p', context_mode: 'off', stage: 'execute', agent,
+      resource_group: 'role-bound', resource_group_role: 'review', ...extra,
+    });
+    let modelsOf = async (agent, extra) => {
+      let count = launches().length;
+      let response = await delegate(agent, extra);
+      assert.notEqual(response.isError, true, response.content[0].text);
+      await settle(response);
+      return launches().slice(count).map(({ argv }) => argv[argv.indexOf('--model') + 1]);
+    };
+    fs.rmSync(AVAILABILITY, { force: true });
+    script([init('none', SONNET), result([SONNET])]);
+    assert.deepEqual(await modelsOf('ui-designer'), [SONNET]);
+    script([init(), result([HAIKU])]);
+    assert.deepEqual(await modelsOf('qa-engineer'), [HAIKU]);
+    let choice = { provider: 'claude', model: HAIKU, reasoningEffort: 'default', reason: 'small change' };
+    assert.deepEqual(await modelsOf('ui-designer', { resource_group_choice: choice }), [HAIKU]);
+    let outside = await delegate('qa-engineer', { resource_group_choice: { ...choice, model: SONNET } });
+    assert.match(outside.content[0].text, /no longer matches/);
+    let resetsAt = Math.floor(Date.now() / 1000) + 3600;
+    script([init(), rateLimit({ status: 'rejected', rateLimitType: 'seven_day_sonnet', resetsAt }), { ...result([]), is_error: true, result: '429 rate_limit_error' }]);
+    assert.deepEqual(await modelsOf('ui-designer'), [SONNET, HAIKU]);
+    fs.rmSync(AVAILABILITY, { force: true });
+    let count = launches().length;
+    let premium = await delegate('lead-designer');
+    assert.equal(premium.structuredContent.routing.reason, 'tier_guard');
+    assert.equal(launches().length, count);
+  });
+
   it('keeps a group choice bound to the selected model and stage during admission', async () => {
     let before = launches().length;
     let profile = { provider: 'claude', model: HAIKU };
