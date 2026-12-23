@@ -18,6 +18,7 @@ import path from 'node:path';
 const SECRET_KEY = /(secret|token|password|passphrase|api[-_]?key|credential|auth|cookie|private)/i;
 const BACKUP_ID = /^[A-Za-z0-9._-]+\.bak$/;
 const HISTORY_FILE = 'history.jsonl';
+const UNREADABLE_LOCK_MS = 1000;
 
 export class SafeFileError extends Error {
   /**
@@ -42,8 +43,8 @@ export function revisionOf(bytes) {
 }
 
 /**
- * Minimal exclusive lock (O_EXCL file with the holder PID); a lock of a dead holder is broken. Callers
- * with their own lock helper pass it as `withLock` instead.
+ * Minimal exclusive lock (O_EXCL file with the holder PID); a lock of a dead holder, or one
+ * that stays unreadable, is broken. Callers with their own lock helper pass it as `withLock` instead.
  * @template T
  * @param {string} lockPath
  * @param {() => T} fn
@@ -61,12 +62,13 @@ export function withExclusiveLock(lockPath, fn, timeoutMs = 5000) {
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
       let holder = null;
+      let writtenAt = fs.statSync(lockPath, { throwIfNoEntry: false })?.mtimeMs ?? Infinity;
       try {
         holder = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
       } catch {
         // being written or released
       }
-      if (holder && !pidAlive(holder.pid)) fs.rmSync(lockPath, { force: true });
+      if (holder ? !pidAlive(holder.pid) : Date.now() - writtenAt > UNREADABLE_LOCK_MS) fs.rmSync(lockPath, { force: true });
       if (Date.now() > deadline) throw new SafeFileError('lock-timeout', `Timed out waiting for ${lockPath}.`);
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
     }

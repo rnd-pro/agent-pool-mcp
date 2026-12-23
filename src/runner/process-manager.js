@@ -470,7 +470,11 @@ const DEFAULT_RATE_LIMIT_MS = 60_000;
 const MAX_TEXT_WAIT_MS = 15 * 60_000;
 const USAGE_LIMIT = /\busage limit\b|\bhit your (?:[\w-]+ ){0,3}limit\b/i;
 const RELATIVE_RESET = /(?:resets?|try again)\s+in\s+(?:(\d+)\s*d[a-z]*)?[\s,]*(?:(\d+)\s*h[a-z]*)?[\s,]*(?:(\d+)\s*m(?!s)[a-z]*)?[\s,]*(?:(\d+)(?:\.\d+)?\s*s[a-z]*)?/i;
-const CLOCK_RESET = /try again at (?:([a-z]{3,9} \d{1,2})(?:st|nd|rd|th)?,? (\d{4}),? )?(\d{1,2}:\d{2}\s*[AP]M)/i;
+const CLOCK_RESET = /try again at (?:([a-z]{3,9} \d{1,2})(?:st|nd|rd|th)?,? (\d{4}),? )?((\d{1,2}):(\d{2})\s*([AP])M)/i;
+const DAY_MINUTES = 24 * 60;
+const RECENT_MINUTES = 60;
+// A clock time names a whole minute: wait until it is over, and a little longer.
+const CLOCK_MARGIN_MS = 65_000;
 
 /**
  * @param {string} text
@@ -478,6 +482,18 @@ const CLOCK_RESET = /try again at (?:([a-z]{3,9} \d{1,2})(?:st|nd|rd|th)?,? (\d{
  */
 export function isRateLimitDiagnostic(text) {
   return HTTP_THROTTLE.test(text) || USAGE_LIMIT.test(text) || QUOTA_ERROR.test(text) || RATE_LIMIT_STATUS.test(text);
+}
+
+// Counted in local wall-clock minutes, so midnight and a clock change need no case of their own.
+function clockWaitMs([, day, year, clock, hour, minute, half], now) {
+  if (day) return Date.parse(`${day}, ${year} ${clock}`) + CLOCK_MARGIN_MS - now;
+  let at = new Date(now);
+  let current = at.getHours() * 60 + at.getMinutes();
+  let named = (Number(hour) % 12 + (half.toUpperCase() === 'P' ? 12 : 0)) * 60 + Number(minute);
+  let ahead = (named - current + DAY_MINUTES) % DAY_MINUTES;
+  if (ahead >= DAY_MINUTES - RECENT_MINUTES) return DEFAULT_RATE_LIMIT_MS;
+  let wait = at.setHours(0, current + ahead, 0, 0) + CLOCK_MARGIN_MS - now;
+  return wait > 0 ? wait : DEFAULT_RATE_LIMIT_MS;
 }
 
 /**
@@ -500,9 +516,8 @@ export function parseRetryDelayMs(text, now = Date.now()) {
   if (relative > 0) return relative;
   let clock = text.match(CLOCK_RESET);
   if (clock) {
-    let at = Date.parse(`${clock[1] ? `${clock[1]}, ${clock[2]}` : new Date(now).toDateString()} ${clock[3]}`);
-    if (!clock[1] && at <= now) at += 24 * 60 * 60_000;
-    if (at > now) return at - now;
+    let wait = clockWaitMs(clock, now);
+    if (wait > 0) return wait;
   }
   let reset = text.match(/reset(?:s|_at|s_at)?[^0-9]{0,12}(\d{10,13})\b/i);
   if (!reset) return null;
@@ -512,15 +527,17 @@ export function parseRetryDelayMs(text, now = Date.now()) {
 }
 
 /**
- * The limit a provider names in its own error events; tool output and answers are never read here.
+ * The limit named by the provider's error event that ended the run. An error the run went on after, tool
+ * output and answers are never read here.
  *
  * @param {object[]} events the run's stream events
  * @returns {{until: number|null}|undefined}
  */
 export function reportedLimit(events) {
-  let text = events
-    .filter(event => event.type === 'error' || event.type === 'turn.failed')
-    .flatMap(({ message, error }) => [message, error?.message ?? error, error?.data && JSON.stringify(error.data)])
+  let last = events.findLast(event => event.type !== 'result' && event.role !== 'meta');
+  if (last?.type !== 'error' && last?.type !== 'turn.failed') return undefined;
+  let { message, error } = last;
+  let text = [message, error?.message ?? error, error?.data && JSON.stringify(error.data)]
     .filter(part => typeof part === 'string')
     .join('\n');
   if (!isRateLimitDiagnostic(text)) return undefined;

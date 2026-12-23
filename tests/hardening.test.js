@@ -89,12 +89,31 @@ describe('provider waits of a failed run', () => {
       ["retryDelay: '42s'", 42_000],
       ['Resets in 2h43m43s.', 9_823_000],
       ['Try again in 3 days 4 hours.', 76 * 3_600_000],
-      ['try again at 2:44 PM.', 134 * 60_000, noon],
-      ['try again at 9:05 AM', (20 * 60 + 35) * 60_000, noon],
-      ['try again at Dec 19th, 2026 12:30 PM.', 48 * 3_600_000, noon],
+      ['try again at 2:44 PM.', 134 * 60_000 + 65_000, noon],
+      ['try again at 9:05 AM', (20 * 60 + 35) * 60_000 + 65_000, noon],
+      ['try again at Dec 19th, 2026 12:30 PM.', 48 * 3_600_000 + 65_000, noon],
+      ['try again at Dec 17th, 2026 12:30 PM.', 60_000, noon + 5000],
+      ['try again at 12:30 PM', 60_000, noon + 5000],
+      ['try again at 12:30 PM', 60_000, noon + 40 * 60_000],
+      ['try again at 11:58 PM', 60_000, new Date(2026, 11, 17, 0, 1).getTime()],
+      ['try again at 12:05 AM', 15 * 60_000 + 65_000, new Date(2026, 11, 17, 23, 50).getTime()],
       ['try again in 500ms', null],
       ['no hint', null],
     ]) assert.equal(parseRetryDelayMs(text, now ?? noon), expected, text);
+  });
+
+  it('reads a clock hint across a clock change', t => {
+    let zone = process.env.TZ;
+    t.after(() => {
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+    });
+    process.env.TZ = 'Europe/Berlin';
+    let wait = (text, now) => parseRetryDelayMs(`try again at ${text}`, Date.parse(now));
+    assert.equal(wait('3:10 AM', '2026-03-29T00:50:00Z'), 20 * 60_000 + 65_000, 'an hour is skipped');
+    assert.equal(wait('9:00 AM', '2026-03-28T20:00:00Z'), 11 * 3_600_000 + 65_000, 'a short night');
+    assert.equal(wait('9:00 AM', '2026-10-24T19:00:00Z'), 13 * 3_600_000 + 65_000, 'a long night');
+    assert.equal(wait('2:40 AM', '2026-10-25T01:20:00Z'), 60_000, 'the second 2:20 of the night');
   });
 
   it('holds a provider back for minutes only when free text names a long wait', () => {
@@ -139,6 +158,22 @@ describe('provider waits of a failed run', () => {
     assert.deepEqual(reportedLimit([{ type: 'error', message: "You've hit your usage limit." }]), { until: null });
     assert.equal(reportedLimit([{ type: 'item.completed', item: { aggregated_output: 'HTTP 429 Retry-After: 7200' } }]), undefined);
     assert.equal(reportedLimit([{ type: 'error', message: 'stream disconnected' }]), undefined);
+  });
+
+  it('takes no reset from an error the run recovered from', () => {
+    let recovered = { type: 'error', message: 'Reconnecting... 1/5 (HTTP 429 Too Many Requests, Retry-After: 300000)' };
+    assert.equal(reportedLimit([recovered, { type: 'turn.failed', error: { message: 'context window exceeded' } }]), undefined);
+    assert.equal(reportedLimit([recovered, { type: 'item.completed', item: { type: 'agent_message', text: 'ok' } }]), undefined);
+    assert.ok(reportedLimit([recovered, { type: 'result' }]).until > Date.now());
+  });
+
+  it('replaces a record with damaged limits', () => {
+    fs.writeFileSync(process.env.AGENT_POOL_AVAILABILITY_FILE, JSON.stringify({ codex: { limits: { until: 1 } }, claude: { limits: [null] } }));
+    for (let provider of ['codex', 'claude']) {
+      assert.equal(availabilityRefusal(provider), null);
+      recordRateLimitFromResult({ exitCode: 1, errors: ['HTTP 429'] }, provider);
+      assert.equal(availabilityRefusal(provider).reason, 'cooldown');
+    }
   });
 
   it('takes an impossible reset for an unknown one', () => {

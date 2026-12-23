@@ -26,7 +26,7 @@ export function createAntigravityStreamNormalizer() {
 function normalizeResult(result) {
   let events = [];
   if (result.status === 'ERROR' || result.error) {
-    events.push({ type: 'error', message: result.error || JSON.stringify(result) });
+    events.push({ type: 'error', message: result.error || JSON.stringify(result), final: true });
   }
   events.push({
     type: 'result',

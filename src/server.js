@@ -1126,6 +1126,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       : { effort: profile.reasoningEffort, lowered: null };
     const routing = {
       ...profile.routing,
+      ...(profile.provider !== primaryRoute.provider ? { fallback: true } : {}),
       // The effort the route asks for and where it came from (a task override, the role's profile in the
       // resource group, or the group); the effort the runner really used is recorded with the result.
       ...(profile.reasoningEffort ? {
@@ -1413,6 +1414,13 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     taskOpts.taskSecret = null;
   }
 
+  const preflightOf = (profile, index) => preflightAttempt({
+    route: profile.routing,
+    approvalMode: resolvedMode,
+    authorization: args.model_authorization ?? null,
+    source: index === 0 ? 'delegate_task' : `delegate_task fallback profile ${index + 1}`,
+  });
+
   async function runWithProfileFallback() {
     let lastResult = null;
     for (let index = 0; index < routedProfiles.length; index++) {
@@ -1420,12 +1428,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       let requirementError = providerRequirementError(profile.provider);
       // The route and the provider's login and quota again right before this attempt starts: a policy
       // edit or a new availability report since the task was accepted applies to it.
-      let preflight = preflightAttempt({
-        route: profile.routing,
-        approvalMode: resolvedMode,
-        authorization: args.model_authorization ?? null,
-        source: index === 0 ? 'delegate_task' : `delegate_task fallback profile ${index + 1}`,
-      });
+      let preflight = preflightOf(profile, index);
       let result;
 
       if (requirementError) {
@@ -1532,6 +1535,9 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       taskId,
     });
   }
+  // The answer names the profile that starts, which is a later one while the provider of the first is limited.
+  const starting = attemptOf(routedProfiles.find((profile, index) =>
+    !providerRequirementError(profile.provider) && preflightOf(profile, index).ok) ?? primaryRoute).record;
   startWhenAdmitted(taskId, admission, () => admitAgent(admissionRequest), { admissionId: ledgerAdmissionId })
     .then(async (started) => {
       removeWaiterSpec(ledgerAdmissionId);
@@ -1558,11 +1564,11 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     ? buildAvailableGroupsSummary(cwd, { excludeName: resourceGroupName, requestedCount: 1 })
     : '';
   const waitInfo = admission.admitted ? '' : `\n\nWaiting for capacity, starts automatically: ${admission.message}${groupAlternatives}`;
-  const readDirsApplied = provider === READ_DIRS_PROVIDER;
+  const readDirsApplied = starting.provider === READ_DIRS_PROVIDER;
   const readDirsInfo = readDirs.dirs.length && !readDirsApplied
-    ? `\n- **Read directories**: ignored, ${provider} cannot limit a directory to reading`
+    ? `\n- **Read directories**: ignored, ${starting.provider} cannot limit a directory to reading`
     : '';
-  const routeInfo = `\n- **Model**: ${provider}/${taskOpts.model ?? 'none'} (${primaryRoute.routing.source}: ${primaryRoute.routing.reason})`;
+  const routeInfo = `\n- **Model**: ${starting.provider}/${starting.model ?? 'none'} (${starting.routing.source}: ${starting.routing.reason})`;
 
   return {
     content: [{
@@ -1572,7 +1578,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     structuredContent: {
       taskId,
       routing: {
-        ...primaryAttempt.record.routing,
+        ...starting.routing,
         skippedProfiles: routed.skipped,
       },
       ...(readDirs.dirs.length ? {

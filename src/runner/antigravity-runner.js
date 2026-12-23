@@ -245,7 +245,8 @@ function buildRunResult({
     toolResults: extractToolResults(events),
     errors,
     exitCode: code,
-    providerLimit: reportedLimit(events),
+    // A bare JSON line of the output can look like an error event: only the CLI's own result counts.
+    providerLimit: reportedLimit(events.filter(e => e.final)),
     totalEvents: events.length,
     softTimeout: Boolean(softTimeout),
     ...(timeoutSeconds ? { timeoutSeconds } : {}),

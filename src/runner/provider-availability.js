@@ -147,9 +147,9 @@ export function claudeRunObservation(events = []) {
  */
 function limitsOf(record, now) {
   let { status, resetsAt, rateLimitType } = record?.rateLimit ?? {};
-  let limits = record?.limits
-    ?? (status === 'rejected' && resetsAt ? [{ type: rateLimitType ?? null, until: resetsAt * 1000 }] : []);
-  return limits.filter(limit => limit.until < now + LONGEST_WAIT_MS);
+  let limits = Array.isArray(record?.limits) ? record.limits
+    : (status === 'rejected' && resetsAt ? [{ type: rateLimitType ?? null, until: resetsAt * 1000 }] : []);
+  return limits.filter(limit => limit?.until < now + LONGEST_WAIT_MS);
 }
 
 /**

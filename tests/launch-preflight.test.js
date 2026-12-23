@@ -403,6 +403,9 @@ describe('launch preflight, login and quota, and observed models', () => {
       let execute = await delegate({ stage: 'execute', resource_group: 'claude-then-kimi' });
       assert.equal(results.getTask(execute.structuredContent.taskId).status, 'done');
       assert.deepEqual(runs(), ['kimi'], 'a run without a guard requirement still falls back');
+      let { provider, model, fallback } = execute.structuredContent.routing;
+      assert.deepEqual({ provider, model, fallback }, { provider: 'kimi', model: 'kimi-code/k3', fallback: true }, 'the answer names what started');
+      assert.match(execute.content[0].text, /\*\*Model\*\*: kimi\/kimi-code\/k3/);
     });
 
     it('builds the guard, models, billing and record from the profile that starts', async () => {
@@ -469,7 +472,7 @@ describe('launch preflight, login and quota, and observed models', () => {
   });
 
   it('returns the live task on a board retry without launching twice or disclosing it to another project', async () => {
-    script([init(), assistant(HAIKU), result([HAIKU])]);
+    script([init(), assistant(HAIKU), result([HAIKU])], { holdMs: 1500 }); // the slot is held only while the run lives
     let before = launches().length;
     let args = { cwd: PROJECT, prompt: 'p', context_mode: 'off', admission_id: 'same-slot', route: portalRoute() };
     let [first, retry] = await Promise.all([callTool('delegate_task', args), callTool('delegate_task', args)]);
