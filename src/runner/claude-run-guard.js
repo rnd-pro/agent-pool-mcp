@@ -394,20 +394,50 @@ export function decideToolUse(event, guard, {
   readRoot = () => readProjectsRoot(),
   searchCwd = event?.cwd ?? null,
 } = {}) {
+  return decidePolicy(event, guard, {
+    admit,
+    readProtected,
+  }) ?? decideBroadSearch(event, searchCwd, readRoot);
+}
+
+/**
+ * A broad search (broad-search-guard.js). It is judged last and an error in it is no opinion, so it never takes the
+ * place of the run's own rules.
+ *
+ * @param {{tool_name?: string, tool_input?: any}} event
+ * @param {string|null} cwd
+ * @param {() => string|null} readRoot
+ * @returns {string|null}
+ */
+function decideBroadSearch(event, cwd, readRoot) {
+  let tool = String(event?.tool_name ?? '');
+  let input = event?.tool_input;
+  if (!SHELL_TOOLS.includes(tool) && !SEARCH_TOOLS.includes(tool)) return null;
+  try {
+    let refusal = broadSearchRefusal({
+      cwd,
+      ...(SEARCH_TOOLS.includes(tool) ? { starts: searchToolStarts(tool, input) } : { command: input?.command }),
+    }, readRoot);
+    return refusal ? `${RUN_GUARD_MARK} ${refusal}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The routing policy, access, process and stage rules of a run.
+ *
+ * @param {{tool_name?: string, tool_input?: any, cwd?: string}} event
+ * @param {RunGuard} guard
+ * @param {{admit: () => ReturnType<typeof evaluateHostAdmission>, readProtected: () => ReturnType<typeof readProtectedProcesses>}} options
+ * @returns {string|null}
+ */
+function decidePolicy(event, guard, { admit, readProtected }) {
   let tool = String(event?.tool_name ?? '');
   let accessRefusal = decideAccess(tool, event?.tool_input, guard);
   if (accessRefusal) return accessRefusal;
   if (SHELL_TOOLS.includes(tool)) {
     let refusal = processStopRefusal(event?.tool_input?.command, readProtected);
-    if (refusal) return `${RUN_GUARD_MARK} ${refusal}`;
-  }
-  if (SHELL_TOOLS.includes(tool) || SEARCH_TOOLS.includes(tool)) {
-    let refusal = broadSearchRefusal({
-      cwd: searchCwd,
-      ...(SEARCH_TOOLS.includes(tool)
-        ? { starts: searchToolStarts(tool, event?.tool_input) }
-        : { command: event?.tool_input?.command }),
-    }, readRoot);
     if (refusal) return `${RUN_GUARD_MARK} ${refusal}`;
   }
   if (guard.stage !== 'orchestrate' && tool.startsWith('mcp__')) {

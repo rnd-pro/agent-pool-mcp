@@ -3,7 +3,8 @@
  *
  * Unlike shell-parts.js, which gives up on anything it cannot prove harmless, this reader follows substitutions,
  * subshells, redirections and heredocs, so text inside quotes or a heredoc is never taken for a command. A value
- * only the shell knows (a substitution, an unset variable) becomes UNKNOWN inside its word.
+ * only the shell knows (a substitution, an unset variable) becomes UNKNOWN inside its word. A text that nests too
+ * deeply or takes too much work throws ShellLimitError.
  *
  * @module agent-pool/runner/shell-commands
  */
@@ -20,14 +21,19 @@ const RUNNERS = new Set(['sudo', 'env', 'nohup', 'exec', 'command', 'builtin', '
 const RUNNER_VALUE_OPTION = /^-[ugsIdECktwa]$/;
 const ASSIGNMENT = /^(\w+)=([^]*)$/;
 const BLANK = /[ \t\r]/;
-const MAX_DEPTH = 8;
+const MAX_DEPTH = 50;
+// Characters read plus COMMAND_WORK for each command and nested part.
+const MAX_WORK = 500_000;
+const COMMAND_WORK = 100;
+
+export class ShellLimitError extends Error {}
 
 /**
  * @typedef {object} ShellCommand
  * @property {string} name the program's base name
  * @property {string[]} args
  * @property {string|null} cwd null when a `cd` before it went to an unknown place
- * @property {boolean} piped its input is the output of the command before it
+ * @property {boolean} piped its input comes from a pipe, a file or `xargs`
  *
  * @typedef {object} Scope
  * @property {string|null} cwd
@@ -38,9 +44,13 @@ const MAX_DEPTH = 8;
  * @param {string} text
  * @param {{ cwd: string|null, home: string, vars?: Record<string, string> }} options
  * @returns {ShellCommand[]}
+ * @throws {ShellLimitError}
  */
 export function shellCommands(text, { cwd, home, vars = {} }) {
-  let reader = new Reader(String(text ?? ''), home, []);
+  let reader = new Reader(String(text ?? ''), home, [], {
+    depth: 0,
+    left: MAX_WORK,
+  });
   reader.read({
     cwd,
     vars: {
@@ -62,12 +72,24 @@ export function resolveWord(word, cwd) {
 }
 
 class Reader {
-  constructor(text, home, commands, depth = 0) {
+  constructor(text, home, commands, work) {
     this.text = text;
     this.home = home;
     this.commands = commands;
-    this.depth = depth;
+    this.work = work;
     this.index = 0;
+  }
+
+  spend(amount) {
+    this.work.left -= amount;
+    if (this.work.left < 0) throw new ShellLimitError('The command is too long to read.');
+  }
+
+  deeper(read) {
+    this.spend(COMMAND_WORK);
+    if (++this.work.depth > MAX_DEPTH) throw new ShellLimitError('The command nests too deeply.');
+    read();
+    this.work.depth--;
   }
 
   /**
@@ -79,24 +101,26 @@ class Reader {
     let { text } = this;
     let words = [];
     let word = null;
-    let skipTarget = false;
+    let redirect = '';
     let piped = false;
     let heredocs = [];
     let append = value => { word = (word ?? '') + value; };
     let endWord = () => {
       if (word === null) return;
-      if (skipTarget) skipTarget = false;
-      else words.push(word);
+      if (!redirect) words.push(word);
+      else if (redirect.startsWith('<') && word !== '/dev/null') piped = true;
+      redirect = '';
       word = null;
     };
     let endCommand = (nextPiped = false) => {
       endWord();
-      skipTarget = false;
+      redirect = '';
       if (words.length) this.run(words, scope, piped);
       words = [];
       piped = nextPiped;
     };
     while (this.index < text.length) {
+      this.spend(1);
       let char = text[this.index];
       let next = text[this.index + 1];
       if (char === closer) {
@@ -132,11 +156,12 @@ class Reader {
         let [operator] = /^(<<<|<<-?|&>>?|[<>][<>&|]?)/.exec(text.slice(this.index, this.index + 3));
         this.index += operator.length;
         if (operator === '<<' || operator === '<<-') {
-          let [match, delimiter] = /^[ \t]*['"\\]?([\w.-]+)['"]?/.exec(text.slice(this.index)) ?? ['', ''];
+          let [match, delimiter] = /^[ \t]*['"\\]?([\w.-]+)['"]?/.exec(text.slice(this.index, this.index + 200)) ?? ['', ''];
           this.index += match.length;
+          piped = true;
           if (delimiter) heredocs.push({ delimiter, tabs: operator === '<<-', shell: SHELLS.has(path.basename(words[0] ?? '')) });
         } else {
-          skipTarget = true;
+          redirect = operator;
         }
       } else if (char === '\n') {
         endCommand();
@@ -161,10 +186,10 @@ class Reader {
 
   /** A subshell or substitution: its `cd` and variables end with it. */
   nested(scope, closer = ')') {
-    this.read({
+    this.deeper(() => this.read({
       cwd: scope.cwd,
       vars: { ...scope.vars },
-    }, closer);
+    }, closer));
   }
 
   quotedUntil(quote, start) {
@@ -178,6 +203,7 @@ class Reader {
     let value = '';
     this.index++;
     while (this.index < this.text.length && this.text[this.index] !== '"') {
+      this.spend(1);
       let char = this.text[this.index];
       if (char === '\\') {
         value += this.text[this.index + 1] ?? '';
@@ -210,8 +236,10 @@ class Reader {
     if (named) {
       this.index += named[0].length;
       let name = named[1] ?? named[2];
-      if (name === 'PWD') return scope.cwd ?? UNKNOWN;
-      return Object.hasOwn(scope.vars, name) ? scope.vars[name] : UNKNOWN;
+      let known = name === 'PWD' ? scope.cwd : Object.hasOwn(scope.vars, name) && scope.vars[name];
+      let value = typeof known === 'string' ? known : UNKNOWN;
+      this.spend(value.length);
+      return value;
     }
     if (rest.startsWith('${')) {
       this.quotedUntil('}', this.index);
@@ -230,20 +258,26 @@ class Reader {
   }
 
   heredoc({ delimiter, tabs, shell }, scope) {
-    let lines = this.text.slice(this.index).split('\n');
-    let end = lines.findIndex(line => (tabs ? line.replace(/^\t+/, '') : line) === delimiter);
-    let body = lines.slice(0, end === -1 ? lines.length : end).join('\n');
-    this.index += end === -1 ? body.length : lines.slice(0, end + 1).join('\n').length;
+    let start = this.index;
+    let end = start;
+    while (end < this.text.length) {
+      let newline = this.text.indexOf('\n', end);
+      this.index = newline === -1 ? this.text.length : newline;
+      this.spend(this.index - end + 1);
+      let line = this.text.slice(end, this.index);
+      if ((tabs ? line.replace(/^\t+/, '') : line) === delimiter) break;
+      end = ++this.index;
+    }
+    let body = this.text.slice(start, end);
     if (shell) this.script(body, scope);
   }
 
   /** Text another shell runs. */
   script(text, scope) {
-    if (this.depth >= MAX_DEPTH) return;
-    new Reader(text, this.home, this.commands, this.depth + 1).read({
+    this.deeper(() => new Reader(text, this.home, this.commands, this.work).read({
       cwd: scope.cwd,
       vars: { ...scope.vars },
-    });
+    }));
   }
 
   /**
@@ -252,6 +286,7 @@ class Reader {
    * @param {boolean} piped
    */
   run(words, scope, piped) {
+    this.spend(COMMAND_WORK + words.length + (scope.cwd?.length ?? 0));
     let rest = [...words];
     while (rest.length) {
       let assignment = ASSIGNMENT.exec(rest[0]);
@@ -267,14 +302,14 @@ class Reader {
     } else if (RUNNERS.has(name)) {
       if (name === 'command' && /^-[vV]/.test(args[0] ?? '')) return;
       let start = runnerTarget(args);
-      if (start !== -1) this.run(args.slice(start), { cwd: scope.cwd, vars: { ...scope.vars } }, piped || name === 'xargs');
+      if (start !== -1) this.deeper(() => this.run(args.slice(start), { cwd: scope.cwd, vars: { ...scope.vars } }, piped || name === 'xargs'));
     } else if (name === 'eval') {
       this.script(args.join(' '), scope);
     } else if (SHELLS.has(name)) {
       let flag = args.findIndex(word => /^-\w*c$/.test(word));
       if (flag !== -1) this.script(args[flag + 1] ?? '', scope);
     } else if (args.includes('op') && args[args.indexOf('op') + 1] === 'run' && args.includes('--')) {
-      this.run(args.slice(args.indexOf('--') + 1), scope, false);
+      this.deeper(() => this.run(args.slice(args.indexOf('--') + 1), scope, false));
     } else if (name === 'cd' || name === 'pushd') {
       let target = args.find(word => word === '-' || !word.startsWith('-')) ?? this.home;
       scope.cwd = target === '-' ? null : resolveWord(target, scope.cwd);

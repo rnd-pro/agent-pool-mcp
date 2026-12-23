@@ -9,6 +9,7 @@ import { antigravityRunControls } from '../src/runner/antigravity-run-guard.js';
 import { broadSearchPatterns, broadSearchRefusal, searchToolStarts } from '../src/runner/broad-search-guard.js';
 import { claudeRunControls, claudeRunGuard } from '../src/runner/claude-run-guard.js';
 import { codexRunControls } from '../src/runner/codex-run-guard.js';
+import { openCodePermissionsForRun } from '../src/runner/opencode-runner.js';
 import { readProjectsRoot } from '../src/runtime/paths.js';
 
 const HOME = '/Users/dev';
@@ -35,8 +36,7 @@ const REFUSED = [
   'find /System/Volumes/Data/Users/dev -name x',
   'find /* -name x',
   'find ~/* -name x',
-  'find /Users/d* -name x',
-  'find /{Users,opt} -name x',
+  'find /Users/* -name x',
   'cd / && find . -name x',
   'cd ~; rg token',
   'cd && ls -R',
@@ -48,6 +48,7 @@ const REFUSED = [
   'rg token /',
   'rg -g "*.js" -n token ~',
   'rg --files /Users/dev',
+  'cd ~ && rg x < /dev/null',
   'rg -e token /Volumes',
   'grep -r token /',
   'grep -rnE "a|b" ~',
@@ -106,6 +107,13 @@ const ALLOWED = [
   'rg "/Users/dev" .',
   'rg -e / src',
   'rg --max-depth 1 token ~',
+  'rg --hyperlink-format none "/Users" src',
+  'rg --hostname-bin x "/Users" src',
+  'ls --recursive=no ~',
+  'cd ~ && fd --version',
+  'cd ~ && du --version',
+  'cd ~ && rg x < file',
+  'cd ~ && xargs -a list rg x',
   'cd ~ && cat .zshrc | rg PATH',
   'grep token /etc/hosts',
   'grep -n / README.md',
@@ -171,10 +179,37 @@ describe('broad searches in shell commands', () => {
     });
   });
 
+  it('refuses the home folder of the account when HOME is another folder', () => {
+    let account = os.userInfo().homedir;
+    assert.notEqual(account, HOME);
+    assert.match(refusal(`find ${account} -name x`) ?? 'allowed', /would search/);
+  });
+
+  it('gives no opinion on a command past its limits, in little time', () => {
+    for (let [name, command] of [
+      ['nesting', `find / ${'('.repeat(3_000)}`],
+      ['prefixes', `${'sudo '.repeat(3_000)}find /`],
+      ['heredocs', `${'cat <<E\nx\nE\n'.repeat(20_000)}find /`],
+      ['open heredocs', `${'cat <<E\n'.repeat(20_000)}find /`],
+      ['folders', `${'cd a; '.repeat(20_000)}find /`],
+      ['growing variable', `A=aaaaaaaa; ${'A=$A$A; '.repeat(60)}find /`],
+      ['starts', `find ${'/a '.repeat(20_000)}/`],
+    ]) {
+      let started = performance.now();
+      let answer = refusal(command);
+      assert.ok(performance.now() - started < 2_000, `${name} took too long`);
+      assert.equal(answer, null, name);
+    }
+    let braces = performance.now();
+    assert.equal(refusal(`find ${'{a,b}'.repeat(20)}`), null);
+    assert.ok(performance.now() - braces < 2_000);
+  });
+
   it('covers the plain forms for a runner with command patterns', () => {
     let patterns = broadSearchPatterns(HOME);
     assert.ok(patterns.includes('find / *') && patterns.includes(`rg * ${HOME}`));
     assert.ok(!patterns.some(pattern => pattern.includes('Projects')));
+    assert.equal(openCodePermissionsForRun({ stage: 'execute' }).bash['find / *'], 'deny');
   });
 });
 
@@ -286,6 +321,27 @@ describe('the installed hooks', () => {
       }
       assert.equal(call('Bash', { command: `find ${root} -name x` }), null);
       assert.equal(call('Grep', { pattern: 'x' }), null);
+    }
+  });
+
+  it('leaves the other rules in force when a search cannot be judged', () => {
+    let nested = `find ${'('.repeat(3_000)}`;
+    let call = (guard, tool_name, tool_input) => {
+      let { env: controlsEnv, args } = claudeRunControls(guard);
+      let [entry] = JSON.parse(args[args.indexOf('--settings') + 1]).hooks.PreToolUse;
+      return hook(entry.hooks[0].command, controlsEnv, {
+        tool_name,
+        tool_input,
+        cwd: root,
+      })?.hookSpecificOutput.permissionDecisionReason ?? null;
+    };
+    let worker = claudeRunGuard({ stage: 'execute' });
+    let reader = claudeRunGuard({ stage: 'review', readOnly: true });
+    assert.match(call(worker, 'Bash', { command: `git push; : ${nested}` }), /Git history writes/);
+    assert.match(call(reader, 'Bash', { command: `touch x; : ${nested}` }), /read-only/);
+    assert.equal(call(worker, 'Bash', { command: `: ${nested}` }), null);
+    for (let tool of ['Grep', 'Glob']) {
+      assert.equal(call(worker, tool, { pattern: 'x', path: { not: 'a path' } }), null);
     }
   });
 

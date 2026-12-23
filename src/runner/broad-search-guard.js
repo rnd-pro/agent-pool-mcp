@@ -5,7 +5,8 @@
  * Portal's settings instead. A start below those folders is not judged here.
  *
  * It reads only the command text: a script or interpreter that walks the disk by itself, a start read from a file or
- * built at run time, and a program not named here pass unseen. This is a guard rail, not a sandbox.
+ * built at run time, a program not named here, and a command past the limits (nesting, length, number of starts) pass
+ * unseen. This is a guard rail, not a sandbox.
  *
  * @module agent-pool/runner/broad-search-guard
  */
@@ -13,11 +14,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { resolveWord, shellCommands } from './shell-commands.js';
+import { ShellLimitError, resolveWord, shellCommands } from './shell-commands.js';
 
 const SYSTEM_STARTS = ['/', '/Users', '/home', '/System', '/System/Volumes', '/Library', '/Volumes', '/private'];
 // The same disk under a second name.
 const DATA_VOLUME = '/System/Volumes/Data';
+const MAX_STARTS = 200;
 const SEARCH_WORDS = /\b(g?find|bfs|fd|fdfind|rg|[efgz]?grep|ls|du|tree|mdfind)\b/;
 
 /**
@@ -34,6 +36,7 @@ const VALUE_OPTIONS = {
       'regexp', 'file', 'glob', 'iglob', 'threads', 'max-count', 'replace', 'type', 'type-add', 'type-clear', 'sort',
       'sortr', 'colors', 'color', 'engine', 'pre', 'pre-glob', 'max-filesize', 'ignore-file', 'path-separator',
       'context-separator', 'field-match-separator', 'field-context-separator', 'dfa-size-limit', 'regex-size-limit',
+      'hyperlink-format', 'hostname-bin',
     ],
   },
   grep: {
@@ -154,7 +157,7 @@ function grepStarts(args) {
 
 function listingStarts(name, args) {
   let { operands, options } = readArguments(args, VALUE_OPTIONS[name]);
-  if (name === 'ls' && !options.has('R') && !options.has('recursive')) return [];
+  if (name === 'ls' && !options.has('R') && !options.get('recursive')?.includes('')) return [];
   if (name === 'tree' && listsOnly(options, ['L'])) return [];
   return operands.length ? operands : ['.'];
 }
@@ -170,19 +173,13 @@ function mdfindStarts(args) {
  * @returns {string[]} the folders a recursive search starts at; none when the command is not one
  */
 function searchStarts({ name, args, piped }) {
+  if (args.length === 1 && /^(--version|--help|-V)$/.test(args[0])) return [];
   if (['find', 'gfind', 'bfs'].includes(name)) return findStarts(args);
   if (name === 'fd' || name === 'fdfind') return fdStarts(args);
   if (name === 'rg') return rgStarts(args, piped);
   if (/^[efgz]?grep$/.test(name)) return grepStarts(args);
   if (name === 'mdfind') return mdfindStarts(args);
   return ['ls', 'du', 'tree'].includes(name) ? listingStarts(name, args) : [];
-}
-
-/** @returns {string[]} the alternatives of `/{a,b}` */
-function expandBraces(word) {
-  let list = /\{([^{}]*,[^{}]*)\}/.exec(word);
-  if (!list) return [word];
-  return list[1].split(',').flatMap(item => expandBraces(word.slice(0, list.index) + item + word.slice(list.index + list[0].length)));
 }
 
 function comparable(folder) {
@@ -203,19 +200,15 @@ function realPath(folder) {
 }
 
 /**
- * @param {string} start an absolute path; a pattern in its last part stands for what the shell makes of it
+ * @param {string} start an absolute path; a `*` at its end stands for everything in the folder
  * @param {string} home
  * @returns {string|null} the broad folder the search would walk
  */
 function broadFolder(start, home) {
-  let broad = [...SYSTEM_STARTS, home, os.userInfo().homedir];
   let folder = start;
   while (/^\*+$/.test(path.basename(folder))) folder = path.dirname(folder);
-  let pattern = /[*?[]/.test(path.basename(folder))
-    ? new RegExp(`^${comparable(folder).replace(/\[[^\]]*\]/g, '?').replace(/[.+^${}()|\\[\]]/g, '\\$&').replace(/\*+/g, '[^/]*').replace(/\?/g, '[^/]')}$`)
-    : null;
   let named = [folder, realPath(folder)].map(comparable);
-  return broad.find(item => (pattern ? pattern.test(comparable(item)) : named.includes(comparable(item)))) ?? null;
+  return [...SYSTEM_STARTS, home, os.userInfo().homedir].find(item => named.includes(comparable(item))) ?? null;
 }
 
 /**
@@ -236,17 +229,25 @@ export function broadSearchRefusal({ command, starts, cwd = null }, readRoot, ho
   } else {
     if (!SEARCH_WORDS.test(String(command ?? ''))) return null;
     let user = path.basename(home);
-    searches = shellCommands(command, {
-      cwd,
-      home,
-      vars: {
-        USER: user,
-        LOGNAME: user,
-      },
-    }).map(item => ({ label: `\`${item.name}\``, cwd: item.cwd, starts: searchStarts(item) }));
+    let commands;
+    try {
+      commands = shellCommands(command, {
+        cwd,
+        home,
+        vars: {
+          USER: user,
+          LOGNAME: user,
+        },
+      });
+    } catch (error) {
+      if (error instanceof ShellLimitError) return null;
+      throw error;
+    }
+    searches = commands.map(item => ({ label: `\`${item.name}\``, cwd: item.cwd, starts: searchStarts(item) }));
+    if (searches.reduce((total, search) => total + search.starts.length, 0) > MAX_STARTS) return null;
   }
   for (let search of searches) {
-    for (let start of search.starts.flatMap(expandBraces)) {
+    for (let start of search.starts) {
       let resolved = resolveWord(start.replace(/^~(?=\/|$)/, home), search.cwd);
       let broad = resolved && broadFolder(resolved, home);
       if (!broad) continue;
