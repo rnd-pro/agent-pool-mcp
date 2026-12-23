@@ -725,6 +725,55 @@ describe('orchestrate-only stages', () => {
   });
 });
 
+describe('shell tools of guarded runs', () => {
+  let decide = (guard, tool_name, command) => decideToolUse({
+    tool_name,
+    tool_input: {
+      command,
+    },
+  }, guard, {
+    admit: admitted,
+  });
+  let runs = [
+    {
+      name: 'orchestrate',
+      guard: claudeRunGuard({
+        stage: 'orchestrate',
+      }, policy),
+      refusal: /Only read-only shell commands run here/,
+    },
+    {
+      name: 'read-only',
+      guard: claudeRunGuard({
+        stage: 'execute',
+        readOnly: true,
+      }, policy),
+      refusal: /Only reads and checks/,
+    },
+  ];
+
+  for (let { name, guard, refusal } of runs) {
+    it(`judges Monitor commands like Bash commands on ${name} runs`, () => {
+      for (let tool of ['Bash', 'Monitor']) {
+        for (let command of ['touch /work/card/a', 'echo x > /work/card/a', 'tail -f app.log | tee copy.log', undefined]) {
+          assert.match(decide(guard, tool, command) ?? '', refusal, `${tool}: ${command}`);
+        }
+        for (let command of ['ls /work/card', 'tail -f app.log | grep ERROR']) {
+          assert.equal(decide(guard, tool, command), null, `${tool}: ${command}`);
+        }
+      }
+    });
+  }
+
+  it('keeps the shell of an audit open for both tools', () => {
+    let audit = claudeRunGuard({
+      stage: 'audit',
+      readOnly: true,
+    }, policy);
+    for (let tool of ['Bash', 'Monitor']) assert.equal(decide(audit, tool, 'npm run build > /tmp/build.log 2>&1'), null, tool);
+  });
+});
+
 describe('run guard hook process', () => {
   let tmp;
   before(() => {

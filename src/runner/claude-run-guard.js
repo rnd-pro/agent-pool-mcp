@@ -401,7 +401,7 @@ export function decideToolUse(event, guard, {
   let orchestrateOnly = `${RUN_GUARD_MARK} The ${guard.stage} stage plans and delegates; it does not execute.`;
   let redirect = 'Put the plan in your answer (the execute stage runs it) or create child cards with the workflow_board decompose action.';
   if (EDIT_TOOLS.includes(tool)) return `${orchestrateOnly} ${tool} is refused. ${redirect}`;
-  if (tool === 'Bash' && !isReadOnlyCommand(event?.tool_input?.command)) {
+  if (SHELL_TOOLS.includes(tool) && !isReadOnlyCommand(event?.tool_input?.command)) {
     return `${orchestrateOnly} Only read-only shell commands run here. ${redirect}`;
   }
   if (tool.startsWith('mcp__') && !isReadOnlyMcpCall(tool, event?.tool_input)
@@ -456,7 +456,7 @@ function decideReadOnly(tool, input, guard, cwd) {
   if (tool.startsWith('mcp__') && !isReadOnlyMcpCall(tool, input)) {
     return `${readOnly} Only reading MCP tools run here; report what should be written in your answer.`;
   }
-  if (tool === 'Bash' && !audit && !isReadOnlyCheckCommand(input?.command)) {
+  if (SHELL_TOOLS.includes(tool) && !audit && !isReadOnlyCheckCommand(input?.command)) {
     return `${readOnly} Only reads and checks (tests, lint, type checks, git log and diff, Project Graph reads) run here, without redirections; report the change you would make in your answer.`;
   }
   return null;
