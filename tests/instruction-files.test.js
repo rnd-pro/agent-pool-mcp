@@ -113,6 +113,33 @@ describe('instruction files of a run', () => {
     assert.equal(excluded(base, registered)('AGENTS.md'), true, 'the projects root holds the projects and is none');
   });
 
+  it('never takes the projects root as a repository of its own', () => {
+    let shared = path.join(base, 'shared');
+    createRepository(shared);
+    fs.mkdirSync(path.join(shared, 'plain'));
+    git(shared, 'worktree', 'add', '-q', path.join(shared, 'trees/one'));
+    let sources = {
+      projects: () => [],
+      projectsRoot: () => shared,
+    };
+    assert.equal(instructionRoot(shared, sources), null);
+    assert.equal(instructionRoot(path.join(shared, 'plain'), sources), null);
+    assert.equal(instructionRoot(path.join(shared, 'trees/one'), sources), path.join(shared, 'trees/one'));
+    assert.equal(excluded(path.join(shared, 'plain'), sources)('shared/AGENTS.md'), true);
+  });
+
+  it('names the folders as they are on disk, whatever spelling the run was given', (context) => {
+    let parent = path.join(base, 'Caf\u00e9');
+    createRepository(path.join(parent, 'shop'));
+    let spellings = [
+      path.join(base, 'cAF\u00c9', 'SHOP'),
+      path.join(base, 'Cafe\u0301', 'shop'),
+    ].filter(dir => fs.existsSync(dir));
+    if (!spellings.length) return context.skip('this file system tells the spellings apart');
+    let onDisk = instructionExcludes(fs.realpathSync.native(path.join(parent, 'shop')), NOT_REGISTERED);
+    for (let dir of spellings) assert.deepEqual(instructionExcludes(dir, NOT_REGISTERED), onDisk);
+  });
+
   it('matches a folder whose name has pattern characters, without an escape', () => {
     let odd = path.join(base, 'a [b] (c+d) {e,f}!');
     fs.mkdirSync(odd);

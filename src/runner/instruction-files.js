@@ -17,9 +17,10 @@ import { readProjectPaths, readProjectsRoot } from '../runtime/paths.js';
 // any one character, stands for each.
 const GLOB_CHARACTERS = /[\\*?[\]{}()!+@|]/g;
 
+// The native call also gives the letter case and Unicode form on disk, which Claude Code matches its patterns against.
 function realPath(dir) {
   try {
-    return fs.realpathSync(dir);
+    return fs.realpathSync.native(dir);
   } catch {
     return path.resolve(dir);
   }
@@ -74,22 +75,24 @@ function checkoutRoot(dir) {
 
 /**
  * The highest directory whose instruction files belong to a run. In a repository it is the checkout root. Without
- * one it is the project folder registered in the Portal; the projects root is never such a project, because it
- * holds the others.
+ * one it is the project folder registered in the Portal. The projects root and the folders above it are never one,
+ * not even as a repository, because they hold the other projects.
  *
  * @param {string} cwd
  * @param {{ projects?: () => string[], projectsRoot?: () => string|null }} [sources]
  * @returns {string|null} null when no directory at or above cwd belongs to the run
  */
 export function instructionRoot(cwd, { projects = () => readProjectPaths(), projectsRoot = () => readProjectsRoot() } = {}) {
-  let dirs = withParents(realPath(cwd));
+  let configured = projectsRoot();
+  let shared = configured && realPath(configured);
+  let holdsProjects = dir => Boolean(shared) && contains(dir, shared);
+  let dirs = withParents(realPath(cwd)).filter(dir => !holdsProjects(dir));
   for (let dir of dirs) {
     let root = checkoutRoot(dir);
-    if (root) return root;
+    if (root) return holdsProjects(root) ? dir : root;
   }
-  let shared = projectsRoot();
   let known = new Set(projects().map(realPath));
-  return dirs.find(dir => known.has(dir) && !(shared && contains(dir, realPath(shared)))) ?? null;
+  return dirs.find(dir => known.has(dir)) ?? null;
 }
 
 /**
