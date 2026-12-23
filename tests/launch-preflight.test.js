@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { builtInModelRouting, mergeModelRouting } from '../src/runner/model-routing.js';
+import { createModelWatch } from '../src/runner/model-watch.js';
 import {
   availabilityRefusal,
   claudeRunObservation,
@@ -309,6 +310,29 @@ describe('launch preflight, login and quota, and observed models', () => {
     assert.equal(next.reason, 'auth_mode');
     assert.equal(next.terminal, true);
     fs.rmSync(AVAILABILITY, { force: true });
+  });
+
+  it('takes a message the CLI wrote itself for no model, and still stops an unlisted one', async () => {
+    fs.rmSync(AVAILABILITY, { force: true });
+    let resetsAt = Math.floor(Date.now() / 1000) + 3600;
+    let limitText = "You've hit your session limit";
+    let failed = { ...result([]), is_error: true, result: limitText };
+    script([init(), rateLimit({ status: 'rejected', resetsAt }), assistant('<synthetic>'), failed]);
+    let taskId = await settle(await callTool('delegate_task', { cwd: PROJECT, prompt: 'p', context_mode: 'off', route: portalRoute() }));
+    let task = results.getTask(taskId);
+    assert.equal(task.status, 'error');
+    assert.match(task.error, /session limit/);
+    assert.deepEqual(task.result.stats.observed.models, []);
+    assert.doesNotMatch(JSON.stringify(task.liveEvents), /route_violation|<synthetic>/);
+    assert.equal(admission.evaluateHostAdmission({ provider: 'claude' }).reason, 'quota');
+    fs.rmSync(AVAILABILITY, { force: true });
+
+    for (let model of ['synthetic', '<synthetic>-2', 'unlisted-model']) {
+      let stops = [];
+      let watch = createModelWatch({ route: portalRoute(), onStop: stop => stops.push(stop), policy: builtInModelRouting(), record: false });
+      watch.observe(assistant(model));
+      assert.equal(stops[0]?.reason, 'model_unauthorized', model);
+    }
   });
 
   it('stops a run on an unauthorized model at its first report, without a fallback, and records requested and actual', async () => {

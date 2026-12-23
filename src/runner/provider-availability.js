@@ -22,6 +22,7 @@ import path from 'node:path';
 
 import { readStateJson } from '../isolation/state-file.js';
 import { getPortalStatePath } from '../runtime/paths.js';
+import { isReportedModel } from './claude-stream-events.js';
 import { modelTierOf, readModelRouting, tierRank } from './model-routing.js';
 
 /**
@@ -97,11 +98,12 @@ function rateLimitReport(info = {}) {
 export function claudeRunObservation(events = []) {
   let init = events.find(event => event?.type === 'system' && event.subtype === 'init');
   let rateLimits = events.filter(event => event?.type === 'rate_limit_event' && event.rate_limit_info);
-  let assistant = events.filter(event => event?.type === 'assistant' && event.message?.model);
+  let assistant = events.filter(event => event?.type === 'assistant' && isReportedModel(event.message?.model));
   let mainModels = assistant.filter(event => !event.parent_tool_use_id).map(event => event.message.model);
   let usageModels = events
     .filter(event => event?.type === 'result')
-    .flatMap(event => Object.keys(event.modelUsage ?? {}));
+    .flatMap(event => Object.keys(event.modelUsage ?? {}))
+    .filter(isReportedModel);
   return {
     apiKeySource: typeof init?.apiKeySource === 'string' ? init.apiKeySource : null,
     initModel: typeof init?.model === 'string' ? init.model : null,
