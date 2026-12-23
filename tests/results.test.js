@@ -74,6 +74,7 @@ describe('task results', () => {
     assert.equal(billingOf(null), 'unknown', 'no key can also be a cloud provider');
     assert.equal(billingOf({ rateLimitType: null }), 'unknown');
     assert.equal(billingOf({ rateLimitType: 'overage' }), 'unknown');
+    assert.equal(billingOf({ rateLimitType: 'seven_day_overage_included' }), 'unknown', 'its meaning is not documented');
     assert.equal(billingOf({ rateLimitType: 'five_hour' }), 'subscription');
     assert.equal(billingOf({ rateLimitType: 'seven_day' }), 'subscription');
     assert.equal(billingOf({ rateLimitType: 'seven_day', isUsingOverage: true }), 'unknown');

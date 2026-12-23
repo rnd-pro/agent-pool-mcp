@@ -175,6 +175,17 @@ function nextLimits(limits, report, now) {
 }
 
 /**
+ * A remote runner's host has its own login, which may be another account: its reports are kept apart, so they
+ * hold back launches on that host and never the local ones.
+ *
+ * @param {string} provider
+ * @param {string|null} host ssh host, null for this machine
+ */
+function recordKey(provider, host) {
+  return host ? `${provider}@${host}` : provider;
+}
+
+/**
  * Keep the latest login and quota report of a provider, and its used-up windows. An observation without
  * a login, a quota report or another limit is ignored.
  *
@@ -184,14 +195,16 @@ function nextLimits(limits, report, now) {
  * @param {object} [options]
  * @param {NodeJS.ProcessEnv} [options.env]
  * @param {number} [options.now]
+ * @param {string|null} [options.host] the ssh host of a remote run
  */
-export function recordProviderObservation(provider, observation, { env = process.env, now = Date.now() } = {}) {
+export function recordProviderObservation(provider, observation, { env = process.env, now = Date.now(), host = null } = {}) {
   if (!provider || (!observation?.apiKeySource && !observation?.rateLimit && !observation?.limit)) return;
   let file = storeFile(env);
   let update = () => {
     // A damaged store throws here and is left as it is: this advisory record is skipped, never written over it.
     let store = readStore(env);
-    let previous = store[provider] ?? {};
+    let key = recordKey(provider, host);
+    let previous = store[key] ?? {};
     let report = observation.rateLimit;
     let prior = previous.rateLimit;
     if (report?.windows?.length) {
@@ -206,7 +219,7 @@ export function recordProviderObservation(provider, observation, { env = process
       });
       report = { ...report, windows };
     }
-    store[provider] = {
+    store[key] = {
       apiKeySource: observation.apiKeySource ?? previous.apiKeySource ?? null,
       rateLimit: report ?? prior ?? null,
       observedAt: now,
@@ -231,10 +244,11 @@ export function recordProviderObservation(provider, observation, { env = process
 /**
  * @param {string} provider
  * @param {NodeJS.ProcessEnv} [env]
+ * @param {string|null} [host] the ssh host of a remote run
  * @returns {AvailabilityRecord|null}
  */
-export function readProviderAvailability(provider, env = process.env) {
-  return readStore(env)[provider] ?? null;
+export function readProviderAvailability(provider, env = process.env, host = null) {
+  return readStore(env)[recordKey(provider, host)] ?? null;
 }
 
 /**
@@ -273,12 +287,13 @@ export function loginViolation(provider, report, policy = readModelRouting()) {
  * @param {NodeJS.ProcessEnv} [options.env]
  * @param {number} [options.now]
  * @param {string|null} [options.model] the run's model; without one a limit of any model counts
+ * @param {string|null} [options.host] the ssh host of a remote run
  * @returns {{reason: string, message: string, until: number|null, terminal: boolean, reported?: boolean}|null}
  *   `reported`: the provider itself named the limit, not an error text
  */
-export function availabilityRefusal(provider, { policy = readModelRouting(), env = process.env, now = Date.now(), model = null } = {}) {
+export function availabilityRefusal(provider, { policy = readModelRouting(), env = process.env, now = Date.now(), model = null, host = null } = {}) {
   if (!provider) return null;
-  let record = readProviderAvailability(provider, env);
+  let record = readProviderAvailability(provider, env, host);
   if (!record) return null;
   let resetMs = record.rateLimit?.resetsAt ? record.rateLimit.resetsAt * 1000 : null;
   let violation = loginViolation(provider, record, policy);

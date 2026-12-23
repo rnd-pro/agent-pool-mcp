@@ -44,7 +44,7 @@ This is the one description of the paid usage rules; other documents link here.
 The default policy:
 - Claude Code runs use the subscription login only. API keys, other endpoints, cloud providers, extra usage (usage credits) and fast mode are not authorized. A premium model needs its own authorization.
 - `auth.claude` in the global layer of the resource policy holds this rule. Projects, roles, stages and tasks have no such setting. Changing it is the owner's decision, never an agent's.
-- Variables that lead away from the subscription login are removed from the run's environment, and fast mode is switched off there (`createClaudeDirectEnv` in `src/runner/provider-config.js`). An `env` block or `apiKeyHelper` in Claude Code settings, and a profile in the default Anthropic configuration folder, are outside this filter.
+- Variables that lead away from the subscription login are removed from the run's environment, and fast mode is switched off there (`createClaudeDirectEnv` in `src/runner/provider-config.js`). A pipeline step on an ssh runner gets the same in its remote command. An `env` block or `apiKeyHelper` in Claude Code settings, and a profile in the default Anthropic configuration folder, are outside this filter.
 
 At an ordinary limit, a run uses an authorized fallback or waits, and starts again by itself after the reset.
 
@@ -53,12 +53,13 @@ When a run reports an API-key login or extra usage:
 - After an API-key login, launches of that provider are refused until the owner fixes the login and removes the provider's entry from `provider-availability.json` in the state home.
 - After extra usage, launches are refused until the reported window resets. Without a reported reset, they are refused until the entry is removed.
 - In both cases a newer report without the violation, for example from a run that was still active, replaces the entry and ends the refusal earlier.
-- The reset ends the refusal for new launches. It does not release a board card whose start was refused: that card waits for a person or for new input.
+- A step on an ssh runner is watched and stopped the same way. Its host may use another account, so its reports are kept under `claude@<host>` in the same file: they refuse, or at a used-up window hold back, steps on that host only. A refusal of the local login also holds back remote steps.
+- On the board, a card whose orchestrator start was refused waits for a person or for new input, also after the refusal has ended. A card refused at another stage, such as an audit, returns to its orchestrator: if that start is refused too, the card waits in the same way; if the refusal has ended by then, the orchestrator starts by itself and decides how to go on.
 
 How to read the reports:
 - Such a stop is a diagnostic, not proof of a charge. Only the provider's billing page shows charges; without it the charge is unknown.
 - Billing is `subscription` only when the run reported no API key, a subscription usage window and no extra usage. It is `api` for an API key and `unknown` otherwise.
-- Dollar figures from the CLI are API-equivalent estimates, not charges. They stop work only if `delegation.maxSpendUsd` is set; the default is no limit.
+- Dollar figures from the CLI are API-equivalent estimates, not charges. They stop work in two cases, both off by default: `delegation.maxSpendUsd` is set in the resource policy, or the Portal's checklist loop is enabled, whose `maxCostUsd` (7 unless changed) ends an assignment.
 
 ## Pipelines
 Create multi-step pipelines with `create_pipeline`. Run them with `run_pipeline`. Steps are executed sequentially.

@@ -27,14 +27,20 @@ export function escapeShellArg(arg) {
  * @param {string[]} cliArgs - CLI arguments
  * @param {string} localCwd - Local cwd (fallback for remote)
  * @param {string} [provider] - CLI provider binary
+ * @param {{unset: readonly string[], set: Record<string, string>}|null} [remoteEnv] - Changes to the remote environment
  * @returns {{command: string, args: string[]}}
  */
-export function buildSshSpawn(runner, cliArgs, localCwd, provider = 'agy') {
+export function buildSshSpawn(runner, cliArgs, localCwd, provider = 'agy', remoteEnv = null) {
   const remoteCwd = runner.cwd ?? localCwd;
 
   // Build safe remote command with PID echo
   const safeArgs = cliArgs.map(escapeShellArg).join(' ');
-  const remoteCmd = `cd ${escapeShellArg(remoteCwd)} && echo "REMOTE_PID:$$" && exec ${escapeShellArg(provider)} ${safeArgs}`;
+  // `exec env` keeps the echoed PID: env replaces itself with the provider.
+  const envPrefix = remoteEnv ? `env ${[
+    ...remoteEnv.unset.flatMap(name => ['-u', name]),
+    ...Object.entries(remoteEnv.set).map(([name, value]) => `${name}=${value}`),
+  ].map(escapeShellArg).join(' ')} ` : '';
+  const remoteCmd = `cd ${escapeShellArg(remoteCwd)} && echo "REMOTE_PID:$$" && exec ${envPrefix}${escapeShellArg(provider)} ${safeArgs}`;
 
   return {
     command: 'ssh',

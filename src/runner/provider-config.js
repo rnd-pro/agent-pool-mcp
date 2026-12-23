@@ -330,9 +330,13 @@ export const CLAUDE_DIRECT_ENV_KEYS = Object.freeze([
   'ANTHROPIC_IDENTITY_TOKEN_FILE',
 ]);
 
+/** Set on every Claude Code run: fast mode bills usage credits even while the plan has quota left. */
+export const CLAUDE_DIRECT_ENV = Object.freeze({
+  CLAUDE_CODE_DISABLE_FAST_MODE: '1',
+});
+
 /**
- * The environment of a Claude Code process: the subscription login only, and no fast mode, which bills usage
- * credits even while the plan has quota left.
+ * The environment of a local Claude Code process. A remote one gets the same through buildSshSpawn (ssh.js).
  *
  * @param {object} [baseEnv]
  * @returns {object}
@@ -342,8 +346,7 @@ export function createClaudeDirectEnv(baseEnv = process.env) {
   for (let key of CLAUDE_DIRECT_ENV_KEYS) {
     delete env[key];
   }
-  env.CLAUDE_CODE_DISABLE_FAST_MODE = '1';
-  return env;
+  return Object.assign(env, CLAUDE_DIRECT_ENV);
 }
 
 /**
