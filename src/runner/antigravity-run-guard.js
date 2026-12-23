@@ -466,7 +466,12 @@ export function decideAntigravityToolUse(event, guard, options = {}) {
   }
 
   let effectiveGuard = { ...guard, subagents: null };
-  return decideToolUse(normalized, effectiveGuard, options);
+  // A plain listing is no search, whatever folder it names.
+  if (rawName === 'list_dir') normalized.tool_name = 'LS';
+  return decideToolUse(normalized, effectiveGuard, {
+    searchCwd: firstString(event.toolCall?.args ?? {}, ['Cwd', 'cwd']) || cwd,
+    ...options,
+  });
 }
 
 /**

@@ -13,6 +13,7 @@ import { resolvePortalUrl } from './url-resolver.js';
 import { withTeamInstructions } from './team-instructions.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { readModelRouting } from './model-routing.js';
+import { broadSearchPatterns } from './broad-search-guard.js';
 import { processStopPatterns } from './process-guard.js';
 
 const GIT_HISTORY_DENY_PATTERNS = Object.freeze({
@@ -34,11 +35,11 @@ const GIT_HISTORY_DENY_PATTERNS = Object.freeze({
   'git update-ref*': 'deny',
 });
 
-/** @returns {Record<string, string>} the shell rules of a guarded run: no git history write, no stop of the Portal */
+/** @returns {Record<string, string>} the shell rules of a guarded run: no git history write, no stop of the Portal, no broad search */
 function shellRules() {
   return {
     ...GIT_HISTORY_DENY_PATTERNS,
-    ...Object.fromEntries(processStopPatterns().map(pattern => [pattern, 'deny'])),
+    ...Object.fromEntries([...processStopPatterns(), ...broadSearchPatterns()].map(pattern => [pattern, 'deny'])),
   };
 }
 

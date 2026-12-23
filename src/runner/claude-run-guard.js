@@ -41,6 +41,9 @@
  * Process protection (process-guard.js): no run stops the Portal's desktop app, backend or their children, by PID, name
  * or port; every run carries this rule.
  *
+ * Broad searches (broad-search-guard.js): no run searches the whole disk, a system folder or the home folder itself
+ * recursively, by shell command or by the Grep and Glob tools; the refusal names the configured projects root.
+ *
  * Google access (agent-access.js): with the Portal's agent scope on, every run refuses shell commands that
  * reach Google directly and any call that names a denied file, and starts without the profile's Google
  * credentials.
@@ -86,7 +89,8 @@ import {
 import { claimSubagentSlot, managedChildReason, MANAGED_CHILD_HINT, routeSubagentCall } from './subagent-routing.js';
 import { consultationBuiltInTools, decideConsultationTool } from './consultation-guard.js';
 import { operationGuardRefusal } from '../operations/command-classes.js';
-import { readPortalConfig } from '../runtime/paths.js';
+import { readPortalConfig, readProjectsRoot } from '../runtime/paths.js';
+import { broadSearchRefusal, searchToolStarts } from './broad-search-guard.js';
 import { processStopRefusal, readProtectedProcesses } from './process-guard.js';
 import { takeWakes } from './run-wakes.js';
 import { readDirRules } from './read-dirs.js';
@@ -116,6 +120,11 @@ const EDIT_TOOLS = [
 const SHELL_TOOLS = [
   'Bash',
   'Monitor',
+];
+
+const SEARCH_TOOLS = [
+  'Grep',
+  'Glob',
 ];
 
 const MCP_TOOL_MATCHER = 'mcp__.*';
@@ -280,6 +289,7 @@ export function hookMatchers(guard, controlFile = null) {
   return [...new Set([
     ...AGENT_TOOLS,
     ...SHELL_TOOLS,
+    ...SEARCH_TOOLS,
     ...(guard.orchestrateOnly || guard.readOnly ? [...WRITE_TOOLS, MCP_TOOL_MATCHER] : []),
     ...(guard.access?.enforced ? [MCP_TOOL_MATCHER] : []),
     ...(guard.workItemId && !guard.orchestrateOnly && !guard.readOnly && !guard.access?.enforced
@@ -374,17 +384,30 @@ export function claudeRunControls(guard, {
  * @param {object} [options]
  * @param {() => ReturnType<typeof evaluateHostAdmission>} [options.admit]
  * @param {() => ReturnType<typeof readProtectedProcesses>} [options.readProtected]
+ * @param {() => string|null} [options.readRoot] the configured projects root
+ * @param {string|null} [options.searchCwd] the directory a search without a path starts in
  * @returns {string|null}
  */
 export function decideToolUse(event, guard, {
   admit = () => evaluateHostAdmission(),
   readProtected = () => readProtectedProcesses(guard.launcherPid ?? null),
+  readRoot = () => readProjectsRoot(),
+  searchCwd = event?.cwd ?? null,
 } = {}) {
   let tool = String(event?.tool_name ?? '');
   let accessRefusal = decideAccess(tool, event?.tool_input, guard);
   if (accessRefusal) return accessRefusal;
   if (SHELL_TOOLS.includes(tool)) {
     let refusal = processStopRefusal(event?.tool_input?.command, readProtected);
+    if (refusal) return `${RUN_GUARD_MARK} ${refusal}`;
+  }
+  if (SHELL_TOOLS.includes(tool) || SEARCH_TOOLS.includes(tool)) {
+    let refusal = broadSearchRefusal({
+      cwd: searchCwd,
+      ...(SEARCH_TOOLS.includes(tool)
+        ? { starts: searchToolStarts(tool, event?.tool_input) }
+        : { command: event?.tool_input?.command }),
+    }, readRoot);
     if (refusal) return `${RUN_GUARD_MARK} ${refusal}`;
   }
   if (guard.stage !== 'orchestrate' && tool.startsWith('mcp__')) {

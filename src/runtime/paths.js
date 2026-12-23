@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -103,6 +103,46 @@ export function getTeamMemoryRoot(env = process.env) {
   if (env.AGENT_PORTAL_MEMORY_ROOT) return path.resolve(env.AGENT_PORTAL_MEMORY_ROOT);
   let configured = readPortalConfig(env)?.agentPortal?.teamMemoryRoot;
   return configured ? path.resolve(configured) : null;
+}
+
+/**
+ * The projects root of the Portal's settings (Settings, Projects Root). The Portal keeps it in its state snapshot
+ * and the change log beside it, which this only reads.
+ *
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string|null} null when it is not set or cannot be read
+ */
+export function readProjectsRoot(env = process.env) {
+  let state = stateHome(env);
+  let root = null;
+  let version = 0;
+  try {
+    let snapshot = JSON.parse(readFileSync(env.PORTAL_STATE_PATH || path.join(state, 'agent-portal-state.json'), 'utf8'));
+    root = snapshot.settings?.projectsRoot;
+    version = snapshot._v || 0;
+  } catch { /* no snapshot yet */ }
+  try {
+    for (let line of readFileSync(env.PORTAL_WAL_PATH || path.join(state, 'agent-portal.wal'), 'utf8').split('\n')) {
+      if (!line.includes('projectsRoot')) continue;
+      let entry = parseLine(line);
+      if (!(entry?.v > version)) continue;
+      for (let { path: changed, value } of entry.ops ?? []) {
+        if (changed === 'settings' && value && Object.hasOwn(value, 'projectsRoot')) root = value.projectsRoot;
+        else if (changed === 'settings/projectsRoot') root = value;
+        else continue;
+        version = entry.v;
+      }
+    }
+  } catch { /* no change since the snapshot */ }
+  return typeof root === 'string' && path.isAbsolute(root) ? root : null;
+}
+
+function parseLine(line) {
+  try {
+    return JSON.parse(line);
+  } catch {
+    return null;
+  }
 }
 
 /**
