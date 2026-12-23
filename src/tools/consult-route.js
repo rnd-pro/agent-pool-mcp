@@ -52,7 +52,6 @@ export function resolveConsultationRoute(args, approvalMode) {
     stage: 'consult',
     model: target?.model ?? args.model,
     approvalMode,
-    authorization: args.model_authorization ?? null,
   });
   if (!checked.ok) return checked;
   let routing = { ...checked.routing, ...target?.binding };

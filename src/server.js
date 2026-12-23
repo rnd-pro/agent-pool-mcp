@@ -1056,7 +1056,8 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     groupRoutes: resourceGroup && !portalRoute ? args.resource_group_routes : null,
     stage: portalRoute?.stage ?? args.stage ?? null,
     approvalMode: resolvedMode,
-    authorization: args.model_authorization ?? null,
+    // Only the route carries an approval: a field of the call would let its caller approve itself.
+    authorization: portalRoute?.authorization ?? null,
     approvalRole: portalRoute?.approvalRole ?? null,
   });
   if (!routed.ok) return routeRefusalResult(routed.refusal);
@@ -1379,7 +1380,6 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   const preflightOf = (profile, index) => preflightAttempt({
     route: profile.routing,
     approvalMode: resolvedMode,
-    authorization: args.model_authorization ?? null,
     source: index === 0 ? 'delegate_task' : `delegate_task fallback profile ${index + 1}`,
   });
 

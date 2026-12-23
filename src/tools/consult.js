@@ -341,7 +341,6 @@ function initiatorOf(args) {
  * @param {string} [args.provider] - Explicit provider override
  * @param {string} [args.model] - Explicit model override
  * @param {object} [args.route] - Route resolved by the Portal; checked, never re-resolved
- * @param {object} [args.model_authorization] - {approvedBy, reason} for a model above the approved tier
  * @param {number} [args.timeout] - Run time in seconds, at most the hard limit; default: the run time limit
  * @param {string} [args.parent_task_id] - The initiator's task: the consultation is its child and its cost
  *   is added to that task's record
@@ -442,7 +441,6 @@ export async function consultPeer(args, defaultCwd, { guardProvider, selectRunne
       const preflight = preflightAttempt({
         route: route.routing,
         approvalMode,
-        authorization: args.model_authorization ?? null,
         source: 'consult_peer',
       });
       if (!preflight.ok) {

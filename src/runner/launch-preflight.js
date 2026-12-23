@@ -15,15 +15,13 @@ import { availabilityRefusal, observedRouteCheck } from './provider-availability
  * @param {object} attempt
  * @param {import('./execution-route.js').ResolvedRoute} attempt.route the route checked at submission
  * @param {string|null} [attempt.approvalMode]
- * @param {object|null} [attempt.authorization]
  * @param {string} [attempt.source]
  * @returns {{ok: true, route: object} | {ok: false, reason: string, message: string}}
  */
-export function preflightAttempt({ route, approvalMode = null, authorization = null, source = 'launch' }) {
+export function preflightAttempt({ route, approvalMode = null, source = 'launch' }) {
   let checked = resolveExecutionRoute({
     route,
     approvalMode,
-    authorization,
     source,
   });
   if (!checked.ok) {

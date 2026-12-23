@@ -69,10 +69,6 @@ const ROUTING_PROPERTIES = {
     type: 'object',
     description: 'Route resolved by the Agent Portal from its layered resource policy (provider, model, tier, stage, ceiling, limits, sources). Agent Pool checks it against the same policy (enabled provider, exact allowed model and tier, tool ceiling, limits, login and quota) and never re-resolves it; a route that does not pass is refused.',
   },
-  model_authorization: {
-    type: 'object',
-    description: 'Owner authorization record {approvedBy, reason} for a model above the approved tier (premium also needs allowPremium in the policy).',
-  },
   read_only: {
     type: 'boolean',
     description: 'Run read-only whatever the stage (an independent audit): edit and MCP write tools are refused, the shell stays. The policy\'s readOnlyStages make stages read-only by default.',

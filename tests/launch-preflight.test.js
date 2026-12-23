@@ -437,6 +437,36 @@ describe('launch preflight, login and quota, and observed models', () => {
       assert.notEqual((await start({})).model, opus);
     });
 
+    it('takes an approval only from the route, never from a field of the call, in every stage', async () => {
+      let opus = 'claude-opus-5-6';
+      let approval = { approvedBy: 'owner', reason: 'approved for this card' };
+      writePolicy({ allowPremium: true });
+      script([init('none', opus), assistant(opus), result([opus])]);
+      let before = launches().length;
+      for (let stage of ['execute', 'audit', 'orchestrate', 'delegate']) {
+        let route = portalRoute({
+          model: opus,
+          tier: 'premium',
+          stage,
+        });
+        for (let run of [{ stage, provider: 'claude', model: opus }, { route }]) {
+          let refused = await delegate({ ...run, model_authorization: approval });
+          assert.equal(refused.structuredContent.routing.reason, 'tier_guard', stage);
+        }
+        assert.equal(launches().length, before, `${stage}: nothing started`);
+      }
+      let started = await delegate({
+        route: portalRoute({
+          model: opus,
+          tier: 'premium',
+          authorization: approval,
+        }),
+      });
+      let task = results.getTask(started.structuredContent.taskId);
+      assert.equal(task.status, 'done');
+      assert.deepEqual(task.routing.authorization, { ...approval, source: 'card' });
+    });
+
     it('builds the guard, models, billing and record from the profile that starts', async () => {
       script([init('none', SONNET), assistant(SONNET), result([SONNET])]);
       let before = launches().length;
