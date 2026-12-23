@@ -633,7 +633,7 @@ function spawnStep(stepDef, run, runId, bounceReason) {
   }
   const runnerId = groupConfig.runner;
   const runner = runnerId ? getRunner(runnerId) : { type: 'local' };
-  const isRemote = Boolean(host);
+  const isRemote = runner && runner.type === 'ssh';
 
   for (let i = 0; i < count; i++) {
     let prompt = stepDef.prompt || '';
