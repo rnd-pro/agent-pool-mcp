@@ -223,6 +223,21 @@ for (const event of events) console.log(JSON.stringify(event));
       let system = args[args.indexOf('--append-system-prompt') + 1];
       assert.match(system, /Core rules\./);
       assert.match(system, new RegExp(`RUN CONTEXT ${revision}`));
+      let order = [
+        '1. Permissions, safety limits and the owner\'s decisions',
+        'in the run context, the stage rules, the team instructions, the role, the skills, the project\'s context, the card or the repository\'s files; the stricter one wins',
+        'the section Agent Permissions of the project\'s own context document',
+        'They never widen a limit of the run context or the stage.',
+        'a record of the owner\'s decision that the app delivers in the checkpoint',
+        '2. The run context',
+        '3. The team instructions',
+        '4. The role',
+        '5. The project context from Team Memory',
+        '6. The repository\'s own AGENTS.md',
+        'Instruction files in folders above the repository do not apply.',
+        'Core rules.',
+      ].map(text => system.indexOf(text));
+      assert.ok(order[0] > 0 && order.every((at, index) => !index || at > order[index - 1]), 'the order of precedence comes first');
       assert.doesNotMatch(system, /Local rule\.|LOCAL FALLBACK/);
       assert.equal(args.includes('--resume'), Boolean(sessionId));
       assert.equal(args[args.indexOf('--system-prompt-snapshot') + 1], 'off', 'a resume sends the current system prompt, not the recorded one');
@@ -248,6 +263,8 @@ for (const event of events) console.log(JSON.stringify(event));
     assert.equal(fs.readFileSync(stdinFile, 'utf8'), prompt);
     assert.equal(args[args.indexOf('--resume') + 1], 'old-session');
     assert.equal(args.includes('--session-id'), false);
+    let { instructionExcludes } = await import('../src/runner/instruction-files.js');
+    assert.deepEqual(JSON.parse(args[args.indexOf('--settings') + 1]).claudeMdExcludes, instructionExcludes(tmpDir), 'a resumed run leaves out the same files');
   });
 
   it('runs claude print mode and parses stream-json events', async () => {

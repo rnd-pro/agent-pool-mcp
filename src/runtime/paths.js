@@ -113,28 +113,74 @@ export function getTeamMemoryRoot(env = process.env) {
  * @returns {string|null} null when it is not set or cannot be read
  */
 export function readProjectsRoot(env = process.env) {
-  let state = stateHome(env);
   let root = null;
+  readPortalState('projectsRoot', env, (snapshot) => {
+    root = snapshot.settings?.projectsRoot;
+  }, ({ path: changed, value }) => {
+    if (changed === 'settings' && value && Object.hasOwn(value, 'projectsRoot')) root = value.projectsRoot;
+    else if (changed === 'settings/projectsRoot') root = value;
+  });
+  return typeof root === 'string' && path.isAbsolute(root) ? root : null;
+}
+
+/**
+ * The folders of the projects registered in the Portal.
+ *
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string[]} empty when there are none or the state cannot be read
+ */
+export function readProjectPaths(env = process.env) {
+  /** @type {Map<string, unknown>} */
+  let folders = new Map();
+  let register = (projects) => {
+    for (let [id, project] of Object.entries(projects ?? {})) {
+      if (project && Object.hasOwn(project, 'path')) folders.set(id, project.path);
+    }
+  };
+  readPortalState('projects', env, (snapshot) => {
+    register(snapshot.projects);
+  }, ({ op, path: changed, value }) => {
+    let [collection, id, field, ...deeper] = String(changed).split('/');
+    if (collection !== 'projects') return;
+    if (!id) {
+      if (op !== 'merge') folders.clear();
+      register(value);
+    } else if (!field) {
+      if (op !== 'merge') folders.delete(id);
+      register({
+        [id]: value,
+      });
+    } else if (field === 'path' && !deeper.length) {
+      folders.set(id, value);
+    }
+  });
+  return [...folders.values()].filter(folder => typeof folder === 'string' && path.isAbsolute(folder));
+}
+
+/**
+ * Reads the Portal's state snapshot, then the operations logged after it that mention a word.
+ *
+ * @param {string} word
+ * @param {NodeJS.ProcessEnv} env
+ * @param {(snapshot: object) => void} readSnapshot
+ * @param {(operation: { op: string, path: string, value: any }) => void} readOperation
+ */
+function readPortalState(word, env, readSnapshot, readOperation) {
+  let state = stateHome(env);
   let version = 0;
   try {
     let snapshot = JSON.parse(readFileSync(env.PORTAL_STATE_PATH || path.join(state, 'agent-portal-state.json'), 'utf8'));
-    root = snapshot.settings?.projectsRoot;
+    readSnapshot(snapshot);
     version = snapshot._v || 0;
   } catch { /* no snapshot yet */ }
   try {
     for (let line of readFileSync(env.PORTAL_WAL_PATH || path.join(state, 'agent-portal.wal'), 'utf8').split('\n')) {
-      if (!line.includes('projectsRoot')) continue;
+      if (!line.includes(word)) continue;
       let entry = parseLine(line);
       if (!(entry?.v > version)) continue;
-      for (let { path: changed, value } of entry.ops ?? []) {
-        if (changed === 'settings' && value && Object.hasOwn(value, 'projectsRoot')) root = value.projectsRoot;
-        else if (changed === 'settings/projectsRoot') root = value;
-        else continue;
-        version = entry.v;
-      }
+      for (let operation of entry.ops ?? []) readOperation(operation);
     }
   } catch { /* no change since the snapshot */ }
-  return typeof root === 'string' && path.isAbsolute(root) ? root : null;
 }
 
 function parseLine(line) {

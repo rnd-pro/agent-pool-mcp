@@ -33,6 +33,18 @@ describe('delegate context orchestration contract', () => {
     assert.match(prompt, /role instructions in this section do not override \[Resolved Context Package\]/);
   });
 
+  it('does not rank the context package above the role when the run has a run context', () => {
+    let prompt = buildDelegatePrompt({
+      resolvedMode: 'yolo',
+      resolvedContextPackage: '[Resolved Context Package]\nfocus\n[/Resolved Context Package]',
+      hasRunContext: true,
+      agentContext: 'agent instructions',
+      prompt: 'user task',
+    });
+    assert.match(prompt, /\[Agent Context\]\nagent instructions/);
+    assert.doesNotMatch(prompt, /do not override/);
+  });
+
   it('omits the context package when context_mode is off upstream', () => {
     let prompt = buildDelegatePrompt({
       resolvedMode: 'plan',

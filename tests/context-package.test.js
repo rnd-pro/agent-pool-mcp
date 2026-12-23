@@ -124,6 +124,33 @@ describe('resolved context package', () => {
     assert.equal(plan.contexts.some(context => context.id === 'global-core'), true);
   });
 
+  it('claims no precedence and no selection when the run context decides them', () => {
+    let { text } = buildResolvedContextPackage({
+      cwd: makeProject(),
+      task: 'fix server route',
+      files: ['src/demo.js'],
+      focus_graph: {
+        files: ['src/demo.js'],
+      },
+      run_context: true,
+    });
+    assert.match(text, /The run context decides the role, contexts, skills and workflows of this run/);
+    assert.match(text, /Focus files:\n- src\/demo\.js/);
+    assert.match(text, /Focus graph:/);
+    assert.doesNotMatch(text, /Precedence:|trust this package|Missing context:|Selected skills|Selected workflows|Do not load|- none/);
+    assert.match(text, /Related skills \(metadata only, not assigned\):\n(?:- .*\n)*- demo-skill /);
+    assert.match(text, /\[\/Resolved Context Package\]$/);
+
+    process.env.AGENT_PORTAL_MEMORY_ROOT = path.join(os.tmpdir(), 'no-team-memory');
+    process.env.AGENT_PORTAL_SKILLS_ROOT = process.env.AGENT_PORTAL_MEMORY_ROOT;
+    let empty = buildResolvedContextPackage({
+      cwd: tempDirs[0],
+      files: ['src/demo.js'],
+      run_context: true,
+    }).text;
+    assert.doesNotMatch(empty, /Active contexts|Related|Selected|- none/, 'what the resolver did not find is not reported as none');
+  });
+
   it('keeps the context package under the 6000 character hard cap', () => {
     let cwd = makeProject();
     let skillDir = path.join(cwd, '.agent-portal', 'skills', 'code');

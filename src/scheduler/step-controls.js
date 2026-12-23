@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { killGroup } from '../runner/process-manager.js';
 import { claudeRunObservation } from '../runner/provider-availability.js';
 import { checkAttemptRoute } from '../runner/launch-preflight.js';
-import { claudeRunControls, claudeRunGuard } from '../runner/claude-run-guard.js';
+import { RUN_SETTINGS, claudeRunControls, claudeRunGuard } from '../runner/claude-run-guard.js';
 import { createModelWatch } from '../runner/model-watch.js';
 import { createRemotePidReader, killRemoteProcess } from '../runner/ssh.js';
 
@@ -18,24 +18,27 @@ import { createRemotePidReader, killRemoteProcess } from '../runner/ssh.js';
  * The run guard and live model check of a Claude Code schedule or pipeline step, as on every other launch
  * path: the stage's guard (sub-agent model, tool guard, Google access) and a watch that stops the process
  * on an unauthorized model or a login violation. Other providers get nothing. A step on a remote runner has the
- * watch only: the guard's hook and settings are files of this machine.
+ * watch and the settings that name no file of this machine: the guard's hook and the instruction files left out are
+ * paths here.
  *
  * @param {string|null} provider
  * @param {string} stage
  * @param {object|null} routing the resolved route
  * @param {string|null} [effort] the reasoning effort the step asks for
  * @param {string|null} [host] the ssh host of a remote step
+ * @param {string} [cwd] the step's working directory
  */
-export function claudeStepControls(provider, stage, routing, effort = null, host = null) {
+export function claudeStepControls(provider, stage, routing, effort = null, host = null, cwd = process.cwd()) {
   if (provider !== 'claude' || !routing) return null;
   let guard = claudeRunGuard({ stage, provider });
   let slotDir = host ? null : mkdtempSync(join(tmpdir(), 'agent-pool-step-'));
   let controls = host ? {
-    args: [],
+    args: ['--settings', JSON.stringify(RUN_SETTINGS)],
     env: {},
   } : claudeRunControls(guard, {
     slotDir,
     effort,
+    cwd,
   });
   let remote = host ? createRemotePidReader() : null;
   let remoteStop = null;

@@ -1228,6 +1228,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
 
   const contextMode = args.context_mode === 'off' ? 'off' : 'auto';
   const fileHints = normalizeFileHints(args.files);
+  const hasRunContext = isNonEmptyString(args.run_context);
   let resolvedContextPackage = '';
   if (contextMode === 'auto') {
     try {
@@ -1238,6 +1239,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
         agent_slug: args.agent_slug || agentDef?.slug || null,
         files: fileHints,
         focus_graph: args.focus_graph || args.focusGraph || null,
+        run_context: hasRunContext,
       }, defaultCwd).text;
     } catch (err) {
       resolvedContextPackage = [
@@ -1246,13 +1248,15 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
         'Mode: orchestration',
         'Status: unavailable',
         `Error: ${err.message || 'context resolver failed'}`,
-        'Instruction: report missing context and call resolve_context or `mcp-agent-portal context resolve` when available. Shell inspection is emergency-only and must inspect frontmatter only.',
+        ...(hasRunContext ? [] : [
+          'Instruction: report missing context and call resolve_context or `mcp-agent-portal context resolve` when available. Shell inspection is emergency-only and must inspect frontmatter only.',
+        ]),
         '[/Resolved Context Package]',
       ].join('\n');
     }
   }
 
-  const delegatePromptParts = { resolvedMode: openAudit ? 'audit' : resolvedMode, modeNotice, scopeNotice, resolvedContextPackage, agentContext };
+  const delegatePromptParts = { resolvedMode: openAudit ? 'audit' : resolvedMode, modeNotice, scopeNotice, resolvedContextPackage, hasRunContext, agentContext };
   prompt = buildDelegatePrompt({ ...delegatePromptParts, prompt });
   const fallbackPrompt = isNonEmptyString(args.fallback_prompt)
     ? buildDelegatePrompt({ ...delegatePromptParts, prompt: args.fallback_prompt })
@@ -1296,7 +1300,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     cwd,
     taskSecret: null,
     teamInstructions: isNonEmptyString(args.team_instructions) ? args.team_instructions : null,
-    runContext: isNonEmptyString(args.run_context) ? args.run_context : null,
+    runContext: hasRunContext ? args.run_context : null,
     stage: primaryRoute.routing.stage,
     runGuard: primaryAttempt.runGuard,
     hardTimeoutSeconds: routeLimits.hardSeconds,

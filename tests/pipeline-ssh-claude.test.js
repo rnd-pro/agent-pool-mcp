@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { RUN_SETTINGS } from '../src/runner/claude-run-guard.js';
 import { getProjectStatePath } from '../src/runtime/paths.js';
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'pipeline-ssh-'));
@@ -151,7 +152,7 @@ describe('Claude Code pipeline step on an ssh runner', () => {
     assert.equal(launch.env.REMOTE_ONLY, 'kept');
     assert.equal(launch.cwd, fs.realpathSync(REMOTE));
     assert.ok(launch.argv[1].includes("it's a $HOME `test`"), 'the prompt is not expanded by the remote shell');
-    assert.equal(launch.argv.includes('--settings'), false, 'no files of this machine are named there');
+    assert.deepEqual(JSON.parse(launch.argv[launch.argv.indexOf('--settings') + 1]), RUN_SETTINGS, 'no files of this machine are named there');
   });
 
   for (let [label, events, reason, error] of [

@@ -142,7 +142,11 @@ describe('native sub-agent policy', () => {
       hookCommand: 'guard',
     });
     let settings = JSON.parse(args[args.indexOf('--settings') + 1]);
-    assert.deepEqual(Object.keys(settings), ['hooks']);
+    assert.deepEqual(Object.keys(settings).sort(), [
+      'attribution',
+      'claudeMdExcludes',
+      'hooks',
+    ]);
     assert.equal(settings.hooks.PreToolUse[0].matcher, 'Agent|Task|Bash|Monitor|Grep|Glob');
     assert.equal(settings.hooks.PreToolUse[0].hooks[0].command, 'guard');
     assert.equal(args.includes('--disallowedTools'), false);
