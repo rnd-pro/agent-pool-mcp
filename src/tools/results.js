@@ -211,14 +211,23 @@ export function recordConsultation(parentId, consultTaskId, stats) {
   if (entry.result?.stats) entry.result.stats.consultations = entry.consultations;
 }
 
+// `apiKeySource: none` alone also fits a cloud provider or a bearer token. Only a subscription has these windows.
+const PLAN_WINDOWS = Object.freeze([
+  'five_hour',
+  'seven_day',
+  'seven_day_opus',
+  'seven_day_sonnet',
+]);
+
 // Use the attempt that produced the result, including a provider fallback or late settlement.
 function recordResult(entry, result) {
   entry.result = result;
   if (!entry.routing) return;
   let { billing, observed } = result?.stats ?? {};
   if (observed?.apiKeySource) {
-    billing = observed.apiKeySource === 'none' ? 'subscription' : 'api';
-    if (observed.rateLimit?.isUsingOverage) billing = 'unknown';
+    let { rateLimit } = observed;
+    let onPlan = PLAN_WINDOWS.includes(rateLimit?.rateLimitType) && !rateLimit.isUsingOverage;
+    billing = observed.apiKeySource !== 'none' ? 'api' : onPlan ? 'subscription' : 'unknown';
   }
   if (billing !== 'subscription' && billing !== 'api') billing = 'unknown';
   entry.routing = { ...entry.routing, billing };

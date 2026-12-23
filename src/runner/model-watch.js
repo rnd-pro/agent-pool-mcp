@@ -1,8 +1,8 @@
 /**
  * The live check of a Claude Code run's stream-json events, shared by every launch path (delegate_task,
  * consult_peer, the direct runner, schedules and pipeline steps):
- * - the login and quota reports are recorded for the next admission, and a run on an API key login or on
- *   paid credits is stopped at its report (provider-availability.js);
+ * - the login and quota reports are recorded for the next admission, and a run that reports an API key login or
+ *   extra usage is stopped at its report (provider-availability.js);
  * - every model the run reports is judged against its route as it appears: an unauthorized model stops
  *   the run at once, before any further step, while an allowed deviation is recorded and judged when the
  *   run ends (observedRouteCheck: requested against actual model).
@@ -34,8 +34,9 @@ import {
  * @param {(stop: RunStop) => void} options.onStop called once, with the first violation
  * @param {import('./model-routing.js').ModelRoutingPolicy} [options.policy]
  * @param {boolean} [options.record] keep login and quota reports for admission
+ * @param {string|null} [options.host] the ssh host the run is on: its login is not the local one
  */
-export function createModelWatch({ route, subagentModel = null, provider = 'claude', onStop, policy = readModelRouting(), record = true }) {
+export function createModelWatch({ route, subagentModel = null, provider = 'claude', onStop, policy = readModelRouting(), record = true, host = null }) {
   /** @type {RunStop|null} */
   let stop = null;
   let buffer = '';
@@ -68,7 +69,7 @@ export function createModelWatch({ route, subagentModel = null, provider = 'clau
     if (!event || typeof event !== 'object') return;
     if (event.type === 'rate_limit_event' || (event.type === 'system' && event.subtype === 'init')) {
       let observation = claudeRunObservation([event]);
-      if (record) recordProviderObservation(provider, observation);
+      if (record) recordProviderObservation(provider, observation, { host });
       let breach = loginViolation(provider, observation, policy);
       if (breach) halt(breach);
       if (event.type === 'system') judge(event.model, true);

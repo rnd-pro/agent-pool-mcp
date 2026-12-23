@@ -20,7 +20,7 @@ import { getRunner } from '../runner/config.js';
 import { buildSshSpawn } from '../runner/ssh.js';
 import { killGroup } from '../runner/process-manager.js';
 import { consumeSignals, deleteSignals } from './run-signals.js';
-import { createClaudeDirectEnv } from '../runner/provider-config.js';
+import { CLAUDE_DIRECT_ENV, CLAUDE_DIRECT_ENV_KEYS, createClaudeDirectEnv } from '../runner/provider-config.js';
 import { providerBinary } from '../runner/provider-registry.js';
 import { boundedProcessError } from '../runner/process-error.js';
 import { getProjectStatePath, getTeamMemoryPath } from '../runtime/paths.js';
@@ -74,6 +74,20 @@ function claudePermissionMode(approvalMode) {
 
 function createProviderEnv(provider, env) {
   return provider === 'claude' ? createClaudeDirectEnv(env) : env;
+}
+
+// A remote step cannot be given an environment object: its command removes and sets the same variables there.
+function remoteProviderEnv(provider) {
+  return provider === 'claude' ? {
+    unset: CLAUDE_DIRECT_ENV_KEYS,
+    set: CLAUDE_DIRECT_ENV,
+  } : null;
+}
+
+/** The ssh host a group's steps run on, or null for this machine. */
+function stepHost(groupConfig) {
+  const runner = groupConfig?.runner ? getRunner(groupConfig.runner) : null;
+  return runner?.type === 'ssh' ? runner.host : null;
 }
 
 function normalizeReasoningEffort(value, provider = 'codex') {
@@ -592,12 +606,15 @@ function spawnStep(stepDef, run, runId, bounceReason) {
     approvalMode: stepDef.approvalMode || stepDef.approval_mode || 'yolo',
   });
   const provider = route?.ok ? route.provider : null;
+  const host = stepHost(groupConfig);
   let binary = null;
   if (stepDef.type !== 'execution_node') {
     try {
       if (!route.ok) throw new Error(route.refusal.message);
       let unavailable = availabilityRefusal(provider);
       if (unavailable) throw new Error(unavailable.message);
+      let remote = host ? availabilityRefusal(provider, { host }) : null;
+      if (remote?.terminal) throw new Error(`${remote.message} Runner host: ${host}.`);
       binary = providerBinary(provider);
     } catch (error) {
       const step = runCache.get(runId)?.steps[stepDef.name] ?? run.steps[stepDef.name];
@@ -617,6 +634,9 @@ function spawnStep(stepDef, run, runId, bounceReason) {
   const runnerId = groupConfig.runner;
   const runner = runnerId ? getRunner(runnerId) : { type: 'local' };
   const isRemote = runner && runner.type === 'ssh';
+  // The parallel agents share one step error: it warns until every remote stop is confirmed.
+  const doubts = new Map();
+  const withDoubts = error => [error, ...new Set(doubts.values())].join(' ');
 
   for (let i = 0; i < count; i++) {
     let prompt = stepDef.prompt || '';
@@ -666,14 +686,13 @@ function spawnStep(stepDef, run, runId, bounceReason) {
       // Skills can be active via prompt injection, as we do for scheduled tasks
       prompt = `Activate skill "${skill}" first.\n\n${prompt}`;
     }
-    // A remote runner has no local hook or watch: only local steps get them.
-    const claude = stepDef.type === 'execution_node' || isRemote ? null : claudeStepControls(provider, 'pipeline', route?.routing ?? null, reasoningEffort);
+    const claude = stepDef.type === 'execution_node' ? null : claudeStepControls(provider, 'pipeline', route?.routing ?? null, reasoningEffort, host);
     const args = route ? [...buildCliArgs(provider, prompt, {
       approvalMode: stepDef.approvalMode || 'yolo',
       model,
       reasoningEffort,
       stage: 'pipeline',
-      controlled: Boolean(claude),
+      controlled: Boolean(claude) && !isRemote,
       serviceTier,
     }), ...(claude?.args ?? [])] : [];
     if (provider === 'antigravity' && (policy || groupConfig.include_dirs?.length > 0)) {
@@ -699,7 +718,7 @@ function spawnStep(stepDef, run, runId, bounceReason) {
       };
       if (count > 1) spawnOpts.env.AGENT_INDEX = String(i);
     } else if (isRemote) {
-      const ssh = buildSshSpawn(runner, args, run.cwd || cwd, binary);
+      const ssh = buildSshSpawn(runner, args, run.cwd || cwd, binary, remoteProviderEnv(provider));
       spawnCmd = ssh.command;
       spawnArgs = ssh.args;
       spawnOpts = { stdio: ['pipe', 'pipe', 'pipe'], detached: true };
@@ -742,12 +761,22 @@ function spawnStep(stepDef, run, runId, bounceReason) {
       if (currentRun?.steps[stepDef.name] && check) currentRun.steps[stepDef.name].routeCheck = check.routeCheck;
       if (currentRun?.steps[stepDef.name] && check?.failed) {
         currentRun.steps[stepDef.name].exitCode = code || 1;
-        currentRun.steps[stepDef.name].error = check.error;
+        if (check.doubt) doubts.set(child, check.doubt);
+        const step = currentRun.steps[stepDef.name];
+        const { startedAt } = step;
+        step.error = withDoubts(check.error);
         persistRun(runId, currentRun);
+        check.remoteStop?.then((isStopped) => {
+          if (!isStopped) return;
+          doubts.delete(child);
+          if (doubts.size || step.startedAt !== startedAt) return;
+          step.error = check.error;
+          persistRun(runId, currentRun);
+        });
       } else if (currentRun?.steps[stepDef.name]) {
         if (code !== 0) {
           currentRun.steps[stepDef.name].exitCode = code;
-          currentRun.steps[stepDef.name].error = boundedProcessError(stderr, code);
+          currentRun.steps[stepDef.name].error = withDoubts(boundedProcessError(stderr, code));
         } else if (currentRun.steps[stepDef.name].exitCode === null) {
           currentRun.steps[stepDef.name].exitCode = 0;
           currentRun.steps[stepDef.name].error = null;
@@ -815,6 +844,25 @@ function hostAdmission(provider) {
     launchingTaskCount: runningAgentCount(startedAt => isLaunching(startedAt)) + ledger.launchingCountSync(isOther),
     provider: effective && isProviderEnabled(effective) ? effective : null,
   });
+}
+
+/**
+ * Host admission of a pipeline step, and for a remote one also the usage window its host reported used up.
+ *
+ * @param {object} stepDef
+ * @param {object} run
+ */
+function stepAdmission(stepDef, run) {
+  let admission = hostAdmission(stepDef.provider);
+  if (!admission.admitted || !stepDef.group || stepDef.type === 'execution_node') return admission;
+  let groupConfig = getGroup(run.cwd || cwd, stepDef.group);
+  let host = stepHost(groupConfig);
+  let limit = host ? availabilityRefusal(stepDef.provider || groupConfig.provider || defaultProvider(), { host }) : null;
+  return limit && !limit.terminal ? {
+    admitted: false,
+    reason: limit.reason,
+    message: `${limit.message} Runner host: ${host}.`,
+  } : admission;
 }
 
 function logStepDeferred(stepDef, admission, runId) {
@@ -893,7 +941,7 @@ function tickPipelines() {
           runId,
           getGroup,
           cwd,
-          hostAdmission: () => hostAdmission(stepDef.provider),
+          hostAdmission: () => stepAdmission(stepDef, run),
         });
         if (!admission.admitted) {
           logStepDeferred(stepDef, admission, runId);
@@ -1027,7 +1075,7 @@ function tickPipelines() {
             runId,
             getGroup,
             cwd,
-            hostAdmission: () => hostAdmission(stepDef.provider),
+            hostAdmission: () => stepAdmission(stepDef, run),
           });
           if (!admission.admitted) {
             logStepDeferred(stepDef, admission, runId);
@@ -1056,7 +1104,7 @@ function tickPipelines() {
             runId,
             getGroup,
             cwd,
-            hostAdmission: () => hostAdmission(stepDef.provider),
+            hostAdmission: () => stepAdmission(stepDef, run),
           });
           if (!admission.admitted) {
             logStepDeferred(stepDef, admission, runId);

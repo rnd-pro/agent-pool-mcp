@@ -189,6 +189,29 @@ describe('Provider Config Injector', () => {
     assert.equal(env.KEEP_ME, 'yes');
   });
 
+  it('createClaudeDirectEnv removes cloud providers, profiles and federation, and switches fast mode off', async () => {
+    let { createClaudeDirectEnv } = await import('../src/runner/provider-config.js');
+    let inherited = Object.fromEntries([
+      'CLAUDE_CODE_USE_MANTLE',
+      'CLAUDE_CODE_USE_ANTHROPIC_AWS',
+      'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
+      'ANTHROPIC_PROFILE',
+      'ANTHROPIC_CONFIG_DIR',
+      'ANTHROPIC_FEDERATION_RULE_ID',
+      'ANTHROPIC_ORGANIZATION_ID',
+      'ANTHROPIC_SERVICE_ACCOUNT_ID',
+      'ANTHROPIC_WORKSPACE_ID',
+      'ANTHROPIC_IDENTITY_TOKEN',
+      'ANTHROPIC_IDENTITY_TOKEN_FILE',
+    ].map(key => [key, 'set']));
+    assert.deepEqual(createClaudeDirectEnv({
+      ...inherited,
+      CLAUDE_CODE_DISABLE_FAST_MODE: '0',
+    }), {
+      CLAUDE_CODE_DISABLE_FAST_MODE: '1',
+    });
+  });
+
   it('cleanupTmpConfig removes the temporary directory', async () => {
     let { cleanupTmpConfig } = await import('../src/runner/provider-config.js');
     
