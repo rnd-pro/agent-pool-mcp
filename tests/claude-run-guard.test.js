@@ -539,21 +539,58 @@ describe('orchestrate-only stages', () => {
       name: 'workflow_board',
       arguments: route,
     }), null);
-    assert.match(decide('mcp__agent-portal__workflow_board', {
+    assert.equal(decide('mcp__agent-portal__workflow_board', {
       ...route,
       cardId: 'card-2',
-    }), /Only reading MCP tools/);
-    assert.match(decide('mcp__agent-portal__call_tool', {
+      runId: 'run-1',
+    }), null, 'the board decides on a child of the run card');
+    assert.equal(decide('mcp__agent-portal__call_tool', {
       name: 'workflow_board',
       arguments: {
         ...route,
         cardId: 'card-2',
+        runId: 'run-1',
       },
-    }), /Only reading MCP tools/);
+    }), null, 'the board decides on a child of the run card');
+    assert.match(decide('mcp__agent-portal__workflow_board', { ...route, cardId: 'card-2' }), /Only reading MCP tools/, 'a child move without runId is refused by the guard');
     assert.match(decide('mcp__agent-portal__workflow_board', {
       ...route,
       force: true,
     }), /Only reading MCP tools/, 'force would start an orchestration past the active run of the card');
+  });
+
+  it('admits link and transition of another card under a run id, and refuses every other shape, directly and through call_tool', () => {
+    let guard = claudeRunGuard({ stage: 'orchestrate', workItemId: 'card-1' }, policy);
+    let decide = (tool, input) => decideToolUse({ tool_name: tool, tool_input: input }, guard, { admit: admitted });
+    let direct = (input) => decide('mcp__agent-portal__workflow_board', input);
+    let hub = (input) => decide('mcp__agent-portal__call_tool', { name: 'workflow_board', arguments: input });
+    let link = { action: 'link_dependency', cardId: 'card-3', runId: 'run-1', dependsOn: [{ cardId: 'card-2' }] };
+    let move = { action: 'transition', cardId: 'card-3', runId: 'run-1', toColumnId: 'orchestrate' };
+    for (let input of [link, move]) {
+      assert.equal(direct(input), null);
+      assert.equal(hub(input), null);
+    }
+    for (let input of [
+      { ...link, runId: undefined },
+      { ...link, runId: '  ' },
+      { ...move, runId: undefined },
+      { ...move, runId: 7 },
+      { ...move, force: true },
+      { ...move, extra: 'x' },
+      { ...link, cardId: 'card-1' },
+      { ...link, action: 'unlink_dependency' },
+      { action: 'enqueue', cardId: 'card-3', runId: 'run-1' },
+    ]) {
+      assert.match(direct(input), /Only reading MCP tools/, JSON.stringify(input));
+      assert.match(hub(input), /Only reading MCP tools/, JSON.stringify(input));
+    }
+    assert.match(decide('mcp__other-server__workflow_board', link), /Only reading MCP tools/);
+    let scope = claudeRunGuard({ stage: 'scope', workItemId: 'card-1' }, policy);
+    assert.match(decideToolUse({ tool_name: 'mcp__agent-portal__workflow_board', tool_input: link }, scope, { admit: admitted }), /Only reading MCP tools/);
+    for (let stage of ['execute', 'audit']) {
+      let other = claudeRunGuard({ stage, workItemId: 'card-1' }, policy);
+      assert.equal(decideToolUse({ tool_name: 'mcp__agent-portal__workflow_board', tool_input: link }, other, { admit: admitted }), null, `${stage} runs are refused by the board, not the guard`);
+    }
   });
 
   it('admits the planning record on the run card: roleChoice and skillSelections, directly and through the hub call_tool', () => {
