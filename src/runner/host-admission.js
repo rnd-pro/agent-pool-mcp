@@ -23,7 +23,7 @@
  *
  * @module agent-pool/runner/host-admission
  */
-import { getRateLimitCooldown, getSystemLoad } from './process-manager.js';
+import { getSystemLoad } from './process-manager.js';
 import { isProviderEnabled, readProviderSettings } from './provider-policy.js';
 import { availabilityRefusal } from './provider-availability.js';
 import { hostBudgetMode, readHostResourcesPolicy } from '../operations/profiles.js';
@@ -155,6 +155,7 @@ export function admissionRefusal(reason, message, {
  * @param {number} [options.maxConcurrent] configured limit, 0 = off
  * @param {number} [options.budgetPercent] current manual share of safe host capacity
  * @param {string|null} [options.provider] provider of the run: it must be enabled, and its 429 cooldown applies
+ * @param {string|null} [options.model] a limit of another model does not hold the run
  * @param {() => ReturnType<typeof getSystemLoad>} [options.readLoad] injectable for tests
  * @param {ReturnType<typeof readProviderSettings>} [options.providerSettings]
  * @param {number} [options.now]
@@ -166,6 +167,7 @@ export function evaluateHostAdmission({
   maxConcurrent = 0,
   budgetPercent = readHostResourcesPolicy().budgetPercent,
   provider = null,
+  model = null,
   readLoad = () => getSystemLoad({
     runningTaskCount,
     launchingTaskCount,
@@ -190,6 +192,7 @@ export function evaluateHostAdmission({
     // paid credits refuse for good, a used-up quota window waits for its reset.
     let unavailable = availabilityRefusal(provider, {
       now,
+      model,
     });
     if (unavailable) {
       return {
@@ -199,19 +202,6 @@ export function evaluateHostAdmission({
           now,
         }),
         ...(unavailable.terminal ? { terminal: true } : {}),
-      };
-    }
-    let cooldown = getRateLimitCooldown(provider);
-    if (cooldown.active) {
-      let label = cooldown.provider === '*' ? 'cooldown' : `"${cooldown.provider}" cooldown`;
-      return {
-        admitted: false,
-        ...admissionRefusal('cooldown',
-          `⏸️ Provider ${label} active until ${new Date(cooldown.until).toISOString()} after a 429/rate-limit response. Task not started.`,
-          {
-            until: cooldown.until,
-            now,
-          }),
       };
     }
   }

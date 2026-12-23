@@ -10,6 +10,7 @@
  * @module agent-pool/runner/model-watch
  */
 
+import { isReportedModel } from './claude-stream-events.js';
 import { readModelRouting } from './model-routing.js';
 import {
   claudeRunObservation,
@@ -46,7 +47,7 @@ export function createModelWatch({ route, subagentModel = null, provider = 'clau
   }
 
   function judge(model, isMain) {
-    if (!route?.model || typeof model !== 'string' || !model) return;
+    if (!route?.model || !isReportedModel(model)) return;
     let verdict = observedModelVerdict(model, {
       route,
       subagentModel: isMain ? null : subagentModel,

@@ -19,7 +19,7 @@ import { modelPoolModelIds } from './runner/model-pool-provider.js';
 import { selectStreamingRunner } from './runner/provider-runners.js';
 import { loadConfig } from './runner/config.js';
 import { runHistoryCleanup } from './runner/history-cleanup.js';
-import { getSystemLoad, getRateLimitCooldown, recordRateLimitFromResult } from './runner/process-manager.js';
+import { getSystemLoad, recordRateLimitFromResult } from './runner/process-manager.js';
 import { VALID_PROVIDERS, isValidProvider, unknownProviderMessage } from './runner/provider-registry.js';
 import { defaultProvider, isProviderEnabled, resolveProvider } from './runner/provider-policy.js';
 import { auditApprovalMode, resolveExecutionRoute, routeRefusalResult } from './runner/execution-route.js';
@@ -38,6 +38,7 @@ import { createTask, completeTask, failTask, formatTaskResult, getActiveTasks, g
 import { releaseSuspend, requestSuspend, runControlFile } from './runner/run-controls.js';
 import { requestWake } from './runner/run-wakes.js';
 import { admissionRefusalResult } from './runner/host-admission.js';
+import { availabilityRefusal } from './runner/provider-availability.js';
 import {
   admitAgent, adoptOrphanWaiters, admissionQueueSnapshot, registerAdmission, releaseUnstarted,
   removeWaiterSpec, writeWaiterSpec,
@@ -1103,13 +1104,72 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     authorization: args.model_authorization ?? null,
   });
   if (!routed.ok) return routeRefusalResult(routed.refusal);
-  const routedProfiles = routed.profiles;
-  const primaryRoute = routedProfiles[0];
-  const unguarded = unguardedWorkerRefusal(routedProfiles.map(profile => profile.provider), {
+  const primaryRoute = routed.profiles[0];
+  const accessScope = taskScopeOf(args.access_scope);
+  // The guard, effort and routing record of one attempt, built from the profile that starts: a fallback
+  // runs under the rules of a run that chose its profile directly. Inside a Claude Code run the policy
+  // governs its native sub-agents and, on an orchestrate-only stage, its tools (claude-run-guard.js).
+  const attemptOf = (profile) => {
+    const isClaude = profile.provider === 'claude';
+    const runGuard = claudeRunGuard({
+      stage: profile.routing.stage,
+      provider: profile.provider,
+      readOnly: args.read_only === true,
+      access: accessOfTaskScope(accessScope),
+      workItemId: accessScope?.workItemId ?? null,
+      commitDecisionCardId: accessScope?.commitDecisionCardId ?? null,
+    });
+    // The standing effort of the stage caps the requested one; the record says what the run gets.
+    const standing = isClaude ? runGuard.effort ?? null : null;
+    const effort = isClaude
+      ? boundedEffort(profile.reasoningEffort, standing)
+      : { effort: profile.reasoningEffort, lowered: null };
+    const routing = {
+      ...profile.routing,
+      ...(profile.provider !== primaryRoute.provider ? { fallback: true } : {}),
+      // The effort the route asks for and where it came from (a task override, the role's profile in the
+      // resource group, or the group); the effort the runner really used is recorded with the result.
+      ...(profile.reasoningEffort ? {
+        reasoningEffort: profile.reasoningEffort,
+        reasoningEffortSource: reasoningEffortSource(args, profile, resourceGroup, portalRoute),
+      } : {}),
+      ...(standing ? {
+        reasoningEffort: effort.effort,
+        ...(effort.lowered ? { requestedReasoningEffort: profile.reasoningEffort } : {}),
+      } : {}),
+      // The admission requirement is not evidence of the login actually used.
+      billingPolicy: readModelRouting().auth?.[profile.provider]?.mode ?? 'any',
+      billing: 'unknown',
+      ...(isClaude ? {
+        subagentModel: runGuard.subagents?.model ?? null,
+        orchestrateOnly: runGuard.orchestrateOnly,
+        readOnly: runGuard.readOnly,
+      } : {}),
+    };
+    return {
+      runGuard,
+      record: {
+        provider: profile.provider,
+        model: profile.model ?? null,
+        reasoningEffort: effort.effort ?? null,
+        routing,
+      },
+    };
+  };
+  const primaryAttempt = attemptOf(primaryRoute);
+  const unguarded = ({ provider }) => unguardedWorkerRefusal([provider], {
     stage: primaryRoute.routing.stage,
-    workItemId: taskScopeOf(args.access_scope)?.workItemId ?? null,
+    workItemId: accessScope?.workItemId ?? null,
+    restricted: resolvedMode === 'plan' || primaryAttempt.runGuard.orchestrateOnly || primaryAttempt.runGuard.readOnly,
   });
-  if (unguarded) return routeRefusalResult(unguarded);
+  const unguardedPrimary = unguarded(primaryRoute);
+  if (unguardedPrimary) return routeRefusalResult(unguardedPrimary);
+  const routedProfiles = routed.profiles.filter((profile) => {
+    const refusal = unguarded(profile);
+    if (refusal) routed.skipped.push(refusal);
+    // A resumed session moves to another provider only with a brief that replaces its history.
+    return !refusal && (profile.provider === primaryRoute.provider || !args.session_id || isNonEmptyString(args.fallback_prompt));
+  });
   if (primaryRoute.routing.deterministic) {
     return routeRefusalResult({
       kind: 'routing',
@@ -1135,6 +1195,9 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     project: args.admission_project ?? portalRoute?.projectId ?? null,
     priority: args.admission_priority ?? null,
     provider: primaryRoute.provider,
+    model: primaryRoute.model,
+    // The run itself skips the limited profile (runWithProfileFallback).
+    fallbacks: routedProfiles.slice(1).filter(profile => !providerRequirementError(profile.provider)),
     maxConcurrent: config.limits.maxConcurrent,
     groupKey: resourceGroup?.max_agents ? resourceGroupName : null,
     groupLimit: resourceGroup?.max_agents ?? null,
@@ -1263,45 +1326,6 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   const serverAssignedSlug = isNonEmptyString(args.verified_slug)
     ? args.verified_slug
     : (agentDef?.slug ?? (isNonEmptyString(args.agent_slug) ? args.agent_slug : null));
-  // The task's scope as the Portal resolved it at intake: the hub, the run guard and a consultation of this
-  // task use this one object (agent-access.js).
-  const accessScope = taskScopeOf(args.access_scope);
-  // Inside a Claude Code run the same policy governs its native sub-agents and, on an orchestrate-only
-  // stage, its tools (src/runner/claude-run-guard.js). The decision is recorded with the route.
-  const runGuard = claudeRunGuard({
-    stage: primaryRoute.routing.stage,
-    provider: primaryRoute.provider,
-    readOnly: args.read_only === true,
-    access: accessOfTaskScope(accessScope),
-    workItemId: accessScope?.workItemId ?? null,
-    commitDecisionCardId: accessScope?.commitDecisionCardId ?? null,
-  });
-  // The standing effort of the stage caps the requested one; the record says what the run gets.
-  const standing = primaryRoute.provider === 'claude' ? runGuard.effort ?? null : null;
-  let effort = primaryRoute.provider === 'claude'
-    ? boundedEffort(primaryRoute.reasoningEffort, standing)
-    : { effort: primaryRoute.reasoningEffort, lowered: null };
-  const routingRecord = {
-    ...primaryRoute.routing,
-    // The effort the route asks for and where it came from (a task override, the role's profile in the
-    // resource group, or the group); the effort the runner really used is recorded with the result.
-    ...(primaryRoute.reasoningEffort ? {
-      reasoningEffort: primaryRoute.reasoningEffort,
-      reasoningEffortSource: reasoningEffortSource(args, primaryRoute, resourceGroup, portalRoute),
-    } : {}),
-    ...(standing ? {
-      reasoningEffort: effort.effort,
-      ...(effort.lowered ? { requestedReasoningEffort: primaryRoute.reasoningEffort } : {}),
-    } : {}),
-    // The admission requirement is not evidence of the login actually used.
-    billingPolicy: readModelRouting().auth?.[primaryRoute.provider]?.mode ?? 'any',
-    billing: 'unknown',
-    ...(primaryRoute.provider === 'claude' ? {
-      subagentModel: runGuard.subagents?.model ?? null,
-      orchestrateOnly: runGuard.orchestrateOnly,
-      readOnly: runGuard.readOnly,
-    } : {}),
-  };
   const taskOpts = {
     prompt,
     fallbackPrompt,
@@ -1310,10 +1334,10 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     teamInstructions: isNonEmptyString(args.team_instructions) ? args.team_instructions : null,
     runContext: isNonEmptyString(args.run_context) ? args.run_context : null,
     stage: primaryRoute.routing.stage,
-    runGuard,
+    runGuard: primaryAttempt.runGuard,
     hardTimeoutSeconds: routeLimits.hardSeconds,
     model: primaryRoute.model,
-    reasoningEffort: effort.effort,
+    reasoningEffort: primaryAttempt.record.reasoningEffort,
     serviceTier: normalizeServiceTier(
       args.serviceTier
       ?? args.service_tier
@@ -1361,11 +1385,8 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       agentDef?.icon, agentDef?.color,
       resourceGroupName,
       {
-        provider,
-        model: taskOpts.model ?? null,
-        routing: routingRecord,
+        ...primaryAttempt.record,
         accessScope,
-        reasoningEffort: standing ? effort.effort : taskOpts.reasoningEffort ?? null,
         serviceTier: taskOpts.serviceTier ?? null,
         runner: args.runner ?? null,
         skill: args.skill ?? null,
@@ -1393,20 +1414,21 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     taskOpts.taskSecret = null;
   }
 
+  const preflightOf = (profile, index) => preflightAttempt({
+    route: profile.routing,
+    approvalMode: resolvedMode,
+    authorization: args.model_authorization ?? null,
+    source: index === 0 ? 'delegate_task' : `delegate_task fallback profile ${index + 1}`,
+  });
+
   async function runWithProfileFallback() {
     let lastResult = null;
     for (let index = 0; index < routedProfiles.length; index++) {
       let profile = routedProfiles[index];
       let requirementError = providerRequirementError(profile.provider);
-      let cooling = getRateLimitCooldown(profile.provider);
       // The route and the provider's login and quota again right before this attempt starts: a policy
       // edit or a new availability report since the task was accepted applies to it.
-      let preflight = preflightAttempt({
-        route: profile.routing,
-        approvalMode: resolvedMode,
-        authorization: args.model_authorization ?? null,
-        source: index === 0 ? 'delegate_task' : `delegate_task fallback profile ${index + 1}`,
-      });
+      let preflight = preflightOf(profile, index);
       let result;
 
       if (requirementError) {
@@ -1419,9 +1441,9 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
           attempt: index + 1,
         });
         result = makeProviderFailureResult(preflight.message);
-      } else if (cooling.active) {
-        result = makeProviderFailureResult(`provider ${profile.provider} cooling down after a rate limit until ${new Date(cooling.until).toISOString()}`);
       } else {
+        let attempt = attemptOf(profile);
+        Object.assign(getTask(taskId) ?? {}, attempt.record);
         let runFn = selectStreamingRunner(profile.provider, taskId);
         let switchedProvider = index > 0 && profile.provider !== provider;
         if (readDirs.dirs.length && profile.provider !== READ_DIRS_PROVIDER) {
@@ -1434,6 +1456,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
         }
         let attemptOpts = {
           ...taskOpts,
+          runGuard: attempt.runGuard,
           prompt: switchedProvider ? (taskOpts.fallbackPrompt ?? taskOpts.prompt) : taskOpts.prompt,
           model: profile.model,
           reasoningEffort: profile.reasoningEffort,
@@ -1452,7 +1475,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
           result = makeProviderFailureResult(err.message || 'provider runner failed');
         }
         if (result) result.provider = profile.provider;
-        let routeCheck = checkAttemptRoute(result, profile.routing, runGuard);
+        let routeCheck = checkAttemptRoute(result, profile.routing, attempt.runGuard);
         // Runners that cannot observe their effort leave it null: "not reported", never the requested value.
         if (result && !result.effortCheck) result.effortCheck = effortCheck(profile.reasoningEffort ?? null, null);
         // A run the live model check stopped reported its violation already (claude-runner.js).
@@ -1472,12 +1495,19 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
         if (routeCheck.stop) return result;
       }
 
-      // A failed attempt that reports a rate limit opens a cooldown for its provider only.
-      if (!cooling.active) recordRateLimitFromResult(result, profile.provider);
+      // A failed attempt that reports a rate limit holds back its provider only.
+      // A limit the provider reported itself is kept already, for its own window and models only.
+      let limit = () => availabilityRefusal(profile.provider, { model: profile.model });
+      if (preflight.ok && limit()?.reason !== 'quota') recordRateLimitFromResult(result, profile.provider);
       lastResult = result;
       let task = getTask(taskId);
+      // A limited provider answers with its limit text: that is not the work of a run.
+      let refusal = isFailedRunResult(result) ? limit() : null;
+      let limited = refusal?.terminal === false;
+      // The caller's retry cap skips a run that ended here: only a limit the provider reported and the pool keeps.
+      if (result) result.providerLimit = limited && refusal.reported ? { until: refusal.until } : undefined;
       let unsafeRetry = task?.status !== 'running' || (taskOpts.sessionId && task.pid)
-        || result?.stopped || result?.suspended || result?.response
+        || result?.stopped || result?.suspended || (result?.response && !limited)
         || result?.toolCalls?.length || result?.toolResults?.length;
       if (unsafeRetry || !isFailedRunResult(result) || index >= routedProfiles.length - 1) {
         return result;
@@ -1505,6 +1535,9 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       taskId,
     });
   }
+  // The answer names the profile that starts, which is a later one while the provider of the first is limited.
+  const starting = attemptOf(routedProfiles.find((profile, index) =>
+    !providerRequirementError(profile.provider) && preflightOf(profile, index).ok) ?? primaryRoute).record;
   startWhenAdmitted(taskId, admission, () => admitAgent(admissionRequest), { admissionId: ledgerAdmissionId })
     .then(async (started) => {
       removeWaiterSpec(ledgerAdmissionId);
@@ -1531,11 +1564,11 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     ? buildAvailableGroupsSummary(cwd, { excludeName: resourceGroupName, requestedCount: 1 })
     : '';
   const waitInfo = admission.admitted ? '' : `\n\nWaiting for capacity, starts automatically: ${admission.message}${groupAlternatives}`;
-  const readDirsApplied = provider === READ_DIRS_PROVIDER;
+  const readDirsApplied = starting.provider === READ_DIRS_PROVIDER;
   const readDirsInfo = readDirs.dirs.length && !readDirsApplied
-    ? `\n- **Read directories**: ignored, ${provider} cannot limit a directory to reading`
+    ? `\n- **Read directories**: ignored, ${starting.provider} cannot limit a directory to reading`
     : '';
-  const routeInfo = `\n- **Model**: ${provider}/${taskOpts.model ?? 'none'} (${primaryRoute.routing.source}: ${primaryRoute.routing.reason})`;
+  const routeInfo = `\n- **Model**: ${starting.provider}/${starting.model ?? 'none'} (${starting.routing.source}: ${starting.routing.reason})`;
 
   return {
     content: [{
@@ -1545,7 +1578,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     structuredContent: {
       taskId,
       routing: {
-        ...routingRecord,
+        ...starting.routing,
         skippedProfiles: routed.skipped,
       },
       ...(readDirs.dirs.length ? {

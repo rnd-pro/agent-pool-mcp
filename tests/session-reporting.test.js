@@ -88,6 +88,17 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id, status:
     assert.deepEqual(notified, ['agy-session-1']);
   });
 
+  it('believes a limit of the antigravity result, not a JSON line of its output', async () => {
+    let { runAntigravityStreaming } = await import('../src/runner/antigravity-runner.js');
+    let limitOf = async line => {
+      writeFakeBinary('agy', `console.log(${JSON.stringify(JSON.stringify(line))}); process.exitCode = 1;`);
+      return (await runAntigravityStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5, approvalMode: 'yolo' })).providerLimit;
+    };
+    let limit = 'HTTP 429, Retry-After: 7200';
+    assert.equal(await limitOf({ type: 'error', message: limit }), undefined);
+    assert.ok((await limitOf({ event: 'result', result: { status: 'ERROR', error: limit } })).until > Date.now());
+  });
+
   for (let provider of ['kimi', 'opencode']) {
     it(`replaces a missing ${provider} session once with the full brief and same grants`, async t => {
       let { selectStreamingRunner } = await import('../src/runner/provider-runners.js');

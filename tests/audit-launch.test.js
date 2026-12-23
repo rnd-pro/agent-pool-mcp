@@ -11,7 +11,7 @@ const ENV_KEYS = [
   'PORTAL_CONFIG_DIR',
   'AGENT_PORTAL_MEMORY_ROOT',
   'AGENT_POOL_DEPTH',
-  'AGENT_POOL_COOLDOWN_FILE',
+  'AGENT_POOL_AVAILABILITY_FILE',
   'AGENT_POOL_ADMISSION',
   'AGENT_POOL_PROVIDERS',
   'AGENT_POOL_MODEL_ROUTING',
@@ -71,7 +71,7 @@ describe('launch of an audit and the mode text of a run', () => {
       AGENT_PORTAL_CONFIG_DIR: root,
       PORTAL_CONFIG_DIR: root,
       AGENT_PORTAL_MEMORY_ROOT: path.join(root, 'memory'),
-      AGENT_POOL_COOLDOWN_FILE: path.join(root, 'cooldown.json'),
+      AGENT_POOL_AVAILABILITY_FILE: path.join(root, 'availability.json'),
       AGENT_POOL_ADMISSION: 'off',
       PATH: `${bin}${path.delimiter}${process.env.PATH}`,
     });
@@ -114,6 +114,11 @@ describe('launch of an audit and the mode text of a run', () => {
     assert.equal(mode, 'acceptEdits');
     assert.doesNotMatch(prompt, /require approval/);
     assert.match(prompt, /run shell commands/);
+  });
+
+  it('keeps an OpenCode run in plan mode from writing', () => {
+    let { edit, bash } = openCodePermissionsForRun({ approvalMode: 'plan', stage: 'delegate' });
+    assert.deepEqual([edit, bash], ['deny', 'deny']);
   });
 
   it('gives OpenCode the process rules in execute and audit runs', () => {

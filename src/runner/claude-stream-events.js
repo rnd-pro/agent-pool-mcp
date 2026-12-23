@@ -174,6 +174,20 @@ function runInitEvent(event) {
 }
 
 /**
+ * The `model` of an assistant message Claude Code writes itself (an API error, a usage limit): no model
+ * answered, so it is no evidence of one.
+ */
+const CLI_MESSAGE_MODEL = '<synthetic>';
+
+/**
+ * @param {unknown} model
+ * @returns {boolean} whether an assistant message's `model` names a model that answered
+ */
+export function isReportedModel(model) {
+  return typeof model === 'string' && model !== '' && model !== CLI_MESSAGE_MODEL;
+}
+
+/**
  * A stateful normalizer for one run: it remembers the model of each thread (main, and each native sub-agent
  * by its Agent call id) to report a model only when it first appears or changes, and the tool name of each
  * call so its result names it.
@@ -192,7 +206,7 @@ export function createClaudeStreamNormalizer({ requestedModel = null, subagentMo
   let rateLimitState = null;
 
   function modelEvent(model, parentToolUseId) {
-    if (typeof model !== 'string' || !model) return null;
+    if (!isReportedModel(model)) return null;
     let thread = parentToolUseId || 'main';
     let previous = threadModels.get(thread) ?? null;
     if (previous === model) return null;

@@ -1,13 +1,15 @@
 // Launch preflight, login and quota checks and the observed-model check on the delegate tool surface,
 // with a stub Claude Code CLI that replays stream-json events shaped like a real run's (system/init
 // apiKeySource, rate_limit_event, assistant message.model, result.modelUsage).
-import { describe, it, before, after } from 'node:test';
+import { describe, it, before, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { builtInModelRouting, mergeModelRouting } from '../src/runner/model-routing.js';
+import { createModelWatch } from '../src/runner/model-watch.js';
+import { recordRateLimitFromResult } from '../src/runner/process-manager.js';
 import {
   availabilityRefusal,
   claudeRunObservation,
@@ -158,13 +160,12 @@ describe('launch preflight, login and quota, and observed models', () => {
       `  }`,
       `}, toolCallMs);`,
     ].join('\n'), { mode: 0o755 });
-    for (let key of ['AGENT_PORTAL_CONFIG_DIR', 'PORTAL_CONFIG_DIR', 'AGENT_POOL_DEPTH', 'PATH', 'AGENT_POOL_COOLDOWN_FILE', 'AGENT_POOL_ADMISSION', 'AGENT_POOL_PROVIDERS', 'AGENT_POOL_MODEL_ROUTING', 'PORTAL_MCP_URL', 'PORTAL_MODE', 'AGENT_POOL_AVAILABILITY_FILE']) {
+    for (let key of ['AGENT_PORTAL_CONFIG_DIR', 'PORTAL_CONFIG_DIR', 'AGENT_POOL_DEPTH', 'PATH', 'AGENT_POOL_ADMISSION', 'AGENT_POOL_PROVIDERS', 'AGENT_POOL_MODEL_ROUTING', 'PORTAL_MCP_URL', 'PORTAL_MODE', 'AGENT_POOL_AVAILABILITY_FILE']) {
       previous[key] = process.env[key];
     }
     process.env.AGENT_PORTAL_CONFIG_DIR = PORTAL_HOME;
     process.env.PORTAL_CONFIG_DIR = PORTAL_HOME;
     process.env.AGENT_POOL_DEPTH = '0';
-    process.env.AGENT_POOL_COOLDOWN_FILE = path.join(TEST_CWD, 'cooldown.json');
     process.env.AGENT_POOL_ADMISSION = 'off';
     process.env.AGENT_POOL_AVAILABILITY_FILE = AVAILABILITY;
     process.env.PATH = `${STUB_BIN}${path.delimiter}${process.env.PATH}`;
@@ -183,6 +184,21 @@ describe('launch preflight, login and quota, and observed models', () => {
       profiles: [
         { provider: 'claude', model: HAIKU },
         { provider: 'claude', model: SONNET },
+      ],
+    });
+    createGroup(PROJECT, {
+      name: 'claude-then-mock',
+      profiles: [
+        { provider: 'claude', model: HAIKU },
+        { provider: 'mock' },
+      ],
+    });
+    createGroup(PROJECT, {
+      name: 'no-rotation',
+      rotation_mode: 'round_robin',
+      profiles: [
+        { provider: 'claude', model: HAIKU },
+        { provider: 'mock' },
       ],
     });
   });
@@ -235,6 +251,212 @@ describe('launch preflight, login and quota, and observed models', () => {
     assert.equal(availabilityRefusal('claude', { policy, env, now: resetsAt * 1000 + 1 }), null, 'the window has reset');
   });
 
+  it('waits longer with each limit that names no reset, up to an hour, and starts over after an allowed report', () => {
+    let env = { AGENT_POOL_AVAILABILITY_FILE: path.join(TEST_CWD, 'unknown-reset.json') };
+    let now = Date.UTC(2026, 11, 13, 4, 30);
+    let policy = builtInModelRouting();
+    let reject = () => recordProviderObservation('claude', claudeRunObservation([rateLimit({ status: 'rejected', resetsAt: undefined })]), { env, now });
+    let waits = [];
+    for (let step = 0; step < 6; step++) {
+      reject();
+      reject();
+      let refusal = availabilityRefusal('claude', { policy, env, now });
+      assert.equal(refusal.reason, 'cooldown');
+      assert.equal(refusal.terminal, false);
+      waits.push((refusal.until - now) / 60_000);
+      now = refusal.until;
+      assert.equal(availabilityRefusal('claude', { policy, env, now }), null);
+    }
+    assert.deepEqual(waits, [5, 10, 20, 40, 60, 60]);
+    recordProviderObservation('claude', claudeRunObservation([rateLimit()]), { env, now });
+    reject();
+    assert.equal(availabilityRefusal('claude', { policy, env, now }).until, now + 5 * 60_000);
+  });
+
+  it('keeps a known limit when another window reports allowed', () => {
+    let env = { AGENT_POOL_AVAILABILITY_FILE: path.join(TEST_CWD, 'two-windows.json') };
+    let now = Date.UTC(2026, 11, 13, 4, 30);
+    let policy = builtInModelRouting();
+    let resetsAt = now / 1000 + 3600;
+    let record = info => recordProviderObservation('claude', claudeRunObservation([rateLimit(info)]), { env, now });
+    record({ status: 'rejected', rateLimitType: 'seven_day', resetsAt });
+    record({ rateLimitType: 'five_hour' });
+    assert.equal(availabilityRefusal('claude', { policy, env, now }).until, resetsAt * 1000);
+    record({ rateLimitType: 'seven_day' });
+    assert.equal(availabilityRefusal('claude', { policy, env, now }), null);
+  });
+
+  it('makes the next launch wait after an overload, longer each time, and honours its Retry-After', async () => {
+    fs.rmSync(AVAILABILITY, { force: true });
+    let fail = text => recordRateLimitFromResult({ exitCode: 1, errors: [text] }, 'claude');
+    assert.equal(fail('SyntaxError at src/example.js:529:5'), false);
+    assert.equal(fail('API Error: 529 {"type":"error","error":{"type":"overloaded_error"}}'), true);
+    let refusal = admission.evaluateHostAdmission({ provider: 'claude' });
+    assert.equal(refusal.reason, 'cooldown');
+    assert.ok(refusal.retryAfterMs > 50_000 && refusal.retryAfterMs <= 60_000);
+    assert.equal(availabilityRefusal('codex'), null);
+    let store = JSON.parse(fs.readFileSync(AVAILABILITY, 'utf8'));
+    store.claude.limits[0].until = Date.now() - 1;
+    fs.writeFileSync(AVAILABILITY, JSON.stringify(store));
+    fail('API Error: 529 overloaded_error');
+    assert.ok(admission.evaluateHostAdmission({ provider: 'claude' }).retryAfterMs > 110_000);
+    fs.rmSync(AVAILABILITY, { force: true });
+    fail('API Error: 529 overloaded_error, Retry-After: 600');
+    assert.ok(admission.evaluateHostAdmission({ provider: 'claude' }).retryAfterMs > 590_000);
+    fs.rmSync(AVAILABILITY, { force: true });
+  });
+
+  it('starts the next profile of the group when the first is used up, once per admission id', async () => {
+    fs.rmSync(AVAILABILITY, { force: true });
+    recordProviderObservation('claude', claudeRunObservation([rateLimit({ status: 'rejected', resetsAt: Math.floor(Date.now() / 1000) + 3600 })]));
+    let before = launches().length;
+    let args = { cwd: PROJECT, prompt: 'p', context_mode: 'off', route: portalRoute(), admission_id: 'limited-1', resource_group: 'claude-then-mock' };
+    let [first, retry] = await Promise.all([callTool('delegate_task', args), callTool('delegate_task', args)]);
+    assert.equal(first.structuredContent.taskId, retry.structuredContent.taskId);
+    let task = results.getTask(await settle(first));
+    assert.equal(task.status, 'done');
+    assert.equal(task.liveEvents.filter(event => event.type === 'provider_fallback').length, 1);
+    assert.equal(launches().length, before, 'the used-up provider was not asked');
+
+    let refusal = async extra => (await callTool('delegate_task', { ...args, admission_id: 'limited-2', ...extra })).structuredContent.admission?.reason;
+    assert.equal(await refusal({ resource_group: 'two-claude' }), 'quota', 'the group has no other provider');
+    assert.equal(await refusal({ resource_group: 'no-rotation' }), 'quota');
+    assert.equal(await refusal({ session_id: 'stub-session' }), 'quota', 'no brief replaces the history of the session');
+    fs.rmSync(AVAILABILITY, { force: true });
+  });
+
+  it('moves on when a run ends with only the limit text, and stays after a tool call', async () => {
+    let limit = [init(), rateLimit({ status: 'rejected', resetsAt: Math.floor(Date.now() / 1000) + 3600 })];
+    let failed = { ...result([]), is_error: true, result: 'usage limit' };
+    let toolCall = { ...assistant(HAIKU), message: { id: 't', model: HAIKU, content: [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }] } };
+    for (let [events, status] of [[[...limit, assistant('<synthetic>'), failed], 'done'], [[init(), toolCall, limit[1], failed], 'error']]) {
+      fs.rmSync(AVAILABILITY, { force: true });
+      script(events);
+      let taskId = await settle(await callTool('delegate_task', { cwd: PROJECT, prompt: 'p', context_mode: 'off', resource_group: 'claude-then-mock' }));
+      assert.equal(results.getTask(taskId).status, status);
+    }
+    fs.rmSync(AVAILABILITY, { force: true });
+  });
+
+  describe('a fallback runs under the rules of its own profile', () => {
+    let agentRuns = path.join(TEST_CWD, 'agents.log');
+    let limited = () => recordProviderObservation('claude', claudeRunObservation([rateLimit({
+      status: 'rejected',
+      resetsAt: Math.floor(Date.now() / 1000) + 3600,
+    })]));
+    let runs = () => fs.existsSync(agentRuns) ? fs.readFileSync(agentRuns, 'utf8').trim().split('\n') : [];
+    let delegate = async (args, tool = 'delegate_task') => {
+      let response = await callTool(tool, { cwd: PROJECT, prompt: 'p', context_mode: 'off', wait_for_capacity: false, ...args });
+      await settle(response);
+      return response;
+    };
+
+    before(async () => {
+      let answer = {
+        kimi: [{ role: 'assistant', content: 'ok' }],
+        codex: [
+          { type: 'thread.started', thread_id: 'stub' },
+          { type: 'turn.failed', error: { message: "You've hit your usage limit. Try again in 3 days 4 hours." } },
+        ],
+      };
+      for (let [name, events] of Object.entries(answer)) {
+        fs.writeFileSync(path.join(STUB_BIN, name), [
+          '#!/usr/bin/env node',
+          `require('node:fs').appendFileSync(${JSON.stringify(agentRuns)}, '${name}\\n');`,
+          `for (let event of ${JSON.stringify(events)}) console.log(JSON.stringify(event));`,
+        ].join('\n'), { mode: 0o755 });
+      }
+      let { createGroup } = await import('../src/tools/groups.js');
+      createGroup(PROJECT, { name: 'claude-then-kimi', profiles: [{ provider: 'claude', model: SONNET }, { provider: 'kimi', model: 'kimi-code/k3' }] });
+      createGroup(PROJECT, { name: 'codex-then-claude', profiles: [{ provider: 'codex', model: 'gpt-6.2-sol' }, { provider: 'claude', model: SONNET }] });
+    });
+    beforeEach(() => {
+      writePolicy({ disabledModels: ['claude-opus-5-5'] });
+      process.env.AGENT_POOL_PROVIDERS = 'claude,codex,kimi';
+      for (let file of [AVAILABILITY, agentRuns]) fs.rmSync(file, { force: true });
+    });
+    after(() => {
+      delete process.env.AGENT_POOL_PROVIDERS;
+      writePolicy({});
+      fs.rmSync(AVAILABILITY, { force: true });
+    });
+
+    it('starts no run that may not write on a provider without a guard, first or as a fallback', async () => {
+      let limitedRun = [init('none', SONNET), rateLimit({ status: 'rejected', resetsAt: Math.floor(Date.now() / 1000) + 3600 }), { ...result([]), is_error: true, result: 'usage limit' }];
+      for (let [args, tool] of [
+        [{ stage: 'audit', read_only: true }],
+        [{ stage: 'orchestrate' }],
+        [{}, 'delegate_task_readonly'],
+      ]) {
+        limited();
+        let refused = await delegate({ ...args, resource_group: 'claude-then-kimi' }, tool);
+        assert.equal(refused.structuredContent.admission.reason, 'quota', 'waits for the reset');
+        fs.rmSync(AVAILABILITY, { force: true });
+        script(limitedRun);
+        let ended = await delegate({ ...args, resource_group: 'claude-then-kimi' }, tool);
+        assert.equal(results.getTask(ended.structuredContent.taskId).status, 'error');
+        let direct = await delegate({ ...args, provider: 'kimi', model: 'kimi-code/k3' }, tool);
+        assert.equal(direct.structuredContent.routing.reason, 'unguarded_worker');
+      }
+      assert.deepEqual(runs(), []);
+      limited();
+      let execute = await delegate({ stage: 'execute', resource_group: 'claude-then-kimi' });
+      assert.equal(results.getTask(execute.structuredContent.taskId).status, 'done');
+      assert.deepEqual(runs(), ['kimi'], 'a run without a guard requirement still falls back');
+      let { provider, model, fallback } = execute.structuredContent.routing;
+      assert.deepEqual({ provider, model, fallback }, { provider: 'kimi', model: 'kimi-code/k3', fallback: true }, 'the answer names what started');
+      assert.match(execute.content[0].text, /\*\*Model\*\*: kimi\/kimi-code\/k3/);
+    });
+
+    it('builds the guard, models, billing and record from the profile that starts', async () => {
+      script([init('none', SONNET), assistant(SONNET), result([SONNET])]);
+      let before = launches().length;
+      let direct = results.getTask((await delegate({ stage: 'execute', provider: 'claude', model: SONNET })).structuredContent.taskId);
+      let fallback = results.getTask((await delegate({ stage: 'execute', resource_group: 'codex-then-claude' })).structuredContent.taskId);
+      assert.deepEqual(runs(), ['codex']);
+      let [chosen, fallen] = launches().slice(before).map(({ argv }) => JSON.parse(argv[argv.indexOf('--settings') + 1]));
+      assert.ok(chosen.availableModels.length);
+      assert.deepEqual(fallen.availableModels, chosen.availableModels);
+      assert.equal(fallen.enforceAvailableModels, chosen.enforceAvailableModels);
+      let recordOf = ({ provider, model, routing }) => ({
+        provider, model, billingPolicy: routing.billingPolicy, subagentModel: routing.subagentModel, routed: routing.model,
+      });
+      assert.deepEqual(recordOf(fallback), recordOf(direct));
+      let codex = availabilityRefusal('codex');
+      assert.equal(codex.reason, 'quota', 'the limit Codex named itself is kept until its reset');
+      assert.ok(codex.until > Date.now() + 75 * 3_600_000);
+      let next = await delegate({ stage: 'execute', provider: 'codex', model: 'gpt-6.2-sol' });
+      assert.equal(next.structuredContent.admission.reason, 'quota');
+      assert.deepEqual(runs(), ['codex'], 'Codex was not asked again');
+    });
+
+    it('marks a failed run that ended on a limit its provider reported, not one that quotes a limit', async () => {
+      let failedRun = events => async () => {
+        script([init('none', SONNET), ...events]);
+        return results.getTask((await delegate({ stage: 'execute', provider: 'claude', model: SONNET })).structuredContent.taskId).result.providerLimit;
+      };
+      let quoted = { ...result([]), is_error: true, result: 'AssertionError: rate limit exceeded should answer 429' };
+      assert.equal(await failedRun([quoted])(), undefined);
+      fs.rmSync(AVAILABILITY, { force: true });
+      let resetsAt = Math.floor(Date.now() / 1000) + 3600;
+      assert.deepEqual(await failedRun([rateLimit({ status: 'rejected', resetsAt }), { ...quoted, result: 'stopped' }])(), { until: resetsAt * 1000 });
+    });
+  });
+
+  it('holds back only the model whose own window is used up', async () => {
+    fs.rmSync(AVAILABILITY, { force: true });
+    let resetsAt = Math.floor(Date.now() / 1000) + 3600;
+    script([init(), rateLimit({ status: 'rejected', rateLimitType: 'seven_day_haiku', resetsAt }), { ...result([]), is_error: true, result: '429 rate_limit_error' }]);
+    let before = launches().length;
+    await settle(await callTool('delegate_task', { cwd: PROJECT, prompt: 'p', context_mode: 'off', resource_group: 'two-claude' }));
+    let models = launches().slice(before).map(({ argv }) => argv[argv.indexOf('--model') + 1]);
+    assert.deepEqual(models, [HAIKU, SONNET], 'the other model of the provider was tried');
+    let refusal = model => availabilityRefusal('claude', { model })?.reason;
+    // The other model answered 429 in words only: a wait of a minute, not of its window.
+    assert.deepEqual([refusal(HAIKU), refusal(SONNET), refusal(undefined)], ['quota', 'cooldown', 'quota']);
+    fs.rmSync(AVAILABILITY, { force: true });
+  });
+
   it('keeps a group choice bound to the selected model and stage during admission', async () => {
     let before = launches().length;
     let profile = { provider: 'claude', model: HAIKU };
@@ -250,7 +472,7 @@ describe('launch preflight, login and quota, and observed models', () => {
   });
 
   it('returns the live task on a board retry without launching twice or disclosing it to another project', async () => {
-    script([init(), assistant(HAIKU), result([HAIKU])]);
+    script([init(), assistant(HAIKU), result([HAIKU])], { holdMs: 1500 }); // the slot is held only while the run lives
     let before = launches().length;
     let args = { cwd: PROJECT, prompt: 'p', context_mode: 'off', admission_id: 'same-slot', route: portalRoute() };
     let [first, retry] = await Promise.all([callTool('delegate_task', args), callTool('delegate_task', args)]);
@@ -309,6 +531,29 @@ describe('launch preflight, login and quota, and observed models', () => {
     assert.equal(next.reason, 'auth_mode');
     assert.equal(next.terminal, true);
     fs.rmSync(AVAILABILITY, { force: true });
+  });
+
+  it('takes a message the CLI wrote itself for no model, and still stops an unlisted one', async () => {
+    fs.rmSync(AVAILABILITY, { force: true });
+    let resetsAt = Math.floor(Date.now() / 1000) + 3600;
+    let limitText = "You've hit your session limit";
+    let failed = { ...result([]), is_error: true, result: limitText };
+    script([init(), rateLimit({ status: 'rejected', resetsAt }), assistant('<synthetic>'), failed]);
+    let taskId = await settle(await callTool('delegate_task', { cwd: PROJECT, prompt: 'p', context_mode: 'off', route: portalRoute() }));
+    let task = results.getTask(taskId);
+    assert.equal(task.status, 'error');
+    assert.match(task.error, /session limit/);
+    assert.deepEqual(task.result.stats.observed.models, []);
+    assert.doesNotMatch(JSON.stringify(task.liveEvents), /route_violation|<synthetic>/);
+    assert.equal(admission.evaluateHostAdmission({ provider: 'claude' }).reason, 'quota');
+    fs.rmSync(AVAILABILITY, { force: true });
+
+    for (let model of ['synthetic', '<synthetic>-2', 'unlisted-model']) {
+      let stops = [];
+      let watch = createModelWatch({ route: portalRoute(), onStop: stop => stops.push(stop), policy: builtInModelRouting(), record: false });
+      watch.observe(assistant(model));
+      assert.equal(stops[0]?.reason, 'model_unauthorized', model);
+    }
   });
 
   it('stops a run on an unauthorized model at its first report, without a fallback, and records requested and actual', async () => {

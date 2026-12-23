@@ -136,13 +136,13 @@ describe('enabled-provider and model routing policies on every pool launch path'
         `process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', result: 'ok', num_turns: 1 }) + '\\n');`,
       ].join('\n'), { mode: 0o755 });
     }
-    for (let key of ['AGENT_PORTAL_CONFIG_DIR', 'PORTAL_CONFIG_DIR', 'AGENT_POOL_DEPTH', 'PATH', 'AGENT_POOL_COOLDOWN_FILE', 'AGENT_POOL_ADMISSION', 'AGENT_POOL_PROVIDERS', 'AGENT_POOL_MODEL_ROUTING', 'PORTAL_MCP_URL', 'PORTAL_MODE']) {
+    for (let key of ['AGENT_PORTAL_CONFIG_DIR', 'PORTAL_CONFIG_DIR', 'AGENT_POOL_DEPTH', 'PATH', 'AGENT_POOL_AVAILABILITY_FILE', 'AGENT_POOL_ADMISSION', 'AGENT_POOL_PROVIDERS', 'AGENT_POOL_MODEL_ROUTING', 'PORTAL_MCP_URL', 'PORTAL_MODE']) {
       previous[key] = process.env[key];
     }
     process.env.AGENT_PORTAL_CONFIG_DIR = PORTAL_HOME;
     process.env.PORTAL_CONFIG_DIR = PORTAL_HOME;
     process.env.AGENT_POOL_DEPTH = '0';
-    process.env.AGENT_POOL_COOLDOWN_FILE = path.join(TEST_CWD, 'cooldown.json');
+    process.env.AGENT_POOL_AVAILABILITY_FILE = path.join(TEST_CWD, 'availability.json');
     process.env.AGENT_POOL_ADMISSION = 'off';
     process.env.PATH = `${STUB_BIN}${path.delimiter}${process.env.PATH}`;
     for (let key of ['AGENT_POOL_PROVIDERS', 'AGENT_POOL_MODEL_ROUTING', 'PORTAL_MCP_URL', 'PORTAL_MODE']) delete process.env[key];

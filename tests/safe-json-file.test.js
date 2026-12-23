@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { SafeFileError, createSafeJsonFile } from '../src/isolation/safe-json-file.js';
+import { SafeFileError, createSafeJsonFile, withExclusiveLock } from '../src/isolation/safe-json-file.js';
 
 const MODULE_URL = pathToFileURL(path.resolve('src/isolation/safe-json-file.js')).href;
 const SECRET = 'sentinel-secret-value-0001';
@@ -171,6 +171,18 @@ describe('safe JSON settings file', () => {
     let store = createSafeJsonFile({ file });
     assert.equal(store.read().value.count, 75);
     assert.equal(store.history().length, 75);
+  });
+
+  it('breaks a lock left without a readable pid, not one just created', () => {
+    let lock = path.join(dir, 'empty.lock');
+    for (let content of ['', '{"pid":']) {
+      fs.writeFileSync(lock, content);
+      assert.throws(() => withExclusiveLock(lock, () => true, 100), { code: 'lock-timeout' });
+      let old = new Date(Date.now() - 5000);
+      fs.utimesSync(lock, old, old);
+      assert.equal(withExclusiveLock(lock, () => true, 100), true);
+      assert.equal(fs.existsSync(lock), false);
+    }
   });
 
   it('keeps a valid file when a writer is killed mid-run, and the next writer recovers the lock', async () => {

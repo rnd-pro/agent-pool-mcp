@@ -38,6 +38,8 @@ admissionEvents.setMaxListeners(0);
  * @property {string|null} [project]
  * @property {unknown} [priority]
  * @property {string|null} [provider]
+ * @property {string|null} [model]
+ * @property {Array<{provider: string, model?: string|null}>} [fallbacks] the group's next profiles, for a limited `provider`
  * @property {number} [maxConcurrent] configured limit, 0 = off
  * @property {string|null} [groupKey] resource group of the run
  * @property {number|null} [groupLimit] its max_agents
@@ -201,6 +203,24 @@ export function decideAdmission(ledger, request, holder, evaluate) {
 }
 
 /**
+ * The decision for the first profile whose provider has no limit: a used-up one passes the start on to the
+ * next. While every one waits, the refusal of the one that resets first.
+ *
+ * @param {Array<{provider: string|null}>} profiles in the group's order
+ * @param {(profile: {provider: string|null}) => ReturnType<typeof evaluateHostAdmission>} decide
+ * @returns {ReturnType<typeof evaluateHostAdmission>}
+ */
+function firstAvailable([primary, ...fallbacks], decide) {
+  let decision = decide(primary);
+  for (let profile of fallbacks) {
+    if (decision.admitted || decision.waitClass !== 'quota') return decision;
+    let next = decide(profile);
+    if (!next.terminal && (next.admitted || next.waitClass !== 'quota' || next.until < decision.until)) decision = next;
+  }
+  return decision;
+}
+
+/**
  * Ask for one agent slot now. Admitted: the slot is reserved (redeemed at spawn, released at the task's
  * end). Refused: the request is a waiter, ordered against every other launcher's waiters.
  * @param {AdmissionRequest} request
@@ -212,13 +232,14 @@ export function decideAdmission(ledger, request, holder, evaluate) {
 export async function admitAgent(request, { ledger = getSlotLedger(), evaluate = evaluateHostAdmission } = {}) {
   try {
     return await ledger.transaction((data, holder) => decideAdmission(data, request, holder,
-      (runningTaskCount, launchingTaskCount) => evaluate({
+      (runningTaskCount, launchingTaskCount) => firstAvailable([request, ...(request.fallbacks ?? [])], profile => evaluate({
         runningTaskCount,
         launchingTaskCount,
         maxConcurrent: request.maxConcurrent ?? 0,
-        provider: request.provider ?? null,
+        provider: profile.provider ?? null,
+        model: profile.model ?? null,
         now: holder.now,
-      })));
+      }))));
   } catch (error) {
     // Lock contention is a short resource wait, never a failure.
     return {

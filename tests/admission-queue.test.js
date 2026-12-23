@@ -74,6 +74,34 @@ describe('admission queue: one durable, fair queue and limiter', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it('takes the first unlimited profile in order, else waits for the earliest reset', async () => {
+    let answers = {
+      a: admissionRefusal('quota', 'a', { until: 9_000 }),
+      b: admissionRefusal('cooldown', 'b', { until: 5_000 }),
+      c: { ...admissionRefusal('paid_credits', 'c'), terminal: true },
+      d: null,
+      busy: admissionRefusal('host_cpu', 'busy'),
+    };
+    let asked = [];
+    let ask = (id, provider, fallbacks) => admitAgent({
+      admissionId: id,
+      provider,
+      fallbacks: fallbacks.map(name => ({ provider: name })),
+    }, {
+      ledger,
+      evaluate: options => {
+        asked.push(options.provider);
+        return answers[options.provider] ? { admitted: false, ...answers[options.provider] } : { admitted: true, load: null };
+      },
+    });
+    assert.equal((await ask('one', 'a', ['b', 'c'])).until, 5_000);
+    assert.equal((await ask('one', 'a', ['busy', 'd'])).reason, 'host_cpu');
+    assert.equal((await ask('two', 'c', ['d'])).terminal, true, 'paid credits never move on');
+    asked.length = 0;
+    assert.equal((await ask('one', 'a', ['b', 'd'])).admitted, true);
+    assert.deepEqual(asked, ['a', 'b', 'd']);
+  });
+
   it('gives a freed slot to the project with fewer running agents, after priority', async () => {
     let load = host({ limit: 2 });
     let admit = request => admitAgent(request, { ledger, evaluate: load.evaluate });
