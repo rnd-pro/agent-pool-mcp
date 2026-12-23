@@ -765,6 +765,34 @@ describe('shell tools of guarded runs', () => {
     });
   }
 
+  it('refuses git history writes on worker runs in both tools and keeps reads and waiting open', () => {
+    let workers = [
+      claudeRunGuard({
+        stage: 'execute',
+      }, policy),
+      claudeRunGuard({
+        stage: 'audit',
+        readOnly: true,
+      }, policy),
+    ];
+    for (let guard of workers) {
+      for (let tool of ['Bash', 'Monitor']) {
+        for (let command of ['git commit -am x', 'git push origin main', 'npm test && git -C /work/card commit -am x']) {
+          assert.match(decide(guard, tool, command) ?? '', /Git history writes/, `${guard.stage} ${tool}: ${command}`);
+        }
+        for (let command of [
+          'git log --oneline -5',
+          'git diff HEAD~1',
+          'tail -f app.log | grep --line-buffered ERROR',
+          'until grep -q "tests" test.log; do sleep 1; done; tail -5 test.log',
+          'npm test 2>&1 | grep --line-buffered fail',
+        ]) {
+          assert.equal(decide(guard, tool, command), null, `${guard.stage} ${tool}: ${command}`);
+        }
+      }
+    }
+  });
+
   it('keeps the shell of an audit open for both tools', () => {
     let audit = claudeRunGuard({
       stage: 'audit',

@@ -384,7 +384,7 @@ export function decideToolUse(event, guard, {
       return `${RUN_GUARD_MARK} Only the orchestrate stage may request a stage.`;
     }
   }
-  if (guard.workerRun && tool === 'Bash' && gitHistoryWrite(event?.tool_input?.command)) return `${RUN_GUARD_MARK} Git history writes (commit, push, merge, rebase, tag) are refused in this run: report the change in your answer, and the project orchestrator commits it through workflow_board commit_card.`;
+  if (guard.workerRun && SHELL_TOOLS.includes(tool) && gitHistoryWrite(event?.tool_input?.command)) return `${RUN_GUARD_MARK} Git history writes (commit, push, merge, rebase, tag) are refused in this run: report the change in your answer, and the project orchestrator commits it through workflow_board commit_card.`;
   if (guard.consultation) {
     return decideReadOnly(tool, event?.tool_input, guard) ?? decideConsultationTool(tool, event?.tool_input, guard.consultation, RUN_GUARD_MARK);
   }
@@ -427,8 +427,8 @@ export function decideToolUse(event, guard, {
  */
 function decideAccess(tool, input, guard) {
   if (!guard.access?.enforced) return null;
-  if (tool === 'Bash') {
-    let refusal = googleShellRefusal(input?.command, guard.access);
+  if (SHELL_TOOLS.includes(tool)) {
+    let refusal = googleShellRefusal(input?.command ?? input?.ws?.url, guard.access);
     return refusal ? `${RUN_GUARD_MARK} This shell command is refused: ${refusal}.` : null;
   }
   let denied = deniedIdIn(input, guard.access);

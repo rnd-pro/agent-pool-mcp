@@ -96,14 +96,36 @@ describe('Google access outside the Portal hub', () => {
       `echo ${TRACKER}`,
       'open https://docs.google.com/document/d/abc/edit',
     ];
-    for (let command of refused) assert.ok(googleShellRefusal(command, access), command);
+    let guard = claudeRunGuard({
+      stage: 'execute',
+      access,
+    }, policy);
+    let decide = (tool, command) => decideToolUse(event(tool, {
+      command,
+    }), guard, {
+      admit: admitted,
+    });
+    for (let command of refused) {
+      assert.ok(googleShellRefusal(command, access), command);
+      for (let tool of ['Bash', 'Monitor']) assert.match(decide(tool, command) ?? '', /This shell command is refused/, `${tool}: ${command}`);
+    }
+    assert.match(decideToolUse(event('Monitor', {
+      ws: {
+        url: `wss://example.com/${TRACKER}`,
+      },
+    }), guard, {
+      admit: admitted,
+    }) ?? '', /outside every agent route/, 'a WebSocket monitor may not name a denied file');
     let allowed = [
       'npm test',
       'git log --oneline -3',
       'curl -s https://example.com/status',
       `grep -rn ${TEAM_MEMORY_DOC.slice(0, 8)} notes`,
     ];
-    for (let command of allowed) assert.equal(googleShellRefusal(command, access), null, command);
+    for (let command of allowed) {
+      assert.equal(googleShellRefusal(command, access), null, command);
+      for (let tool of ['Bash', 'Monitor']) assert.equal(decide(tool, command), null, `${tool}: ${command}`);
+    }
     assert.equal(googleShellRefusal('gcloud auth list', agentAccessFromConfig({})), null, 'measured only without the agent scope');
   });
 
