@@ -1,8 +1,9 @@
 /**
  * Process start identity and owned process trees. A recorded process is "the same process" only while its
  * PID, start time (within START_TOLERANCE_MS) and program name all match: a PID alone never proves
- * ownership, because the system reuses PIDs. The start time comes from `ps -o etime=` (the rule of the
- * Portal's MCP server registry), so it works on macOS and Linux without root.
+ * ownership, because the system reuses PIDs. The start time comes from `ps -o lstart=`, which works on macOS
+ * and Linux without root. It is absolute: an elapsed time would shift by the time a loaded host needs for `ps`,
+ * and a live process would look like another one.
  *
  * Only names, sizes and times are read from the process table, never command lines or environments.
  *
@@ -11,7 +12,7 @@
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 
-/** Start times from `etime` have a 1 s resolution and drift with the read time. */
+/** Start times have a 1 s resolution, and Linux derives them from the uptime. */
 export const START_TOLERANCE_MS = 3000;
 
 /**
@@ -19,7 +20,7 @@ export const START_TOLERANCE_MS = 3000;
  * @property {number} pid
  * @property {number} ppid
  * @property {number} pgid
- * @property {number} startedAt epoch ms (from etime)
+ * @property {number} startedAt epoch ms
  * @property {number} rssKb
  * @property {number} cpuPct
  * @property {number} cpuSeconds
@@ -35,20 +36,9 @@ export const START_TOLERANCE_MS = 3000;
 
 /**
  * @typedef {object} ProcessTable
- * @property {number} readAt
+ * @property {number} readAt when the read began; a process recorded later may be missing
  * @property {Map<number, ProcessRow>} rows
  */
-
-/**
- * `[[dd-]hh:]mm:ss` to seconds.
- * @param {string} text
- * @returns {number}
- */
-export function parseElapsed(text) {
-  let [days, clock] = text.includes('-') ? text.split('-') : ['0', text];
-  let seconds = clock.split(':').map(Number).reduce((total, part) => total * 60 + part, 0);
-  return seconds + Number(days) * 86400;
-}
 
 /**
  * `[[dd-]hh:]mm:ss.cc` cumulative CPU time to seconds.
@@ -61,8 +51,25 @@ function parseCpuTime(text) {
   return seconds + Number(days) * 86400;
 }
 
+const COLUMNS = 'pid=,ppid=,pgid=,lstart=,rss=,pcpu=,time=,comm=';
+
+// `lstart` is local time in the words of the locale: fix both for the parser.
+function runPs(command, args) {
+  return execFileSync(command, args, {
+    encoding: 'utf8',
+    timeout: 5000,
+    maxBuffer: 16 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    env: {
+      ...process.env,
+      LC_ALL: 'C',
+      TZ: 'UTC0',
+    },
+  });
+}
+
 /**
- * Parse `ps -axo pid=,ppid=,pgid=,etime=,rss=,pcpu=,time=,comm=`.
+ * Parse the COLUMNS of `ps`, with start times such as `Wed Dec 16 11:08:27 2026` in UTC.
  * @param {string} text
  * @param {number} readAt
  * @returns {ProcessTable}
@@ -70,14 +77,14 @@ function parseCpuTime(text) {
 export function parseProcessTable(text, readAt) {
   let rows = new Map();
   for (let line of String(text).split('\n')) {
-    let match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\d+)\s+([\d.]+)\s+(\S+)\s+(.+?)\s*$/.exec(line);
+    let match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+\w{3}\s+(\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s+(\d+)\s+([\d.]+)\s+(\S+)\s+(.+?)\s*$/.exec(line);
     if (!match) continue;
     let pid = Number(match[1]);
     rows.set(pid, {
       pid,
       ppid: Number(match[2]),
       pgid: Number(match[3]),
-      startedAt: readAt - parseElapsed(match[4]) * 1000,
+      startedAt: Date.parse(`${match[4]} UTC`),
       rssKb: Number(match[5]),
       cpuPct: Number(match[6]),
       cpuSeconds: parseCpuTime(match[7]),
@@ -97,15 +104,10 @@ export function parseProcessTable(text, readAt) {
  */
 export function readProcessTable({
   now = Date.now,
-  run = (command, args) => execFileSync(command, args, {
-    encoding: 'utf8',
-    timeout: 5000,
-    maxBuffer: 16 * 1024 * 1024,
-    stdio: ['ignore', 'pipe', 'ignore'],
-  }),
+  run = runPs,
 } = {}) {
   let readAt = now();
-  return parseProcessTable(run('ps', ['-axo', 'pid=,ppid=,pgid=,etime=,rss=,pcpu=,time=,comm=']), readAt);
+  return parseProcessTable(run('ps', ['-axo', COLUMNS]), readAt);
 }
 
 /**
@@ -116,17 +118,13 @@ export function readProcessTable({
  */
 export function readProcessIdentity(pid, {
   now = Date.now,
-  run = (command, args) => execFileSync(command, args, {
-    encoding: 'utf8',
-    timeout: 5000,
-    stdio: ['ignore', 'pipe', 'ignore'],
-  }),
+  run = runPs,
 } = {}) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   let readAt = now();
   let text;
   try {
-    text = run('ps', ['-o', 'pid=,ppid=,pgid=,etime=,rss=,pcpu=,time=,comm=', '-p', String(pid)]);
+    text = run('ps', ['-o', COLUMNS, '-p', String(pid)]);
   } catch {
     return null;
   }
