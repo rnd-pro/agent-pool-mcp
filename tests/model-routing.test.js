@@ -118,7 +118,10 @@ describe('resource policy source and route enforcement in Agent Pool', () => {
     assert.equal(enforce(premium, {}, premiumAllowed).refusal.reason, 'tier_guard', 'allowPremium alone is not enough');
     let approved = enforce({ ...premium, authorization }, {}, premiumAllowed);
     assert.equal(approved.ok, true);
-    assert.deepEqual(approved.route.authorization, authorization);
+    assert.deepEqual(approved.route.authorization, {
+      ...authorization,
+      source: 'card',
+    });
 
     let lowered = mergeModelRouting(builtInModelRouting(), {
       maxTier: 'routine',
@@ -166,10 +169,111 @@ describe('resource policy source and route enforcement in Agent Pool', () => {
     }), {}, restricted);
     assert.equal(audit.ok, true);
     assert.equal(audit.route.authorization.approvedBy, 'owner');
+    assert.equal(audit.route.authorization.source, 'stage:audit');
     assert.equal(enforce(portalRoute({
       model: OPUS,
       tier: 'premium',
     }), {}, restricted).refusal.reason, 'tier_guard', 'the standing authorization covers only its stage');
+  });
+
+  describe('standing approval of a role', () => {
+    let entry = {
+      stages: [
+        'execute',
+      ],
+      models: [
+        OPUS,
+      ],
+      approvedBy: 'owner',
+      reason: 'design decisions',
+      decision: 'row 7',
+    };
+    let withRole = (override = {}) => mergeModelRouting(builtInModelRouting(), {
+      allowPremium: true,
+      premiumRoles: {
+        'ui-designer': entry,
+      },
+      ...override,
+    });
+    let design = (override = {}) => portalRoute({
+      model: OPUS,
+      tier: 'premium',
+      role: 'ui-designer',
+      approvalRole: 'ui-designer',
+      ...override,
+    });
+
+    it('admits the exact role, stage and model, and records the approval with its source', () => {
+      let checked = enforce(design(), {}, withRole());
+      assert.equal(checked.ok, true);
+      assert.deepEqual(checked.route.authorization, {
+        approvedBy: 'owner',
+        reason: 'design decisions',
+        decision: 'row 7',
+        source: 'role:ui-designer',
+      });
+    });
+
+    it('refuses every other role, stage, model and policy, and a role only a caller named', () => {
+      let cases = [
+        ['another role', design({ approvalRole: 'backend-engineer' }), withRole()],
+        ['an inherited object key as a role', design({ approvalRole: 'constructor' }), withRole()],
+        ['a role without the board\'s word', design({ approvalRole: undefined }), withRole()],
+        ['another stage', design({ stage: 'delegate' }), withRole()],
+        ['another premium model', design({ model: 'claude-opus-5-9' }), withRole()],
+        ['allowPremium off', design(), withRole({ allowPremium: false })],
+        ['a project entry', design({ projectId: 'shop' }), withRole({
+          premiumRoles: {},
+          projects: { shop: { premiumRoles: { 'ui-designer': entry } } },
+        })],
+      ];
+      for (let [name, route, routing] of cases) {
+        let checked = enforce(route, {}, routing);
+        assert.equal(checked.refusal?.reason, 'tier_guard', name);
+        assert.match(checked.refusal.message, /Agents cannot add an approval/, name);
+      }
+      assert.equal(enforce(design(), {}, withRole({ disabledModels: ['opus'] })).refusal.reason, 'model_disabled');
+    });
+
+    it('prefers the card record, then the role, then the stage', () => {
+      let routing = withRole({
+        premiumStages: {
+          execute: { approvedBy: 'owner', reason: 'whole stage' },
+        },
+      });
+      let card = { approvedBy: 'person', reason: 'this card' };
+      let sourceOf = (route, options) => enforce(route, options, routing).route.authorization.source;
+      assert.equal(sourceOf(design({ authorization: card })), 'card');
+      assert.equal(sourceOf(design(), { authorization: card }), 'card');
+      assert.equal(sourceOf(design()), 'role:ui-designer');
+      assert.equal(sourceOf(design({ approvalRole: 'backend-engineer' })), 'stage:execute');
+    });
+
+    it('gives a retry and a fallback profile the answer of the current policy', () => {
+      let first = enforce(design(), {}, withRole());
+      assert.equal(enforce(first.route, {}, withRole()).route.authorization.source, 'role:ui-designer');
+      assert.equal(enforce(first.route, {}, withRole({ premiumRoles: {} })).refusal.reason, 'tier_guard', 'a withdrawn approval ends with the next attempt');
+      let fallback = {
+        provider: 'claude',
+        model: OPUS,
+        stage: 'execute',
+      };
+      assert.equal(resolveExecutionRoute({ ...fallback, approvalRole: 'ui-designer' }, policies(withRole())).routing.authorization.source, 'role:ui-designer');
+      assert.equal(resolveExecutionRoute(fallback, policies(withRole())).refusal.reason, 'tier_guard');
+    });
+
+    it('records no approval on a run that needs none', () => {
+      let checked = enforce(portalRoute({ authorization: { approvedBy: 'owner', reason: 'r' } }), {}, withRole());
+      assert.equal(checked.route.authorization, null);
+    });
+
+    it('drops an entry with a problem', () => {
+      for (let field of Object.keys(entry)) {
+        let routing = withRole({ premiumRoles: { 'ui-designer': { ...entry, [field]: undefined } } });
+        assert.deepEqual(routing.premiumRoles, {}, field);
+      }
+      assert.deepEqual(withRole({ premiumRoles: { 'ui-designer': { ...entry, models: ['claude-opus-*'] } } }).premiumRoles, {});
+    });
   });
 
   it('enforces the tool ceiling of the stage and of the route on the run permission mode', () => {

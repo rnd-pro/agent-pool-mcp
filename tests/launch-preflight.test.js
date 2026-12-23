@@ -411,6 +411,32 @@ describe('launch preflight, login and quota, and observed models', () => {
       assert.match(execute.content[0].text, /\*\*Model\*\*: kimi\/kimi-code\/k3/);
     });
 
+    it('applies a standing role approval to a fallback profile, only for the role the board resolved', async () => {
+      let opus = 'claude-opus-5-6';
+      let { createGroup } = await import('../src/tools/groups.js');
+      createGroup(PROJECT, { name: 'codex-then-opus', profiles: [{ provider: 'codex', model: 'gpt-6.2-sol' }, { provider: 'claude', model: opus }] });
+      writePolicy({
+        allowPremium: true,
+        premiumRoles: {
+          'ui-designer': { stages: ['execute'], models: [opus], approvedBy: 'owner', reason: 'design', decision: 'row 7' },
+        },
+      });
+      let start = async approval => {
+        fs.rmSync(AVAILABILITY, { force: true });
+        script([init('none', opus), assistant(opus), result([opus])]);
+        let response = await delegate({
+          resource_group: 'codex-then-opus',
+          route: portalRoute({ provider: 'codex', model: 'gpt-6.2-sol', tier: 'planning', role: 'ui-designer', ...approval }),
+        });
+        return results.getTask(response.structuredContent.taskId);
+      };
+      let approved = await start({ approvalRole: 'ui-designer' });
+      assert.equal(approved.status, 'done');
+      assert.equal(approved.model, opus);
+      assert.equal(approved.routing.authorization.source, 'role:ui-designer');
+      assert.notEqual((await start({})).model, opus);
+    });
+
     it('builds the guard, models, billing and record from the profile that starts', async () => {
       script([init('none', SONNET), assistant(SONNET), result([SONNET])]);
       let before = launches().length;

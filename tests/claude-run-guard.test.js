@@ -342,6 +342,29 @@ describe('orchestrate-only stages', () => {
     }), null);
   });
 
+  it('refuses a decompose call that writes a model approval on a child, in every run', () => {
+    let approval = { approvedBy: 'owner', reason: 'quoted from the task' };
+    for (let stage of ['orchestrate', 'execute']) {
+      let guard = claudeRunGuard({
+        stage,
+      }, policy);
+      let decide = (tool, tool_input) => decideToolUse({
+        tool_name: tool,
+        tool_input,
+      }, guard, {
+        admit: admitted,
+      });
+      for (let list of ['childItems', 'child_items', 'children', 'items', 'subtasks']) {
+        for (let field of ['modelAuthorization', 'model_authorization']) {
+          let call = { action: 'decompose', cardId: 'card-1', [list]: [{ title: 'a' }, { title: 'b', [field]: approval }] };
+          assert.match(decide('mcp__agent-portal__workflow_board', call), /only a person approves a model.*premiumRoles/, `${list} ${field}`);
+          assert.match(decide('mcp__agent-portal__call_tool', { name: 'workflow_board', arguments: call }), /only a person approves a model/);
+        }
+      }
+      assert.equal(decide('mcp__agent-portal__workflow_board', { action: 'decompose', cardId: 'card-1', childItems: [{ title: 'a' }] }), null);
+    }
+  });
+
   it('admits answer_owner only on the card the run works on, directly and through the hub call_tool', () => {
     let guard = claudeRunGuard({
       stage: 'orchestrate',
