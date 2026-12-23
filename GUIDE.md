@@ -36,6 +36,7 @@ Claude Code reports its login and usage window in its stream (`src/runner/provid
 Inside a Claude Code run the same policy governs Claude Code's own delegation and tools (`src/runner/claude-run-guard.js`), through per-run flags and environment only (the user's Claude Code settings are not touched):
 - Native sub-agents (the Agent tool, built-in Explore and Plan included) stay allowed. They run on the exact model of `nativeSubagents.tier` (default routine, never above `maxTier`; `CLAUDE_CODE_SUBAGENT_MODEL` with `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`, so no agent definition or Agent call can pick another model), at most `nativeSubagents.maxConcurrent` at once (default 2), and a PreToolUse hook refuses a new one while the host is constrained (`nativeSubagents.admission`). Claude Code's helper model is that model too. Their tokens are in the run's `stats.subagents`, with the policy model.
 - Stages in `orchestrateOnlyStages` (default orchestrate and scope) plan and delegate: the file-writing tools are removed from the run, and the hook refuses them and any shell command that is not read-only, also inside sub-agents. The refusal tells the agent to answer with a plan or decompose. `stats.guard.refused` counts the refused calls.
+- A pipeline step on an ssh runner has neither the tool-guard hooks nor these sub-agent limits; only its login, usage and models are watched.
 - `stage_skills` adds skills of the stage, by name from the skill catalog, after the agent role's own skills; a missing skill refuses the run.
 
 ## Paid usage
@@ -53,13 +54,13 @@ When a run reports an API-key login or extra usage:
 - After an API-key login, launches of that provider are refused until the owner fixes the login and removes the provider's entry from `provider-availability.json` in the state home.
 - After extra usage, launches are refused until the reported window resets. Without a reported reset, they are refused until the entry is removed.
 - In both cases a newer report without the violation, for example from a run that was still active, replaces the entry and ends the refusal earlier.
-- A step on an ssh runner is watched and stopped the same way. Its host may use another account, so its reports are kept under `claude@<host>` in the same file: they refuse, or at a used-up window hold back, steps on that host only. A refusal of the local login also holds back remote steps.
+- A step on an ssh runner is watched in the same way. At such a report its ssh connection is closed and its remote process is told to stop, which can fail: the step's error then says that the process may still run, and it must be checked on that host. The host may use another account, so its reports are kept under `claude@<host>` in the same file: they refuse, or at a used-up window hold back, steps on that host only. A refusal of the local login also holds back remote steps.
 - On the board, a card whose orchestrator start was refused waits for a person or for new input, also after the refusal has ended. A card refused at another stage, such as an audit, returns to its orchestrator: if that start is refused too, the card waits in the same way; if the refusal has ended by then, the orchestrator starts by itself and decides how to go on.
 
 How to read the reports:
 - Such a stop is a diagnostic, not proof of a charge. Only the provider's billing page shows charges; without it the charge is unknown.
 - Billing is `subscription` only when the run reported no API key, a subscription usage window and no extra usage. It is `api` for an API key and `unknown` otherwise.
-- Dollar figures from the CLI are API-equivalent estimates, not charges. They stop work in two cases, both off by default: `delegation.maxSpendUsd` is set in the resource policy, or the Portal's checklist loop is enabled, whose `maxCostUsd` (7 unless changed) ends an assignment.
+- Dollar figures from the CLI are API-equivalent estimates, not charges. They stop work only at these limits, all off by default: `delegation.maxSpendUsd` in the resource policy, a lower `limits.maxSpendUsd` that a caller passes to `consult_peer` for its consultations, and `maxCostUsd` (7 unless changed) of an assignment when the Portal's checklist loop is enabled.
 
 ## Pipelines
 Create multi-step pipelines with `create_pipeline`. Run them with `run_pipeline`. Steps are executed sequentially.

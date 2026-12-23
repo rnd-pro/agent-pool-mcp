@@ -12,7 +12,7 @@ import { claudeRunObservation } from '../runner/provider-availability.js';
 import { checkAttemptRoute } from '../runner/launch-preflight.js';
 import { claudeRunControls, claudeRunGuard } from '../runner/claude-run-guard.js';
 import { createModelWatch } from '../runner/model-watch.js';
-import { killRemoteProcess, parseRemotePid } from '../runner/ssh.js';
+import { createRemotePidReader, killRemoteProcess } from '../runner/ssh.js';
 
 /**
  * The run guard and live model check of a Claude Code schedule or pipeline step, as on every other launch
@@ -37,8 +37,8 @@ export function claudeStepControls(provider, stage, routing, effort = null, host
     slotDir,
     effort,
   });
-  let head = '';
-  let remotePid = null;
+  let remote = host ? createRemotePidReader() : null;
+  let remoteStop = null;
   let stop = null;
   let child = null;
   let watch = createModelWatch({
@@ -49,7 +49,7 @@ export function claudeStepControls(provider, stage, routing, effort = null, host
       stop = violation;
       console.error(`[scheduler] ${violation.message}`);
       // Ending the ssh client leaves the remote process running.
-      if (remotePid) killRemoteProcess(host, remotePid);
+      if (remote?.pid) remoteStop = killRemoteProcess(host, remote.pid);
       if (child?.pid) killGroup(child.pid);
     },
   });
@@ -60,14 +60,12 @@ export function claudeStepControls(provider, stage, routing, effort = null, host
       child = process;
     },
     feed(chunk) {
-      if (host && !remotePid) {
-        head += chunk.toString();
-        remotePid = head.split('\n').map(line => parseRemotePid(line.trim())).find(Boolean) ?? null;
-      }
+      remote?.feed(chunk);
       watch.feed(chunk);
     },
     /**
-     * The route check once the process ended: requested against actual model and the action taken.
+     * The route check once the process ended: requested against actual model and the action taken. The error of
+     * a stopped remote step says that the process may still run, until `remoteStop` resolves to true.
      * @param {object[]} events
      */
     finish(events) {
@@ -78,10 +76,16 @@ export function claudeStepControls(provider, stage, routing, effort = null, host
         ...(stop ? { routeViolation: stop } : {}),
       };
       let check = checkAttemptRoute(result, routing, guard);
+      let error = check.fail || stop ? (result.errors[0] ?? check.message) : null;
+      let doubt = host && stop
+        ? ` The remote process on ${host} may still run: ${remoteStop ? 'its stop is not confirmed' : 'it reported no PID, so only the ssh connection was closed'}.`
+        : '';
       return {
         routeCheck: result.routeCheck,
         failed: check.fail || Boolean(stop),
-        error: check.fail || stop ? (result.errors[0] ?? check.message) : null,
+        error: error && error + doubt,
+        confirmedError: error,
+        remoteStop,
       };
     },
   };

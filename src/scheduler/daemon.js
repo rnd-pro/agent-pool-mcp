@@ -760,6 +760,12 @@ function spawnStep(stepDef, run, runId, bounceReason) {
         currentRun.steps[stepDef.name].exitCode = code || 1;
         currentRun.steps[stepDef.name].error = check.error;
         persistRun(runId, currentRun);
+        check.remoteStop?.then((isStopped) => {
+          const step = currentRun.steps[stepDef.name];
+          if (!isStopped || step.error !== check.error) return;
+          step.error = check.confirmedError;
+          persistRun(runId, currentRun);
+        });
       } else if (currentRun?.steps[stepDef.name]) {
         if (code !== 0) {
           currentRun.steps[stepDef.name].exitCode = code;

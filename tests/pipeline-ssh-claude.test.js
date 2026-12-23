@@ -6,6 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { getProjectStatePath } from '../src/runtime/paths.js';
+
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'pipeline-ssh-'));
 const PROJECT = path.join(ROOT, 'project');
 const REMOTE = path.join(ROOT, "remote's checkout");
@@ -145,9 +147,11 @@ describe('Claude Code pipeline step on an ssh runner', () => {
     ['extra usage', [init('none'), usage({ isUsingOverage: true })], 'paid_credits', /reported extra usage; charge not confirmed/],
   ]) {
     it(`stops the remote process at a report of ${label}, and refuses that host only`, async () => {
-      let run = await start(events, true).ended();
+      let { read, ended } = start(events, true);
+      let run = await ended();
       assert.equal(run.status, 'failed');
       assert.match(run.steps.one.error, error);
+      await until(() => !/may still run/.test(read().steps.one.error), 'the stop was confirmed');
       let [launch] = launches();
       await until(() => !isAlive(launch.pid), 'the remote process ended, not only the ssh client', 5_000);
       assert.equal(availability.availabilityRefusal('claude', { host: HOST }).reason, reason);
@@ -163,8 +167,11 @@ describe('Claude Code pipeline step on an ssh runner', () => {
   it('waits for the reset of a usage window its host reported used up, then starts', async () => {
     let report = availability.claudeRunObservation([usage({ status: 'rejected', resetsAt: Math.floor(Date.now() / 1000) + 5 })]);
     availability.recordProviderObservation('claude', report, { host: HOST });
+    assert.equal(availability.availabilityRefusal('claude'), null, 'local runs do not wait for it');
     let { read, ended } = start([init('none'), answer]);
-    await until(() => scheduler.getDaemonStatus(PROJECT).running, 'the daemon runs');
+    // Read directly: getDaemonStatus takes a PID file that is just being written for a stale one.
+    let pidFile = getProjectStatePath(PROJECT, 'scheduler.pid');
+    await until(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8'), 'the daemon runs');
     await new Promise(resolve => setTimeout(resolve, 1_500));
     assert.equal(read().steps.one.status, 'pending');
     assert.equal(launches().length, 0);
