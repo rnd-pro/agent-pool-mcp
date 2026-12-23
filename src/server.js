@@ -29,6 +29,7 @@ import { checkAttemptRoute, preflightAttempt } from './runner/launch-preflight.j
 import { effortCheck } from './runner/codex-effective-effort.js';
 import { claudeRunGuard, isAuditGuard } from './runner/claude-run-guard.js';
 import { accessOfTaskScope, taskScopeOf } from './runner/agent-access.js';
+import { READ_DIRS_PROVIDER, readDirRefusal } from './runner/read-dirs.js';
 import { describeRunLimit } from './runner/timeout-manager.js';
 import { unguardedWorkerRefusal } from './runner/worker-guard.js';
 import { getSlotLedger } from './runner/slot-ledger.js';
@@ -136,6 +137,21 @@ function resolveWorkspaceDirs(config, cwd, includeDirs = []) {
   }
 
   return { cwd: resolvedCwd, dirs };
+}
+
+/**
+ * @param {import('./runner/config.js').AgentPoolConfig} config
+ * @param {unknown} value the `read_dirs` argument
+ * @returns {{ dirs: string[], error?: string }}
+ */
+function resolveReadDirs(config, value) {
+  if (value === undefined || value === null) return { dirs: [] };
+  if (!Array.isArray(value)) return { dirs: [], error: '❌ Refusing to delegate: read_dirs must be a list of absolute paths.' };
+  for (let dir of value) {
+    let reason = readDirRefusal(dir) ?? (isBlockedWorkspacePath(config, dir) ? 'it looks like a system directory' : null);
+    if (reason) return { dirs: [], error: `❌ Refusing to delegate: read_dirs contains "${dir}": ${reason}.` };
+  }
+  return { dirs: value };
 }
 
 // ─── Prerequisite check (cached at startup) ──────────────────
@@ -927,6 +943,13 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     };
   }
   const cwd = scope.cwd;
+  const readDirs = resolveReadDirs(config, args.read_dirs);
+  if (readDirs.error) {
+    return {
+      content: [{ type: 'text', text: readDirs.error }],
+      isError: true,
+    };
+  }
 
   if (!isNonEmptyString(args.prompt)) {
     return {
@@ -1305,6 +1328,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     runner: args.runner,
     policy: policyPath,
     includeDirs: args.include_dirs,
+    readDirs: readDirs.dirs,
     allowedTools: mergeStringLists(args.allowedTools, args.allowed_tools, resourceGroup?.allowedTools, resourceGroup?.allowed_tools),
     groupConfig: args.groupConfig || (resourceGroup ? { name: resourceGroupName, ...resourceGroup } : undefined),
     skill: args.skill,
@@ -1400,6 +1424,14 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       } else {
         let runFn = selectStreamingRunner(profile.provider, taskId);
         let switchedProvider = index > 0 && profile.provider !== provider;
+        if (readDirs.dirs.length && profile.provider !== READ_DIRS_PROVIDER) {
+          pushTaskEvent(taskId, {
+            type: 'read_dirs_ignored',
+            provider: profile.provider,
+            message: `${profile.provider} cannot limit a directory to reading: read_dirs is ignored.`,
+            attempt: index + 1,
+          });
+        }
         let attemptOpts = {
           ...taskOpts,
           prompt: switchedProvider ? (taskOpts.fallbackPrompt ?? taskOpts.prompt) : taskOpts.prompt,
@@ -1499,12 +1531,16 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     ? buildAvailableGroupsSummary(cwd, { excludeName: resourceGroupName, requestedCount: 1 })
     : '';
   const waitInfo = admission.admitted ? '' : `\n\nWaiting for capacity, starts automatically: ${admission.message}${groupAlternatives}`;
+  const readDirsApplied = provider === READ_DIRS_PROVIDER;
+  const readDirsInfo = readDirs.dirs.length && !readDirsApplied
+    ? `\n- **Read directories**: ignored, ${provider} cannot limit a directory to reading`
+    : '';
   const routeInfo = `\n- **Model**: ${provider}/${taskOpts.model ?? 'none'} (${primaryRoute.routing.source}: ${primaryRoute.routing.reason})`;
 
   return {
     content: [{
       type: 'text',
-      text: `${emoji} ${label}\n\n- **Task ID**: \`${taskId}\`\n- **Mode**: ${mode}${routeInfo}${runnerInfo}${skillInfo}${policyInfo}\n- **Prompt**: ${preview(args.prompt, 100)}...${loadInfo}${waitInfo}\n\nUse \`get_task_result\` with this task_id to check status.`,
+      text: `${emoji} ${label}\n\n- **Task ID**: \`${taskId}\`\n- **Mode**: ${mode}${routeInfo}${runnerInfo}${skillInfo}${policyInfo}${readDirsInfo}\n- **Prompt**: ${preview(args.prompt, 100)}...${loadInfo}${waitInfo}\n\nUse \`get_task_result\` with this task_id to check status.`,
     }],
     structuredContent: {
       taskId,
@@ -1512,6 +1548,12 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
         ...routingRecord,
         skippedProfiles: routed.skipped,
       },
+      ...(readDirs.dirs.length ? {
+        readDirs: {
+          dirs: readDirs.dirs,
+          applied: readDirsApplied,
+        },
+      } : {}),
     },
   };
 }

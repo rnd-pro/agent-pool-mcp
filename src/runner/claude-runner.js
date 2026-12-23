@@ -72,6 +72,7 @@ function normalizeAllowedTools(value) {
  * @param {string|null} [options.sessionId] the session to resume, null for a fresh run
  * @param {string|null} [options.taskId]
  * @param {string[]|null} [options.includeDirs]
+ * @param {string[]|null} [options.readDirs] directories the run may only read (read-dirs.js)
  * @param {string[]|null} [options.allowedTools]
  * @param {string|null} [options.chat_id]
  * @param {string|null} [options.taskSecret]
@@ -97,6 +98,7 @@ export function runClaudeStreaming({
   sessionId,
   taskId,
   includeDirs,
+  readDirs = null,
   allowedTools,
   chat_id,
   taskSecret,
@@ -147,6 +149,7 @@ export function runClaudeStreaming({
       slotDir,
       controlFile,
       effort: requestedEffort,
+      readDirs,
     });
     args.push(...controls.args);
     let effectiveAllowedTools = normalizeAllowedTools(allowedTools);
@@ -397,6 +400,7 @@ export function runClaudeStreaming({
           timeout,
           taskId,
           includeDirs,
+          readDirs,
           allowedTools,
           chat_id,
           taskSecret,

@@ -203,6 +203,7 @@ export function getToolDefinitions(ctx = {}) {
         policy: { type: 'string', description: 'Policy file for tool restrictions. Use built-in template name (e.g. "read-only", "safe-edit") or absolute path to .yaml policy file.' },
         on_wait_hint: { type: 'string', description: 'Custom coaching message shown when polling for results. Guides the calling agent on what to do while waiting.' },
         include_dirs: { type: 'array', items: { type: 'string' }, description: 'Additional directories to include in the agent workspace scope. By default the agent only has access to cwd. Use this to grant access to other project dirs, config dirs, etc.' },
+        read_dirs: { type: 'array', items: { type: 'string' }, description: 'Absolute directories the run may read besides cwd. Unlike include_dirs, this grants no write permission and loads no skills, commands or agents from them. Claude Code runs only; other providers ignore it and the result says so.' },
         allowed_tools: { type: 'array', items: { type: 'string' }, description: 'Provider tool allowlist passed to compatible runners. For Claude, entries map to --allowedTools, e.g. "Bash(node --check *)".' },
         agent_slug: { type: 'string', description: 'Agent identity slug (e.g. "backend-engineer"). Auto-resolves prompt from team-memory agents/{slug}.md with composed skills. Takes priority over legacy "skill" parameter.' },
         resource_group: { type: 'string', description: 'Existing resource group from local portal configuration. Overrides the agent frontmatter resource_group.' },

@@ -89,6 +89,7 @@ import { operationGuardRefusal } from '../operations/command-classes.js';
 import { readPortalConfig } from '../runtime/paths.js';
 import { processStopRefusal, readProtectedProcesses } from './process-guard.js';
 import { takeWakes } from './run-wakes.js';
+import { readDirRules } from './read-dirs.js';
 
 export { isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall };
 
@@ -295,6 +296,7 @@ export function hookMatchers(guard, controlFile = null) {
  * @param {string|null} [options.slotDir] directory the hook claims the run's sub-agent slots in
  * @param {string|null} [options.controlFile] the run's suspension file: the hook then sees every tool call
  * @param {string|null} [options.effort] the reasoning effort the launch asks for, capped by the guard's
+ * @param {string[]|null} [options.readDirs] directories the run may read besides its working directory
  * @returns {{env: Record<string, string|undefined>, args: string[]}}
  */
 export function claudeRunControls(guard, {
@@ -302,6 +304,7 @@ export function claudeRunControls(guard, {
   slotDir = null,
   controlFile = null,
   effort: requestedEffort = null,
+  readDirs = null,
 } = {}) {
   let env = {
     ...accessEnv(guard.access, slotDir),
@@ -344,6 +347,12 @@ export function claudeRunControls(guard, {
           },
         ],
       },
+    };
+  }
+  let allow = readDirRules(readDirs);
+  if (allow.length) {
+    settings.permissions = {
+      allow,
     };
   }
   if (Object.keys(settings).length) args.push('--settings', JSON.stringify(settings));
