@@ -38,7 +38,8 @@ admissionEvents.setMaxListeners(0);
  * @property {string|null} [project]
  * @property {unknown} [priority]
  * @property {string|null} [provider]
- * @property {Array<{provider: string}>} [fallbacks] the group's next profiles, for a limited `provider`
+ * @property {string|null} [model]
+ * @property {Array<{provider: string, model?: string|null}>} [fallbacks] the group's next profiles, for a limited `provider`
  * @property {number} [maxConcurrent] configured limit, 0 = off
  * @property {string|null} [groupKey] resource group of the run
  * @property {number|null} [groupLimit] its max_agents
@@ -236,6 +237,7 @@ export async function admitAgent(request, { ledger = getSlotLedger(), evaluate =
         launchingTaskCount,
         maxConcurrent: request.maxConcurrent ?? 0,
         provider: profile.provider ?? null,
+        model: profile.model ?? null,
         now: holder.now,
       }))));
   } catch (error) {

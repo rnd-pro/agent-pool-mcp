@@ -33,7 +33,7 @@ export function preflightAttempt({ route, approvalMode = null, authorization = n
       message: checked.refusal.message,
     };
   }
-  let unavailable = availabilityRefusal(checked.provider);
+  let unavailable = availabilityRefusal(checked.provider, { model: checked.model });
   if (unavailable) {
     return {
       ok: false,

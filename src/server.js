@@ -1136,6 +1136,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     project: args.admission_project ?? portalRoute?.projectId ?? null,
     priority: args.admission_priority ?? null,
     provider: primaryRoute.provider,
+    model: primaryRoute.model,
     // The run itself skips the limited profile (runWithProfileFallback). A resumed session moves to another
     // provider only with a brief that replaces its history.
     fallbacks: routedProfiles.slice(1).filter(profile => !providerRequirementError(profile.provider)
@@ -1478,12 +1479,14 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       }
 
       // A failed attempt that reports a rate limit opens a cooldown for its provider only.
-      if (!cooling.active) recordRateLimitFromResult(result, profile.provider);
+      // A limit the provider reported itself is kept already, for its own window and models only.
+      let reported = () => availabilityRefusal(profile.provider, { model: profile.model });
+      if (!cooling.active && reported()?.reason !== 'quota') recordRateLimitFromResult(result, profile.provider);
       lastResult = result;
       let task = getTask(taskId);
       // A limited provider answers with its limit text: that is not the work of a run.
       let limited = isFailedRunResult(result)
-        && (getRateLimitCooldown(profile.provider).active || availabilityRefusal(profile.provider)?.terminal === false);
+        && (getRateLimitCooldown(profile.provider).active || reported()?.terminal === false);
       let unsafeRetry = task?.status !== 'running' || (taskOpts.sessionId && task.pid)
         || result?.stopped || result?.suspended || (result?.response && !limited)
         || result?.toolCalls?.length || result?.toolResults?.length;

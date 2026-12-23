@@ -57,6 +57,8 @@ import { modelTierOf, readModelRouting, tierRank } from './model-routing.js';
 
 const MINUTE_MS = 60_000;
 const OVERLOADED = 'overloaded';
+// A window of one model family (`seven_day_opus`) leaves the provider's other models free.
+const MODEL_WINDOW = /_(opus|sonnet|haiku)$/;
 const UNKNOWN_RESET_WAIT = {
   baseMs: 5 * MINUTE_MS,
   maxMs: 60 * MINUTE_MS,
@@ -255,9 +257,10 @@ export function loginViolation(provider, report, policy = readModelRouting()) {
  * @param {import('./model-routing.js').ModelRoutingPolicy} [options.policy]
  * @param {NodeJS.ProcessEnv} [options.env]
  * @param {number} [options.now]
+ * @param {string|null} [options.model] the run's model; without one a limit of any model counts
  * @returns {{reason: string, message: string, until: number|null, terminal: boolean}|null}
  */
-export function availabilityRefusal(provider, { policy = readModelRouting(), env = process.env, now = Date.now() } = {}) {
+export function availabilityRefusal(provider, { policy = readModelRouting(), env = process.env, now = Date.now(), model = null } = {}) {
   if (!provider) return null;
   let record = readProviderAvailability(provider, env);
   if (!record) return null;
@@ -274,7 +277,8 @@ export function availabilityRefusal(provider, { policy = readModelRouting(), env
       terminal: true,
     };
   }
-  let [limit] = limitsOf(record).filter(item => item.until > now).sort((a, b) => b.until - a.until);
+  let applies = type => !model || model.includes(type?.match(MODEL_WINDOW)?.[1] ?? '');
+  let [limit] = limitsOf(record).filter(item => item.until > now && applies(item.type)).sort((a, b) => b.until - a.until);
   if (!limit) return null;
   let until = new Date(limit.until).toISOString();
   return {

@@ -339,6 +339,20 @@ describe('launch preflight, login and quota, and observed models', () => {
     fs.rmSync(AVAILABILITY, { force: true });
   });
 
+  it('holds back only the model whose own window is used up', async () => {
+    fs.rmSync(AVAILABILITY, { force: true });
+    let resetsAt = Math.floor(Date.now() / 1000) + 3600;
+    script([init(), rateLimit({ status: 'rejected', rateLimitType: 'seven_day_haiku', resetsAt }), { ...result([]), is_error: true, result: '429 rate_limit_error' }]);
+    let before = launches().length;
+    await settle(await callTool('delegate_task', { cwd: PROJECT, prompt: 'p', context_mode: 'off', resource_group: 'two-claude' }));
+    let models = launches().slice(before).map(({ argv }) => argv[argv.indexOf('--model') + 1]);
+    assert.deepEqual(models, [HAIKU, SONNET], 'the other model of the provider was tried');
+    let refusal = model => availabilityRefusal('claude', { model })?.reason;
+    assert.deepEqual([refusal(HAIKU), refusal(SONNET), refusal(undefined)], ['quota', undefined, 'quota']);
+    clearRateLimitCooldown('claude');
+    fs.rmSync(AVAILABILITY, { force: true });
+  });
+
   it('keeps a group choice bound to the selected model and stage during admission', async () => {
     let before = launches().length;
     let profile = { provider: 'claude', model: HAIKU };
