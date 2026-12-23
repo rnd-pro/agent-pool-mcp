@@ -66,6 +66,9 @@
  * use (`availableModels`, enforced for the default model too) with no fallback chain, so Claude Code cannot
  * reach a disabled model through the profile's default, fallback or a sub-agent override.
  *
+ * Instructions and attribution: the same settings leave out the instruction files above the run's repository
+ * (instruction-files.js) and Claude Code's own attribution of commits and pull requests.
+ *
  * Every control is a per-run flag or environment variable: the user's Claude Code settings stay untouched.
  * Run as a script, this module is the hook: it reads the PreToolUse event on stdin and the run's guard
  * from `AGENT_POOL_RUN_GUARD`.
@@ -94,11 +97,21 @@ import { broadSearchRefusal, searchToolStarts } from './broad-search-guard.js';
 import { processStopRefusal, readProtectedProcesses } from './process-guard.js';
 import { takeWakes } from './run-wakes.js';
 import { readDirRules } from './read-dirs.js';
+import { instructionExcludes } from './instruction-files.js';
 
 export { isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall };
 
 export const RUN_GUARD_ENV = 'AGENT_POOL_RUN_GUARD';
 export const RUN_GUARD_MARK = '[agent-pool run guard]';
+
+/** Settings of every run that do not depend on this machine, a remote step included. */
+export const RUN_SETTINGS = Object.freeze({
+  attribution: {
+    commit: '',
+    pr: '',
+    sessionUrl: false,
+  },
+});
 
 const AGENT_TOOLS = new Set([
   'Agent',
@@ -307,6 +320,7 @@ export function hookMatchers(guard, controlFile = null) {
  * @param {string|null} [options.controlFile] the run's suspension file: the hook then sees every tool call
  * @param {string|null} [options.effort] the reasoning effort the launch asks for, capped by the guard's
  * @param {string[]|null} [options.readDirs] directories the run may read besides its working directory
+ * @param {string} [options.cwd] the run's working directory
  * @returns {{env: Record<string, string|undefined>, args: string[]}}
  */
 export function claudeRunControls(guard, {
@@ -315,6 +329,7 @@ export function claudeRunControls(guard, {
   controlFile = null,
   effort: requestedEffort = null,
   readDirs = null,
+  cwd = process.cwd(),
 } = {}) {
   let env = {
     ...accessEnv(guard.access, slotDir),
@@ -335,7 +350,10 @@ export function claudeRunControls(guard, {
   let { effort } = boundedEffort(requestedEffort, guard.effort);
   if (effort) args.push('--effort', effort);
   if (guard.effort) env.CLAUDE_CODE_EFFORT_LEVEL = effort;
-  let settings = {};
+  let settings = {
+    ...RUN_SETTINGS,
+    claudeMdExcludes: instructionExcludes(cwd),
+  };
   if (guard.availableModels?.length) {
     settings.availableModels = guard.availableModels;
     settings.enforceAvailableModels = true;
@@ -365,7 +383,7 @@ export function claudeRunControls(guard, {
       allow,
     };
   }
-  if (Object.keys(settings).length) args.push('--settings', JSON.stringify(settings));
+  args.push('--settings', JSON.stringify(settings));
   if (guard.orchestrateOnly || guard.readOnly) {
     args.push('--disallowedTools', ...WRITE_TOOLS.filter(tool => tool !== 'Write' || !isAuditGuard(guard)));
   }

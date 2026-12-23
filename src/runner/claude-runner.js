@@ -150,6 +150,7 @@ export function runClaudeStreaming({
       controlFile,
       effort: requestedEffort,
       readDirs,
+      cwd: cwd ?? process.cwd(),
     });
     args.push(...controls.args);
     let effectiveAllowedTools = normalizeAllowedTools(allowedTools);

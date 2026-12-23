@@ -248,6 +248,8 @@ for (const event of events) console.log(JSON.stringify(event));
     assert.equal(fs.readFileSync(stdinFile, 'utf8'), prompt);
     assert.equal(args[args.indexOf('--resume') + 1], 'old-session');
     assert.equal(args.includes('--session-id'), false);
+    let { instructionExcludes } = await import('../src/runner/instruction-files.js');
+    assert.deepEqual(JSON.parse(args[args.indexOf('--settings') + 1]).claudeMdExcludes, instructionExcludes(tmpDir), 'a resumed run leaves out the same files');
   });
 
   it('runs claude print mode and parses stream-json events', async () => {

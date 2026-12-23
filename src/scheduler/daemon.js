@@ -374,7 +374,7 @@ function executeSchedule(schedule) {
     prompt = `Activate skill "${schedule.skill}" first.\n\n${prompt}`;
   }
   const reasoningEffort = schedule.reasoningEffort ?? schedule.reasoning_effort;
-  const claude = claudeStepControls(provider, 'schedule', route.routing, reasoningEffort);
+  const claude = claudeStepControls(provider, 'schedule', route.routing, reasoningEffort, null, schedule.cwd || cwd);
   const args = [...buildCliArgs(provider, prompt, {
     approvalMode: schedule.approvalMode || 'yolo',
     model: route.model,
@@ -686,7 +686,7 @@ function spawnStep(stepDef, run, runId, bounceReason) {
       // Skills can be active via prompt injection, as we do for scheduled tasks
       prompt = `Activate skill "${skill}" first.\n\n${prompt}`;
     }
-    const claude = stepDef.type === 'execution_node' ? null : claudeStepControls(provider, 'pipeline', route?.routing ?? null, reasoningEffort, host);
+    const claude = stepDef.type === 'execution_node' ? null : claudeStepControls(provider, 'pipeline', route?.routing ?? null, reasoningEffort, host, run.cwd || cwd);
     const args = route ? [...buildCliArgs(provider, prompt, {
       approvalMode: stepDef.approvalMode || 'yolo',
       model,
