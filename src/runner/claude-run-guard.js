@@ -79,7 +79,7 @@ import { boundedEffort, standingEffort } from './reasoning-effort.js';
 import { isModelDisabled } from './model-restrictions.js';
 import { evaluateHostAdmission } from './host-admission.js';
 import {
-  BOARD_TOOL, gitHistoryWrite, isChildOrderingCall, isCommitDecisionCall, isOwnCardTransitionCall, isOwnStageRequestCall, isProposalCall,
+  BOARD_TOOL, gitHistoryWrite, isCardOrderingCall, isCommitDecisionCall, isOwnCardTransitionCall, isOwnStageRequestCall, isProposalCall,
   isOwnerAnswerCall, isPlanningRecordCall, isReadOnlyCheckCommand, isReadOnlyCommand,
   isReadOnlyMcpCall, mcpCallTarget,
 } from './read-only-calls.js';
@@ -417,11 +417,13 @@ export function decideToolUse(event, guard, {
     && !isPlanningRecordCall(tool, event?.tool_input, guard.workItemId)
     && !isOwnerAnswerCall(tool, event?.tool_input, guard.workItemId)
     && !isOwnCardTransitionCall(tool, event?.tool_input, guard.workItemId)
-    && !(guard.stage === 'orchestrate' && isChildOrderingCall(tool, event?.tool_input, guard.workItemId))
+    && !(guard.stage === 'orchestrate' && isCardOrderingCall(tool, event?.tool_input, guard.workItemId))
     && !(guard.stage === 'orchestrate' && isOwnStageRequestCall(tool, event?.tool_input, guard.workItemId))
     && !(guard.stage === 'orchestrate' && isProposalCall(tool, event?.tool_input))
     && !isCommitDecisionCall(tool, event?.tool_input, guard.commitDecisionCardId)) {
-    return `${orchestrateOnly} Only reading MCP tools run here. ${redirect}`;
+    let order = guard.stage === 'orchestrate' && mcpCallTarget(tool, event?.tool_input).name === BOARD_TOOL
+      ? ' Start or order a card with transition (cardId, toColumnId) or link_dependency (cardId, dependsOn), without other arguments.' : '';
+    return `${orchestrateOnly} Only reading MCP tools run here. ${redirect}${order}`;
   }
   return null;
 }

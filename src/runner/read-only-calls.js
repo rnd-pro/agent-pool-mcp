@@ -112,29 +112,28 @@ export function isOwnCardTransitionCall(tool, input = {}, workItemId = null) {
   return Boolean(workItemId) && target.args.cardId === workItemId;
 }
 
-const SIBLING_LINK_KEYS = new Set(['action', 'cardId', 'runId', 'dependsOn']);
-const SIBLING_TRANSITION_KEYS = new Set(['action', 'cardId', 'runId', 'toColumnId']);
+const ORDER_KEYS = {
+  link_dependency: new Set(['action', 'boardId', 'cardId', 'runId', 'dependsOn']),
+  transition: new Set(['action', 'boardId', 'cardId', 'runId', 'toColumnId', 'reason']),
+};
 
 /**
- * Whether an MCP call may order child cards on the Portal's `workflow_board`: a `link_dependency` or a non-forced
- * `transition` of a card other than `workItemId`, naming the run it acts under. The guard only admits the shape; the board
- * resolves the run from the verified task binding and checks that the card is a child of the run's card.
- * Known keys only, so a new argument cannot ride along unseen.
+ * Whether an MCP call has the shape of a card order on the Portal's `workflow_board`: a `link_dependency` or a
+ * `transition` with known keys only, so a new argument or `force` cannot ride along unseen. The board resolves the run
+ * from the verified task binding and decides which cards the run may order.
  *
  * @param {string} tool
  * @param {object} [input]
- * @param {string|null} [workItemId] the card the orchestrator run works on; no card means no child ordering
+ * @param {string|null} [workItemId] the card the orchestrator run works on; no card means no order
  * @returns {boolean}
  */
-export function isChildOrderingCall(tool, input = {}, workItemId = null) {
+export function isCardOrderingCall(tool, input = {}, workItemId = null) {
   let { server, name, args } = mcpCallTarget(tool, input);
   if (!PORTAL_SERVERS.has(server) || name !== BOARD_TOOL || !workItemId) return false;
-  if (typeof args.runId !== 'string' || !args.runId.trim()) return false;
-  if (args.force) return false;
-  if (typeof args.cardId !== 'string' || !args.cardId || args.cardId === workItemId) return false;
-  if (args.action === 'link_dependency') return Object.keys(args).every(key => SIBLING_LINK_KEYS.has(key));
-  if (args.action === 'transition') return Object.keys(args).every(key => SIBLING_TRANSITION_KEYS.has(key));
-  return false;
+  if (typeof args.cardId !== 'string' || !args.cardId) return false;
+  if (args.runId !== undefined && (typeof args.runId !== 'string' || !args.runId.trim())) return false;
+  let keys = Object.hasOwn(ORDER_KEYS, args.action) ? ORDER_KEYS[args.action] : null;
+  return Boolean(keys) && Object.keys(args).every(key => keys.has(key));
 }
 
 /**
