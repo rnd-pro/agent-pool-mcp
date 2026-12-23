@@ -10,6 +10,7 @@ import { execFileSync, execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { homedir } from 'node:os';
+import { findBinary } from './capabilities/adapters/probe.js';
 import { loadConfig } from './runner/config.js';
 
 export const PACKAGE_JSON = JSON.parse(
@@ -60,12 +61,7 @@ export function runCheck() {
   }
 
   // — Antigravity CLI binary
-  let agyPath = null;
-  try {
-    agyPath = execFileSync('which', ['agy'], { encoding: 'utf-8' }).trim();
-  } catch {
-    // not found
-  }
+  let agyPath = findBinary('agy');
 
   if (agyPath) {
     let antigravityVersion = 'unknown';
@@ -189,16 +185,12 @@ export function printVersion() {
  * @returns {boolean} true if prerequisites met
  */
 export function validateStartup() {
-  try {
-    execFileSync('which', ['agy'], { encoding: 'utf-8', timeout: 2000 });
-    return true;
-  } catch {
-    console.error('[agent-pool] ❌ Antigravity CLI not found in PATH.');
-    console.error(`[agent-pool] Install: ${ANTIGRAVITY_INSTALL_COMMAND}`);
-    console.error('[agent-pool] Then run: agy (to authenticate)');
-    console.error('[agent-pool] Docs: https://antigravity.google/docs/cli');
-    return false;
-  }
+  if (findBinary('agy')) return true;
+  console.error('[agent-pool] ❌ Antigravity CLI not found in PATH.');
+  console.error(`[agent-pool] Install: ${ANTIGRAVITY_INSTALL_COMMAND}`);
+  console.error('[agent-pool] Then run: agy (to authenticate)');
+  console.error('[agent-pool] Docs: https://antigravity.google/docs/cli');
+  return false;
 }
 
 // ─── Helpers ─────────────────────────────────────────────────

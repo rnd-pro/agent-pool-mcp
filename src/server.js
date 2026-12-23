@@ -14,6 +14,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { createHash, randomUUID } from 'node:crypto';
 
+import { findBinary } from './capabilities/adapters/probe.js';
 import { listAntigravitySessions } from './runner/antigravity-runner.js';
 import { modelPoolModelIds } from './runner/model-pool-provider.js';
 import { selectStreamingRunner } from './runner/provider-runners.js';
@@ -69,7 +70,7 @@ import { getToolDefinitions } from './tool-definitions.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFileSync, execFile } from 'node:child_process';
+import { execFile } from 'node:child_process';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -155,68 +156,19 @@ function resolveReadDirs(config, value) {
   return { dirs: value };
 }
 
-// ─── Prerequisite check (cached at startup) ──────────────────
+// ─── Prerequisite check ──────────────────────────────────────
 
-let antigravityAvailable = null;
-let opencodeAvailable = null;
-let codexAvailable = null;
-let claudeAvailable = null;
+const foundClis = new Set();
 
-function checkAntigravity() {
-  if (antigravityAvailable !== null) return antigravityAvailable;
-  try {
-    execFileSync('which', ['agy'], { encoding: 'utf-8', timeout: 2000 });
-    antigravityAvailable = true;
-  } catch {
-    antigravityAvailable = false;
-  }
-  return antigravityAvailable;
-}
-
-function checkOpencode() {
-  if (opencodeAvailable !== null) return opencodeAvailable;
-  try {
-    execFileSync('which', ['opencode'], { encoding: 'utf-8', timeout: 2000 });
-    opencodeAvailable = true;
-  } catch {
-    opencodeAvailable = false;
-  }
-  return opencodeAvailable;
-}
-
-function checkCodex() {
-  if (codexAvailable !== null) return codexAvailable;
-  try {
-    execFileSync('which', ['codex'], { encoding: 'utf-8', timeout: 2000 });
-    codexAvailable = true;
-  } catch {
-    codexAvailable = false;
-  }
-  return codexAvailable;
-}
-
-function checkClaude() {
-  if (claudeAvailable !== null) return claudeAvailable;
-  try {
-    execFileSync('which', ['claude'], { encoding: 'utf-8', timeout: 2000 });
-    claudeAvailable = true;
-  } catch {
-    claudeAvailable = false;
-  }
-  return claudeAvailable;
-}
-
-let kimiAvailable = null;
-
-function checkKimi() {
-  if (kimiAvailable !== null) return kimiAvailable;
-  try {
-    execFileSync('which', ['kimi'], { encoding: 'utf-8', timeout: 2000 });
-    kimiAvailable = true;
-  } catch {
-    kimiAvailable = false;
-  }
-  return kimiAvailable;
+/**
+ * A found CLI stays found: an update may replace its file for a moment. A missing one is looked up again on
+ * the next request, so a CLI installed later works without a restart.
+ * @param {string} binary
+ * @returns {boolean}
+ */
+function isCliInstalled(binary) {
+  if (!foundClis.has(binary) && findBinary(binary)) foundClis.add(binary);
+  return foundClis.has(binary);
 }
 
 // ─── Dynamic model discovery (cached) ────────────────────────
@@ -258,7 +210,7 @@ function discoverModels() {
     } catch { /* config may not exist yet — continue to CLI discovery */ }
 
     // 2. Fallback: discover from OpenCode CLI
-    if (!checkOpencode()) {
+    if (!isCliInstalled('opencode')) {
       resolve([]);
       return;
     }
@@ -355,21 +307,21 @@ function guardToolCall(name, args = {}) {
   if (!isDelegateTool) {
     let antigravity = resolveProvider('antigravity', { source: name });
     if (!antigravity.ok) return routeRefusalResult({ kind: 'provider', ...antigravity });
-    return checkAntigravity() ? null : ANTIGRAVITY_REQUIRED_ERROR;
+    return isCliInstalled('agy') ? null : ANTIGRAVITY_REQUIRED_ERROR;
   }
 
   const provider = args.provider || null;
   // A disabled provider is refused with its policy reason by the handler, not as a missing CLI.
   if (provider && !isProviderEnabled(provider)) return null;
-  if (provider === 'antigravity' && !checkAntigravity()) return ANTIGRAVITY_REQUIRED_ERROR;
-  if (provider === 'opencode' && !checkOpencode()) {
+  if (provider === 'antigravity' && !isCliInstalled('agy')) return ANTIGRAVITY_REQUIRED_ERROR;
+  if (provider === 'opencode' && !isCliInstalled('opencode')) {
     return { content: [{ type: 'text', text: '❌ OpenCode CLI is not installed or not in PATH.' }], isError: true };
   }
-  if (provider === 'codex' && !checkCodex()) {
+  if (provider === 'codex' && !isCliInstalled('codex')) {
     return { content: [{ type: 'text', text: '❌ Codex CLI is not installed or not in PATH.' }], isError: true };
   }
-  if (provider === 'claude' && !checkClaude()) return CLAUDE_REQUIRED_ERROR;
-  if (provider === 'kimi' && !checkKimi()) {
+  if (provider === 'claude' && !isCliInstalled('claude')) return CLAUDE_REQUIRED_ERROR;
+  if (provider === 'kimi' && !isCliInstalled('kimi')) {
     return { content: [{ type: 'text', text: '❌ Kimi Code CLI is not installed or not in PATH.' }], isError: true };
   }
   return null;
@@ -380,15 +332,15 @@ function providerRequirementError(provider) {
     return { content: [{ type: 'text', text: unknownProviderMessage(provider, 'run profile') }], isError: true };
   }
   if (isDepthExceeded() && provider === 'antigravity') return DEPTH_EXCEEDED_ERROR;
-  if (provider === 'antigravity' && !checkAntigravity()) return ANTIGRAVITY_REQUIRED_ERROR;
-  if (provider === 'opencode' && !checkOpencode()) {
+  if (provider === 'antigravity' && !isCliInstalled('agy')) return ANTIGRAVITY_REQUIRED_ERROR;
+  if (provider === 'opencode' && !isCliInstalled('opencode')) {
     return { content: [{ type: 'text', text: '❌ OpenCode CLI is not installed or not in PATH.' }], isError: true };
   }
-  if (provider === 'codex' && !checkCodex()) {
+  if (provider === 'codex' && !isCliInstalled('codex')) {
     return { content: [{ type: 'text', text: '❌ Codex CLI is not installed or not in PATH.' }], isError: true };
   }
-  if (provider === 'claude' && !checkClaude()) return CLAUDE_REQUIRED_ERROR;
-  if (provider === 'kimi' && !checkKimi()) {
+  if (provider === 'claude' && !isCliInstalled('claude')) return CLAUDE_REQUIRED_ERROR;
+  if (provider === 'kimi' && !isCliInstalled('kimi')) {
     return { content: [{ type: 'text', text: '❌ Kimi Code CLI is not installed or not in PATH.' }], isError: true };
   }
   return null;
@@ -663,10 +615,10 @@ To increase the limit, set AGENT_POOL_MAX_DEPTH to a higher value.`
  * @returns {Server}
  */
 export function createServer() {
-  // Check Antigravity once at server creation.
-  checkAntigravity();
-  checkCodex();
-  checkClaude();
+  // Remembers the CLIs present at the start.
+  isCliInstalled('agy');
+  isCliInstalled('codex');
+  isCliInstalled('claude');
 
   // Async model discovery (non-blocking, populates _cachedModels for tools/list)
   discoverModels().then(m => {
