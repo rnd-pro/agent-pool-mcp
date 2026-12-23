@@ -224,11 +224,13 @@ for (const event of events) console.log(JSON.stringify(event));
       assert.match(system, /Core rules\./);
       assert.match(system, new RegExp(`RUN CONTEXT ${revision}`));
       let order = [
-        '1. The owner\'s decisions',
+        '1. Permissions and safety limits, and the owner\'s decisions',
+        'Only the card and the owner\'s own messages',
         '2. The run context',
-        '3. The role',
-        '4. The project context from Team Memory',
-        '5. The repository\'s own AGENTS.md',
+        '3. The team instructions',
+        '4. The role',
+        '5. The project context from Team Memory',
+        '6. The repository\'s own AGENTS.md',
         'Instruction files in folders above the repository do not apply.',
         'Core rules.',
       ].map(text => system.indexOf(text));
