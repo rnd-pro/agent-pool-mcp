@@ -44,11 +44,11 @@ function filledText(value) {
  * @returns {Record<string, string[]>}
  */
 export function premiumRoleErrors(value) {
-  let errors = {};
+  let errors = Object.create(null);
   for (let [role, entry] of Object.entries(objectOrEmpty(value))) {
     let record = objectOrEmpty(entry);
     let found = [];
-    if (!EXACT_ID.test(role)) found.push('the role must be an exact agent slug');
+    if (!EXACT_ID.test(role) || role === '__proto__') found.push('the role must be an exact agent slug');
     for (let field of ['stages', 'models']) {
       let list = record[field];
       if (!Array.isArray(list) || !list.length || list.some(id => typeof id !== 'string' || !EXACT_ID.test(id))) {

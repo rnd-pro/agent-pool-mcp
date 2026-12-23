@@ -10,6 +10,7 @@ import {
   mergeModelRouting,
   readModelRouting,
 } from '../src/runner/model-routing.js';
+import { premiumRoleErrors } from '../src/runner/model-restrictions.js';
 import { enforceRoute, launchPathRoute, resolveExecutionRoute } from '../src/runner/execution-route.js';
 
 const HAIKU = 'claude-haiku-5-5';
@@ -273,6 +274,9 @@ describe('resource policy source and route enforcement in Agent Pool', () => {
         assert.deepEqual(routing.premiumRoles, {}, field);
       }
       assert.deepEqual(withRole({ premiumRoles: { 'ui-designer': { ...entry, models: ['claude-opus-*'] } } }).premiumRoles, {});
+      let setting = JSON.parse('{"__proto__":{"stages":["execute"]}}');
+      assert.deepEqual(Object.keys(premiumRoleErrors(setting)), ['__proto__']);
+      assert.deepEqual(Object.keys(withRole({ premiumRoles: setting }).premiumRoles), []);
     });
   });
 
