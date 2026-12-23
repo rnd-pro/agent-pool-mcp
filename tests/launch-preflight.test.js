@@ -187,6 +187,21 @@ describe('launch preflight, login and quota, and observed models', () => {
         { provider: 'claude', model: SONNET },
       ],
     });
+    createGroup(PROJECT, {
+      name: 'claude-then-mock',
+      profiles: [
+        { provider: 'claude', model: HAIKU },
+        { provider: 'mock' },
+      ],
+    });
+    createGroup(PROJECT, {
+      name: 'no-rotation',
+      rotation_mode: 'round_robin',
+      profiles: [
+        { provider: 'claude', model: HAIKU },
+        { provider: 'mock' },
+      ],
+    });
   });
 
   after(() => {
@@ -290,6 +305,38 @@ describe('launch preflight, login and quota, and observed models', () => {
     fail('API Error: 529 overloaded_error, Retry-After: 7200');
     assert.ok(admission.evaluateHostAdmission({ provider: 'claude' }).retryAfterMs > 7_100_000);
     clearRateLimitCooldown('claude');
+  });
+
+  it('starts the next profile of the group when the first is used up, once per admission id', async () => {
+    fs.rmSync(AVAILABILITY, { force: true });
+    recordProviderObservation('claude', claudeRunObservation([rateLimit({ status: 'rejected', resetsAt: Math.floor(Date.now() / 1000) + 3600 })]));
+    let before = launches().length;
+    let args = { cwd: PROJECT, prompt: 'p', context_mode: 'off', route: portalRoute(), admission_id: 'limited-1', resource_group: 'claude-then-mock' };
+    let [first, retry] = await Promise.all([callTool('delegate_task', args), callTool('delegate_task', args)]);
+    assert.equal(first.structuredContent.taskId, retry.structuredContent.taskId);
+    let task = results.getTask(await settle(first));
+    assert.equal(task.status, 'done');
+    assert.equal(task.liveEvents.filter(event => event.type === 'provider_fallback').length, 1);
+    assert.equal(launches().length, before, 'the used-up provider was not asked');
+
+    let refusal = async extra => (await callTool('delegate_task', { ...args, admission_id: 'limited-2', ...extra })).structuredContent.admission?.reason;
+    assert.equal(await refusal({ resource_group: 'two-claude' }), 'quota', 'the group has no other provider');
+    assert.equal(await refusal({ resource_group: 'no-rotation' }), 'quota');
+    assert.equal(await refusal({ session_id: 'stub-session' }), 'quota', 'no brief replaces the history of the session');
+    fs.rmSync(AVAILABILITY, { force: true });
+  });
+
+  it('moves on when a run ends with only the limit text, and stays after a tool call', async () => {
+    let limit = [init(), rateLimit({ status: 'rejected', resetsAt: Math.floor(Date.now() / 1000) + 3600 })];
+    let failed = { ...result([]), is_error: true, result: 'usage limit' };
+    let toolCall = { ...assistant(HAIKU), message: { id: 't', model: HAIKU, content: [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }] } };
+    for (let [events, status] of [[[...limit, assistant('<synthetic>'), failed], 'done'], [[init(), toolCall, limit[1], failed], 'error']]) {
+      fs.rmSync(AVAILABILITY, { force: true });
+      script(events);
+      let taskId = await settle(await callTool('delegate_task', { cwd: PROJECT, prompt: 'p', context_mode: 'off', resource_group: 'claude-then-mock' }));
+      assert.equal(results.getTask(taskId).status, status);
+    }
+    fs.rmSync(AVAILABILITY, { force: true });
   });
 
   it('keeps a group choice bound to the selected model and stage during admission', async () => {

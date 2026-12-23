@@ -38,6 +38,7 @@ import { createTask, completeTask, failTask, formatTaskResult, getActiveTasks, g
 import { releaseSuspend, requestSuspend, runControlFile } from './runner/run-controls.js';
 import { requestWake } from './runner/run-wakes.js';
 import { admissionRefusalResult } from './runner/host-admission.js';
+import { availabilityRefusal } from './runner/provider-availability.js';
 import {
   admitAgent, adoptOrphanWaiters, admissionQueueSnapshot, registerAdmission, releaseUnstarted,
   removeWaiterSpec, writeWaiterSpec,
@@ -1135,6 +1136,10 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     project: args.admission_project ?? portalRoute?.projectId ?? null,
     priority: args.admission_priority ?? null,
     provider: primaryRoute.provider,
+    // The run itself skips the limited profile (runWithProfileFallback). A resumed session moves to another
+    // provider only with a brief that replaces its history.
+    fallbacks: routedProfiles.slice(1).filter(profile => !providerRequirementError(profile.provider)
+      && (profile.provider === primaryRoute.provider || !args.session_id || isNonEmptyString(args.fallback_prompt))),
     maxConcurrent: config.limits.maxConcurrent,
     groupKey: resourceGroup?.max_agents ? resourceGroupName : null,
     groupLimit: resourceGroup?.max_agents ?? null,
@@ -1476,8 +1481,11 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       if (!cooling.active) recordRateLimitFromResult(result, profile.provider);
       lastResult = result;
       let task = getTask(taskId);
+      // A limited provider answers with its limit text: that is not the work of a run.
+      let limited = isFailedRunResult(result)
+        && (getRateLimitCooldown(profile.provider).active || availabilityRefusal(profile.provider)?.terminal === false);
       let unsafeRetry = task?.status !== 'running' || (taskOpts.sessionId && task.pid)
-        || result?.stopped || result?.suspended || result?.response
+        || result?.stopped || result?.suspended || (result?.response && !limited)
         || result?.toolCalls?.length || result?.toolResults?.length;
       if (unsafeRetry || !isFailedRunResult(result) || index >= routedProfiles.length - 1) {
         return result;
