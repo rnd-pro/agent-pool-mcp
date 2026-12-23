@@ -9,7 +9,7 @@ import path from 'node:path';
 
 import { builtInModelRouting, mergeModelRouting } from '../src/runner/model-routing.js';
 import { createModelWatch } from '../src/runner/model-watch.js';
-import { recordRateLimitFromResult } from '../src/runner/process-manager.js';
+import { isRateLimitDiagnostic, recordRateLimitFromResult } from '../src/runner/process-manager.js';
 import {
   availabilityRefusal,
   claudeRunObservation,
@@ -237,7 +237,10 @@ describe('launch preflight, login and quota, and observed models', () => {
     assert.equal(availabilityRefusal('claude', { policy: anyLogin, env, now }), null);
 
     recordProviderObservation('claude', claudeRunObservation([init(), rateLimit({ isUsingOverage: true, overageStatus: 'allowed' })]), { env, now });
-    assert.equal(availabilityRefusal('claude', { policy, env, now }).reason, 'paid_credits');
+    let extra = availabilityRefusal('claude', { policy, env, now });
+    assert.equal(extra.reason, 'paid_credits');
+    assert.match(extra.message, /reported extra usage; charge not confirmed/);
+    assert.equal(isRateLimitDiagnostic(extra.message), false, 'not an ordinary limit, which would wait and retry');
     let overage = mergeModelRouting(builtInModelRouting(), { auth: { claude: { allowOverage: true } } });
     assert.equal(availabilityRefusal('claude', { policy: overage, env, now }), null);
     assert.equal(availabilityRefusal('claude', { policy, env, now: 1797195600 * 1000 + 1 }), null, 'paid overage ends with its window');

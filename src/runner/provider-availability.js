@@ -1,17 +1,17 @@
 /**
  * Provider availability as Claude Code reports it inside a run, and the checks built on it.
  *
- * Claude Code reports the login it uses (`system/init` `apiKeySource`: `none` for the subscription
- * login, else the API key source), the model of every assistant message, and its quota window
- * (`rate_limit_event`: status, reset time, utilization, and whether the run is drawing paid overage
- * credits). The latest report per provider is kept in the state home. Host admission refuses a launch
- * on an API key login (terminal until the owner removes the provider's record) or on paid credits
- * (until the reported window resets), per the policy's `auth`, and waits while a quota
+ * Claude Code reports the login it uses (`system/init` `apiKeySource`: the API key source, or `none` for
+ * any login without one), the model of every assistant message, and its quota window
+ * (`rate_limit_event`: status, reset time, utilization, and whether the run uses extra usage). The latest
+ * report per provider is kept in the state home, so a newer one replaces a violation. Until then host
+ * admission refuses a launch after an API key login (until the provider's record is removed) or after extra
+ * usage (until the reported window resets), per the policy's `auth` (GUIDE.md, Paid usage), and waits while a quota
  * window is rejected or, for minutes only, after an error text about a limit; a run aborts when its own init or quota report breaks the policy, and each model
  * it reports is judged against its route as it appears (model-watch.js, `observedModelVerdict`).
  * Removing the provider's record ends every wait.
  *
- * Measured, not enforceable before the first call: the quota state and paid-credit use of a window
+ * Measured, not enforceable before the first call: the quota state and the extra usage of a window
  * that changes between runs, and model availability (Claude Code reports no model list).
  *
  * @module agent-pool/runner/provider-availability
@@ -257,14 +257,14 @@ export function loginViolation(provider, report, policy = readModelRouting()) {
   if (!rule.allowOverage && report?.rateLimit?.isUsingOverage) {
     return {
       reason: 'paid_credits',
-      message: `❌ ${provider} is drawing paid overage credits, which the resource policy does not allow.`,
+      message: `❌ ${provider} reported extra usage; charge not confirmed. The resource policy does not allow extra usage.`,
     };
   }
   return null;
 }
 
 /**
- * Admission input from the kept reports: a terminal refusal on a login violation, a wait until the end
+ * Admission input from the kept reports: a terminal refusal on a login violation (the caller does not wait for it), a wait until the end
  * of the longest used-up window or overload, else null.
  *
  * @param {string|null} provider
@@ -282,8 +282,8 @@ export function availabilityRefusal(provider, { policy = readModelRouting(), env
   if (!record) return null;
   let resetMs = record.rateLimit?.resetsAt ? record.rateLimit.resetsAt * 1000 : null;
   let violation = loginViolation(provider, record, policy);
-  // Paid overage belongs to the reported window: after its reset the next run may start (and stops
-  // again if it draws overage). An API key login stays refused until the owner clears the record.
+  // Extra usage belongs to the reported window: after its reset the next run may start (and stops again if
+  // it reports extra usage). An API key login has no end of its own.
   if (violation?.reason === 'paid_credits' && resetMs && resetMs <= now) violation = null;
   if (violation) {
     return {

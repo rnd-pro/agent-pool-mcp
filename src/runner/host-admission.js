@@ -17,7 +17,7 @@
  * Three reasons are not a wait but `terminal`; the work must not wait for them and never falls back:
  * `provider_disabled` (the provider is not enabled in the enabled-provider policy, provider-policy.js),
  * `auth_mode` (the provider reported an API key login where the resource policy requires the
- * subscription) and `paid_credits` (it reported drawing paid overage credits).
+ * subscription) and `paid_credits` (it reported extra usage; a charge is not confirmed).
  *
  * AGENT_POOL_ADMISSION=off disables automatic host checks only at full manual budget.
  *
@@ -71,7 +71,7 @@ export const ADMISSION_RECHECK_MS = 15_000;
  * @property {number|null} until epoch ms when a known window ends (cooldown), else null
  * @property {number|null} retryAfterMs ms until `until`, else null (wait for a task to end or the load to drop)
  * @property {object|null} load compact host snapshot at the decision
- * @property {boolean} [terminal] true when waiting cannot help (provider_disabled, auth_mode, paid_credits)
+ * @property {boolean} [terminal] true when the launch fails instead of waiting (provider_disabled, auth_mode, paid_credits)
  */
 
 /**
@@ -189,7 +189,7 @@ export function evaluateHostAdmission({
   }
   if (provider) {
     // The login and quota Claude Code last reported (provider-availability.js): an API key login or
-    // paid credits refuse for good, a used-up quota window waits for its reset.
+    // extra usage fails this launch instead of queueing it, a used-up quota window waits for its reset.
     let unavailable = availabilityRefusal(provider, {
       now,
       model,

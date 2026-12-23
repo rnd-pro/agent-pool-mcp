@@ -63,6 +63,22 @@ describe('task results', () => {
     assert.equal(route().billing, 'unknown');
   });
 
+  it('calls a run without an API key a subscription run only with a plan window and no extra usage', t => {
+    let id = 'billing-evidence';
+    t.after(() => removeTask(id));
+    let billingOf = rateLimit => {
+      createTask(id, 'inspect', null, 'plan', TEST_CWD, 'worker', null, null, null, null, null, { routing: {} });
+      completeTask(id, { stats: { observed: { apiKeySource: 'none', rateLimit } } });
+      return listAllTasks().find(task => task.id === id).routing.billing;
+    };
+    assert.equal(billingOf(null), 'unknown', 'no key can also be a cloud provider');
+    assert.equal(billingOf({ rateLimitType: null }), 'unknown');
+    assert.equal(billingOf({ rateLimitType: 'overage' }), 'unknown');
+    assert.equal(billingOf({ rateLimitType: 'five_hour' }), 'subscription');
+    assert.equal(billingOf({ rateLimitType: 'seven_day' }), 'subscription');
+    assert.equal(billingOf({ rateLimitType: 'seven_day', isUsingOverage: true }), 'unknown');
+  });
+
   it('formats active task summaries even when prompt is missing', () => {
     fs.mkdirSync(TEST_CWD, { recursive: true });
     createTask('missing-prompt-task', undefined, null, 'plan', TEST_CWD);

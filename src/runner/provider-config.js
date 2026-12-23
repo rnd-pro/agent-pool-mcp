@@ -302,7 +302,11 @@ export function createKimiHomeDir(portalUrl, taskSecret, chatId) {
   return { kimiHomeDir: tmpDir, tmpDir };
 }
 
-const CLAUDE_DIRECT_ENV_KEYS = [
+/**
+ * Inherited variables that would take a Claude Code run off the subscription login: another endpoint, a key or
+ * token, a cloud provider, or an Anthropic profile or federation credential (which rank above that login).
+ */
+export const CLAUDE_DIRECT_ENV_KEYS = Object.freeze([
   'ANTHROPIC_BASE_URL',
   'ANTHROPIC_AUTH_TOKEN',
   'ANTHROPIC_API_KEY',
@@ -312,10 +316,24 @@ const CLAUDE_DIRECT_ENV_KEYS = [
   'CLAUDE_CODE_USE_BEDROCK',
   'CLAUDE_CODE_USE_VERTEX',
   'CLAUDE_CODE_USE_FOUNDRY',
+  'CLAUDE_CODE_USE_MANTLE',
+  'CLAUDE_CODE_USE_ANTHROPIC_AWS',
+  'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
   'CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY',
-];
+  'ANTHROPIC_PROFILE',
+  'ANTHROPIC_CONFIG_DIR',
+  'ANTHROPIC_FEDERATION_RULE_ID',
+  'ANTHROPIC_ORGANIZATION_ID',
+  'ANTHROPIC_SERVICE_ACCOUNT_ID',
+  'ANTHROPIC_WORKSPACE_ID',
+  'ANTHROPIC_IDENTITY_TOKEN',
+  'ANTHROPIC_IDENTITY_TOKEN_FILE',
+]);
 
 /**
+ * The environment of a Claude Code process: the subscription login only, and no fast mode, which bills usage
+ * credits even while the plan has quota left.
+ *
  * @param {object} [baseEnv]
  * @returns {object}
  */
@@ -324,6 +342,7 @@ export function createClaudeDirectEnv(baseEnv = process.env) {
   for (let key of CLAUDE_DIRECT_ENV_KEYS) {
     delete env[key];
   }
+  env.CLAUDE_CODE_DISABLE_FAST_MODE = '1';
   return env;
 }
 
