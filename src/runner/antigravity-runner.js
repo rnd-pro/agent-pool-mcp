@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { trackChild, killGroup, untrackChild } from './process-manager.js';
+import { trackChild, killGroup, reportedLimit, untrackChild } from './process-manager.js';
 import { getRunner, loadConfig, withRouteHardLimit } from './config.js';
 import { buildSshSpawn, parseRemotePid } from './ssh.js';
 import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
@@ -245,6 +245,7 @@ function buildRunResult({
     toolResults: extractToolResults(events),
     errors,
     exitCode: code,
+    providerLimit: reportedLimit(events),
     totalEvents: events.length,
     softTimeout: Boolean(softTimeout),
     ...(timeoutSeconds ? { timeoutSeconds } : {}),

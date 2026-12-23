@@ -10,12 +10,11 @@ import { getProjectStateDir } from '../src/runtime/paths.js';
 import {
   calculateCapacity,
   countAgentProcesses,
-  getRateLimitCooldown,
   parseRetryDelayMs,
-  recordRateLimit,
-  clearRateLimitCooldown,
+  reportedLimit,
   recordRateLimitFromResult,
 } from '../src/runner/process-manager.js';
+import { availabilityRefusal, recordProviderObservation } from '../src/runner/provider-availability.js';
 import { providerBinary } from '../src/runner/provider-registry.js';
 import { getToolDefinitions, TRANSPORT_ONLY_TOOLS } from '../src/tool-definitions.js';
 import { createToolRouter } from '../src/tools/toolRouter.js';
@@ -37,25 +36,18 @@ describe('pre-dispatch provider guard', () => {
   });
 });
 
-describe('rate-limit cooldown', () => {
+describe('provider waits of a failed run', () => {
   let dir;
   let previous;
   beforeEach(() => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-pool-cooldown-'));
-    previous = process.env.AGENT_POOL_COOLDOWN_FILE;
-    process.env.AGENT_POOL_COOLDOWN_FILE = path.join(dir, 'cooldown.json');
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-pool-waits-'));
+    previous = process.env.AGENT_POOL_AVAILABILITY_FILE;
+    process.env.AGENT_POOL_AVAILABILITY_FILE = path.join(dir, 'availability.json');
   });
   afterEach(() => {
-    if (previous === undefined) delete process.env.AGENT_POOL_COOLDOWN_FILE;
-    else process.env.AGENT_POOL_COOLDOWN_FILE = previous;
+    if (previous === undefined) delete process.env.AGENT_POOL_AVAILABILITY_FILE;
+    else process.env.AGENT_POOL_AVAILABILITY_FILE = previous;
     fs.rmSync(dir, { recursive: true, force: true });
-  });
-
-  it('opens and clears a global cooldown', () => {
-    recordRateLimit({ waitMs: 60_000 });
-    assert.equal(getRateLimitCooldown('claude').provider, '*');
-    clearRateLimitCooldown();
-    assert.equal(getRateLimitCooldown().active, false);
   });
 
   it('scopes genuine quota failures to the source provider', () => {
@@ -68,9 +60,9 @@ describe('rate-limit cooldown', () => {
     ]) {
       let failed = { exitCode: 1, errors: [error] };
       assert.equal(recordRateLimitFromResult(failed, 'codex'), true, error);
-      assert.equal(getRateLimitCooldown('codex').active, true);
-      assert.equal(getRateLimitCooldown('claude').active, false);
-      clearRateLimitCooldown('codex');
+      assert.equal(availabilityRefusal('codex').reason, 'cooldown');
+      assert.equal(availabilityRefusal('claude'), null);
+      fs.rmSync(process.env.AGENT_POOL_AVAILABILITY_FILE);
     }
   });
 
@@ -84,38 +76,79 @@ describe('rate-limit cooldown', () => {
     ]) {
       assert.equal(recordRateLimitFromResult(result, 'codex'), false);
     }
-    assert.equal(getRateLimitCooldown().active, false);
+    assert.equal(availabilityRefusal('codex'), null);
   });
 
-  it('uses relative and absolute retry hints, honours a reset hours away and caps one past the longest window', () => {
+  it('reads relative, clock and absolute retry hints', () => {
     let date = 'Wed, 21 Oct 2015 07:28:00 GMT';
-    assert.equal(parseRetryDelayMs('Retry-After: ' + date, Date.parse(date) - 12_000), 12_000);
-    assert.equal(parseRetryDelayMs('HTTP 429, Retry-After: 300'), 300_000);
-    assert.equal(parseRetryDelayMs('RESOURCE_EXHAUSTED retryDelayMs: 600000'), 600_000);
-    assert.equal(parseRetryDelayMs("retryDelay: '42s'"), 42_000);
-    let now = Date.now();
-    let reset = { exitCode: 1, errors: ['429 rate limit, resets_at ' + (now + 8_000_000)] };
-    assert.equal(recordRateLimitFromResult(reset, 'kimi'), true);
-    assert.ok(Math.abs(getRateLimitCooldown('kimi').until - (now + 8_000_000)) < 1_000);
-    let week = 7 * 24 * 60 * 60_000;
-    recordRateLimitFromResult({ exitCode: 1, errors: ['429, resets_at ' + (now + 5 * week)] }, 'opencode');
-    assert.ok(getRateLimitCooldown('opencode').until >= now + week);
-    assert.ok(getRateLimitCooldown('opencode').until <= Date.now() + week);
-    let retry = { exitCode: 1, stderr: 'HTTP 429 Retry-After: 120' };
-    recordRateLimitFromResult(retry, 'claude');
-    let until = getRateLimitCooldown('claude').until;
-    assert.ok(until >= now + 120_000 && until <= Date.now() + 120_000);
+    let noon = new Date(2026, 11, 17, 12, 30).getTime();
+    for (let [text, expected, now] of [
+      ['Retry-After: ' + date, 12_000, Date.parse(date) - 12_000],
+      ['HTTP 429, Retry-After: 300', 300_000],
+      ['RESOURCE_EXHAUSTED retryDelayMs: 600000', 600_000],
+      ["retryDelay: '42s'", 42_000],
+      ['Resets in 2h43m43s.', 9_823_000],
+      ['Try again in 3 days 4 hours.', 76 * 3_600_000],
+      ['try again at 2:44 PM.', 134 * 60_000, noon],
+      ['try again at 9:05 AM', (20 * 60 + 35) * 60_000, noon],
+      ['try again at Dec 19th, 2026 12:30 PM.', 48 * 3_600_000, noon],
+      ['try again in 500ms', null],
+      ['no hint', null],
+    ]) assert.equal(parseRetryDelayMs(text, now ?? noon), expected, text);
   });
 
-  it('retains windows across restart and merges another writer without shortening either', () => {
-    let file = process.env.AGENT_POOL_COOLDOWN_FILE;
-    let until = recordRateLimit({ provider: 'opencode', waitMs: 90_000 });
-    let peer = Date.now() + 60_000;
-    fs.writeFileSync(file, JSON.stringify({ opencode: until, kimi: peer }));
-    assert.equal(getRateLimitCooldown('kimi').until, peer);
-    assert.equal(recordRateLimit({ provider: 'opencode', waitMs: 500 }), until);
-    clearRateLimitCooldown('opencode');
-    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { kimi: peer });
+  it('holds a provider back for minutes only when free text names a long wait', () => {
+    let now = Date.now();
+    for (let text of [
+      'HTTP 429 Retry-After: 604800',
+      'Retry-After: 120000, status 429',
+      'expected rate limit exceeded, retryDelay: 600000s',
+      '429 rate limit, resets_at ' + (now + 8_000_000),
+      "You've hit your usage limit. Try again in 3 days 4 hours.",
+    ]) {
+      assert.equal(recordRateLimitFromResult({ exitCode: 1, stderr: text }, 'kimi'), true, text);
+      let refusal = availabilityRefusal('kimi');
+      assert.ok(refusal.until <= Date.now() + 15 * 60_000, text);
+      assert.ok(refusal.until > now + 14 * 60_000, text);
+      assert.equal(refusal.reported, false);
+    }
+    recordRateLimitFromResult({ exitCode: 1, stderr: 'HTTP 429 Retry-After: 120' }, 'claude');
+    let until = availabilityRefusal('claude').until;
+    assert.ok(until >= now + 120_000 && until <= Date.now() + 120_000);
+    recordRateLimitFromResult({ exitCode: 1, stderr: 'HTTP 429 Retry-After: 1' }, 'claude');
+    assert.equal(availabilityRefusal('claude').until, until, 'a shorter hint keeps the longer wait');
+  });
+
+  it('ends a wait from text at the next allowed report, and every wait when a person removes the record', () => {
+    recordRateLimitFromResult({ exitCode: 1, errors: ['HTTP 429 Retry-After: 600'] }, 'claude');
+    recordProviderObservation('claude', { rateLimit: { status: 'allowed', rateLimitType: 'five_hour' } });
+    assert.equal(availabilityRefusal('claude'), null);
+    recordRateLimitFromResult({ exitCode: 1, errors: ['x'], providerLimit: { until: Date.now() + 5 * 3_600_000 } }, 'codex');
+    recordProviderObservation('codex', { rateLimit: { status: 'allowed', rateLimitType: 'five_hour' } });
+    assert.equal(availabilityRefusal('codex').reason, 'quota');
+    let file = process.env.AGENT_POOL_AVAILABILITY_FILE;
+    let { codex, ...others } = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.writeFileSync(file, JSON.stringify(others));
+    assert.equal(availabilityRefusal('codex'), null);
+  });
+
+  it('waits for the reset a provider names in its own error event', () => {
+    let hours = event => (reportedLimit([{ type: 'turn.started' }, event])?.until - Date.now()) / 3_600_000;
+    assert.ok(Math.abs(hours({ type: 'turn.failed', error: { message: "You've hit your usage limit. Try again in 3 days 4 hours." } }) - 76) < 0.01);
+    assert.ok(Math.abs(hours({ type: 'error', error: { data: { statusCode: 429, responseHeaders: { 'retry-after': '7200' } } } }) - 2) < 0.01);
+    assert.deepEqual(reportedLimit([{ type: 'error', message: "You've hit your usage limit." }]), { until: null });
+    assert.equal(reportedLimit([{ type: 'item.completed', item: { aggregated_output: 'HTTP 429 Retry-After: 7200' } }]), undefined);
+    assert.equal(reportedLimit([{ type: 'error', message: 'stream disconnected' }]), undefined);
+  });
+
+  it('takes an impossible reset for an unknown one', () => {
+    for (let resetsAt of [Date.now(), 1e13, Number.MAX_VALUE, Date.now() / 1000 + 30 * 86_400]) {
+      recordProviderObservation('claude', { rateLimit: { status: 'rejected', rateLimitType: 'five_hour', resetsAt } });
+      let refusal = availabilityRefusal('claude');
+      assert.equal(refusal.reason, 'cooldown');
+      assert.ok(refusal.until <= Date.now() + 5 * 60_000);
+      fs.rmSync(process.env.AGENT_POOL_AVAILABILITY_FILE);
+    }
   });
 });
 

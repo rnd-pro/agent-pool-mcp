@@ -137,14 +137,14 @@ describe('standing reasoning effort on every Claude Code launch path of Agent Po
       `if (argv[argv.indexOf('--resume') + 1] === 'gone') console.log(JSON.stringify({ type: 'result', is_error: true, startup_failure_reason: 'resume_target_not_found' }));`,
       `else console.log(JSON.stringify({ type: 'result', subtype: 'success', result: 'ok', num_turns: 1 }));`,
     ].join('\n'), { mode: 0o755 });
-    for (let key of ['AGENT_PORTAL_CONFIG_DIR', 'PORTAL_CONFIG_DIR', 'AGENT_POOL_DEPTH', 'PATH', 'AGENT_POOL_COOLDOWN_FILE', 'AGENT_POOL_ADMISSION', 'AGENT_POOL_PROVIDERS', 'AGENT_POOL_MODEL_ROUTING', 'PORTAL_MCP_URL', 'PORTAL_MODE', 'CLAUDE_CODE_EFFORT_LEVEL', 'AGENT_PORTAL_MEMORY_ROOT']) {
+    for (let key of ['AGENT_PORTAL_CONFIG_DIR', 'PORTAL_CONFIG_DIR', 'AGENT_POOL_DEPTH', 'PATH', 'AGENT_POOL_AVAILABILITY_FILE', 'AGENT_POOL_ADMISSION', 'AGENT_POOL_PROVIDERS', 'AGENT_POOL_MODEL_ROUTING', 'PORTAL_MCP_URL', 'PORTAL_MODE', 'CLAUDE_CODE_EFFORT_LEVEL', 'AGENT_PORTAL_MEMORY_ROOT']) {
       previous[key] = process.env[key];
     }
     process.env.AGENT_PORTAL_CONFIG_DIR = PORTAL_HOME;
     process.env.PORTAL_CONFIG_DIR = PORTAL_HOME;
     process.env.AGENT_PORTAL_MEMORY_ROOT = path.join(TEST_CWD, 'memory');
     process.env.AGENT_POOL_DEPTH = '0';
-    process.env.AGENT_POOL_COOLDOWN_FILE = path.join(TEST_CWD, 'cooldown.json');
+    process.env.AGENT_POOL_AVAILABILITY_FILE = path.join(TEST_CWD, 'availability.json');
     process.env.AGENT_POOL_ADMISSION = 'off';
     process.env.PATH = `${STUB_BIN}${path.delimiter}${process.env.PATH}`;
     for (let key of ['AGENT_POOL_PROVIDERS', 'AGENT_POOL_MODEL_ROUTING', 'PORTAL_MCP_URL', 'PORTAL_MODE']) delete process.env[key];

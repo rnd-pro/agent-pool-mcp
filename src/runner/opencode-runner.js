@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { trackChild, killGroup, untrackChild } from './process-manager.js';
+import { trackChild, killGroup, reportedLimit, untrackChild } from './process-manager.js';
 import {
   setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr,
 } from '../tools/results.js';
@@ -44,13 +44,13 @@ function shellRules() {
 
 /**
  * Derive process-local OpenCode permission rules for orchestrate-only, read-only audit, or guarded execute runs.
- * @param {{ stage?: string | null, runGuard?: { stage?: string | null, orchestrateOnly?: boolean, readOnly?: boolean } | null, runContext?: { stage?: string | null, readOnly?: boolean } | null }} [options]
+ * @param {{ approvalMode?: string | null, stage?: string | null, runGuard?: { stage?: string | null, orchestrateOnly?: boolean, readOnly?: boolean } | null, runContext?: { stage?: string | null, readOnly?: boolean } | null }} [options]
  * @returns {Record<string, unknown> | null}
  */
-export function openCodePermissionsForRun({ stage = null, runGuard = null, runContext = null } = {}) {
+export function openCodePermissionsForRun({ approvalMode = null, stage = null, runGuard = null, runContext = null } = {}) {
   let routing = readModelRouting();
   let effectiveStage = stage ?? runGuard?.stage ?? runContext?.stage ?? null;
-  let orchestrateOnly = Boolean(
+  let orchestrateOnly = approvalMode === 'plan' || Boolean(
     runGuard?.orchestrateOnly
     || (effectiveStage && routing.orchestrateOnlyStages?.includes(effectiveStage)),
   );
@@ -165,7 +165,7 @@ export function runOpencodeStreaming(options) {
 
 function runOpencodeAttempt({
   prompt, cwd, model, timeout, sessionId, taskId, skill, groupConfig, chat_id, taskSecret,
-  teamInstructions = null, runContext = null, stage = null, runGuard = null, hardTimeoutSeconds = null,
+  teamInstructions = null, runContext = null, approvalMode = null, stage = null, runGuard = null, hardTimeoutSeconds = null,
 }, publish) {
   return new Promise((resolve, reject) => {
     let modelPool = isModelPoolModel(model) ? prepareModelPoolRun(model) : null;
@@ -217,7 +217,7 @@ function runOpencodeAttempt({
     }
     let envOverrides = {};
     let hubTmpDir = null;
-    let permission = openCodePermissionsForRun({ stage, runGuard, runContext });
+    let permission = openCodePermissionsForRun({ approvalMode, stage, runGuard, runContext });
     if (portalUrl || modelPool || permission) {
       let hub = createOpenCodeEnv(portalUrl, taskSecret, {
         model,
@@ -358,6 +358,7 @@ function runOpencodeAttempt({
         toolResults: extractToolResults(events),
         errors,
         exitCode: code,
+        providerLimit: reportedLimit(events),
         totalEvents: events.length,
         ...runLimitRecord(watchdog),
       };

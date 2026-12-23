@@ -23,7 +23,7 @@
  *
  * @module agent-pool/runner/host-admission
  */
-import { getRateLimitCooldown, getSystemLoad } from './process-manager.js';
+import { getSystemLoad } from './process-manager.js';
 import { isProviderEnabled, readProviderSettings } from './provider-policy.js';
 import { availabilityRefusal } from './provider-availability.js';
 import { hostBudgetMode, readHostResourcesPolicy } from '../operations/profiles.js';
@@ -202,19 +202,6 @@ export function evaluateHostAdmission({
           now,
         }),
         ...(unavailable.terminal ? { terminal: true } : {}),
-      };
-    }
-    let cooldown = getRateLimitCooldown(provider);
-    if (cooldown.active) {
-      let label = cooldown.provider === '*' ? 'cooldown' : `"${cooldown.provider}" cooldown`;
-      return {
-        admitted: false,
-        ...admissionRefusal('cooldown',
-          `⏸️ Provider ${label} active until ${new Date(cooldown.until).toISOString()} after a 429/rate-limit response. Task not started.`,
-          {
-            until: cooldown.until,
-            now,
-          }),
       };
     }
   }

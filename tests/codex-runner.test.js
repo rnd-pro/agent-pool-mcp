@@ -230,6 +230,8 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
       '2026-12-16T21:09:31.564876Z ERROR codex_core::tools::router: error=apply_patch verification failed: Failed to find expected lines',
       '2026-12-17T00:35:09.019604Z ERROR codex_core::tools::router: error=exec_command failed: '
         + 'CreateProcess { message: "Rejected(permission denied)" }',
+      '2026-12-17T00:35:09.019604Z ERROR codex_core::tools::router: error=write_stdin failed: test log:\n'
+        + 'HTTP 429 Too Many Requests, Retry-After: 604800',
     ]) {
       process.env.CODEX_RUNNER_STDERR = diagnostic + '\n';
       let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });

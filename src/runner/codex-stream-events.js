@@ -2,6 +2,7 @@
  * Task notifications, partial results and final diagnostics from Codex's JSONL event stream.
  * @module agent-pool/runner/codex-stream-events
  */
+import { reportedLimit } from './process-manager.js';
 import { codexBilling, readTurnRecords, responseTokens } from './codex-turn.js';
 import { privateSessionField } from '../tools/session-fields.js';
 
@@ -85,7 +86,10 @@ export function codexSnapshot(events, startedAt, sessionId, exit) {
     response: extractResponseText(events),
     stats: extractStats(events, startedAt, sessionId, records),
     ...toolHistory(events),
-    ...(exit ? codexTurnDiagnostics(events, exit.stderrData, exit.code, records, startedAt) : {}),
+    ...(exit ? {
+      ...codexTurnDiagnostics(events, exit.stderrData, exit.code, records, startedAt),
+      providerLimit: reportedLimit(events),
+    } : {}),
     totalEvents: events.length,
   };
 }
@@ -214,7 +218,7 @@ function toolHistory(events) {
 function extractErrors(events) {
   return events
     .filter(e => e.type === 'error' || e.type === 'turn.failed')
-    .map(e => e.message ?? e.error ?? JSON.stringify(e));
+    .map(e => e.message ?? e.error?.message ?? e.error ?? JSON.stringify(e));
 }
 
 function hasCompletedFinalTurn(events) {
@@ -238,6 +242,7 @@ function hasCompletedFinalTurn(events) {
 
 function isRecoveredStderr(stderrData, warnings) {
   let guardDiagnostic = false;
+  let toolOutput = false;
   return stderrData.split('\n').every(line => {
     let diagnostic = line.trim();
     if (!diagnostic || diagnostic === 'Reading additional input from stdin...') return true;
@@ -251,13 +256,14 @@ function isRecoveredStderr(stderrData, warnings) {
     if (/^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+codex_core::tools::router:\s*error=/.test(diagnostic)) {
       let unprovenToolDenial = /error=Tool call blocked by PreToolUse hook: \[agent-pool run guard\]/;
       if (unprovenToolDenial.test(diagnostic)) return false;
+      // The output a failed command quotes can span lines; it says nothing about the turn itself.
+      toolOutput = /error=(?:write_stdin|exec_command) failed:/.test(diagnostic);
       guardDiagnostic = /error=(?:Tool call|Command) blocked by PreToolUse hook(?::|$)/.test(diagnostic);
       if (guardDiagnostic) warnings.add(GUARD_NOTICE);
-      return guardDiagnostic || /error=apply_patch verification failed:/.test(diagnostic)
-        || /error=exec_command failed: CreateProcess \{ message: "Rejected\(permission denied\)" \}$/
-          .test(diagnostic);
+      return guardDiagnostic || toolOutput || /error=apply_patch verification failed:/.test(diagnostic);
     }
     if (/^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+/.test(diagnostic)) return false;
+    if (toolOutput) return true;
     diagnostic = diagnostic.replace(/^(?:Error:|error=)\s*/, '');
     if (/^Tool call blocked by PreToolUse hook: \[agent-pool run guard\]/.test(diagnostic)) return false;
     if (/^(?:Tool call|Command) blocked by PreToolUse hook(?::|$)/.test(diagnostic)) {

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { trackChild, untrackChild } from './process-manager.js';
+import { reportedLimit, trackChild, untrackChild } from './process-manager.js';
 import { withTeamInstructions } from './team-instructions.js';
 import {
   setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr,
@@ -227,18 +227,22 @@ function runKimiAttempt({
       }
 
       flush();
+      let response = extractResponseText(events);
       let diagnostics = code === 0
         ? filteredStderrErrors(stderrData)
         : sessionDiagnostics(stderrData, code, taskSecret);
 
       let result = {
         sessionId: extractSessionId(events),
-        response: extractResponseText(events),
+        response,
         stats: null,
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
-        errors: extractErrors(events).concat(diagnostics),
+        // An answered turn stands: its stderr can quote the output of a tool.
+        errors: extractErrors(events).concat(code === 0 && response ? [] : diagnostics),
+        warnings: code === 0 && response ? diagnostics : [],
         exitCode: code,
+        providerLimit: reportedLimit(events),
         totalEvents: events.length,
         ...runLimitRecord(watchdog),
       };

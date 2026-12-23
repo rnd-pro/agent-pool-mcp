@@ -22,10 +22,10 @@ describe('dispatch guards through the tool surface', () => {
     fs.writeFileSync(path.join(STUB_BIN, 'agy'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     // A stub codex only so the tool-level install check passes; the cooldown refuses before it would run.
     fs.writeFileSync(path.join(STUB_BIN, 'codex'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-    for (const key of ['AGENT_PORTAL_CONFIG_DIR', 'AGENT_POOL_DEPTH', 'PATH', 'AGENT_POOL_COOLDOWN_FILE']) previous[key] = process.env[key];
+    for (const key of ['AGENT_PORTAL_CONFIG_DIR', 'AGENT_POOL_DEPTH', 'PATH', 'AGENT_POOL_AVAILABILITY_FILE']) previous[key] = process.env[key];
     process.env.AGENT_PORTAL_CONFIG_DIR = TEST_HOME;
     process.env.AGENT_POOL_DEPTH = '0';
-    process.env.AGENT_POOL_COOLDOWN_FILE = path.join(TEST_CWD, 'cooldown.json');
+    process.env.AGENT_POOL_AVAILABILITY_FILE = path.join(TEST_CWD, 'availability.json');
     process.env.PATH = `${STUB_BIN}${path.delimiter}${process.env.PATH}`;
     ({ createGroup } = await import('../src/tools/groups.js'));
     const serverMod = await import('../src/server.js');
@@ -47,7 +47,7 @@ describe('dispatch guards through the tool surface', () => {
     let { getProjectStatePath, ensureDirFor } = await import('../src/runtime/paths.js');
     let { admissionQueueSnapshot } = await import('../src/runner/admission-queue.js');
     let { countStartedTasks } = await import('../src/tools/results.js');
-    let { recordRateLimit, clearRateLimitCooldown } = await import('../src/runner/process-manager.js');
+    let { recordRateLimitFromResult } = await import('../src/runner/process-manager.js');
     let admission = process.env.AGENT_POOL_ADMISSION;
     process.env.AGENT_POOL_ADMISSION = 'off';
     t.after(() => {
@@ -72,8 +72,8 @@ describe('dispatch guards through the tool surface', () => {
     assert.match(refusal.content[0].text, /board-state.json.*does not parse/);
     assert.deepEqual(await admissionQueueSnapshot(), before);
 
-    recordRateLimit({ provider: 'codex', waitMs: 60_000 });
-    t.after(() => clearRateLimitCooldown('codex'));
+    recordRateLimitFromResult({ exitCode: 1, errors: ['HTTP 429'] }, 'codex');
+    t.after(() => fs.rmSync(process.env.AGENT_POOL_AVAILABILITY_FILE));
     let peer = await callTool('consult_peer', { cwd, provider: 'codex', context: 'c', proposal: 'p' });
     assert.equal(peer.isError, true);
     assert.match(peer.content[0].text, /board-state.json.*does not parse/);
@@ -105,8 +105,8 @@ describe('dispatch guards through the tool surface', () => {
   });
 
   it('keeps a task of a cooling provider waiting, refuses it to a queueing caller, and lets others run', async () => {
-    const { recordRateLimit, clearRateLimitCooldown } = await import('../src/runner/process-manager.js');
-    recordRateLimit({ provider: 'codex', waitMs: 60_000 });
+    const { recordRateLimitFromResult } = await import('../src/runner/process-manager.js');
+    recordRateLimitFromResult({ exitCode: 1, errors: ['HTTP 429'] }, 'codex');
     try {
       const refused = await callTool('delegate_task', { cwd: TEST_CWD, provider: 'codex', prompt: 'p', wait_for_capacity: false });
       assert.equal(refused.isError, true);
@@ -131,13 +131,13 @@ describe('dispatch guards through the tool surface', () => {
       const other = await callTool('delegate_task', { cwd: TEST_CWD, provider: 'mock', prompt: 'p' });
       assert.notEqual(other.isError, true, other.content[0].text);
     } finally {
-      clearRateLimitCooldown();
+      fs.rmSync(process.env.AGENT_POOL_AVAILABILITY_FILE);
     }
   });
 
   it('keeps a peer consultation waiting for capacity instead of starting or failing it', async () => {
-    const { recordRateLimit, clearRateLimitCooldown } = await import('../src/runner/process-manager.js');
-    recordRateLimit({ provider: 'codex', waitMs: 60_000 });
+    const { recordRateLimitFromResult } = await import('../src/runner/process-manager.js');
+    recordRateLimitFromResult({ exitCode: 1, errors: ['HTTP 429'] }, 'codex');
     try {
       let response = await callTool('consult_peer', { cwd: TEST_CWD, provider: 'codex', context: 'c', proposal: 'p' });
       assert.notEqual(response.isError, true, response.content[0].text);
@@ -147,7 +147,7 @@ describe('dispatch guards through the tool surface', () => {
       assert.equal(getTask(taskId).waitingFor.reason, 'cooldown');
       await callTool('cancel_task', { task_id: taskId });
     } finally {
-      clearRateLimitCooldown();
+      fs.rmSync(process.env.AGENT_POOL_AVAILABILITY_FILE);
     }
   });
 });

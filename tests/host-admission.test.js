@@ -13,22 +13,21 @@ const MIB = 1024 * 1024;
 describe('host admission', () => {
   let admission;
   let processManager;
-  let previousCooldownFile;
+  let previousAvailabilityFile;
   let previousAdmission;
 
   before(async () => {
-    previousCooldownFile = process.env.AGENT_POOL_COOLDOWN_FILE;
+    previousAvailabilityFile = process.env.AGENT_POOL_AVAILABILITY_FILE;
     previousAdmission = process.env.AGENT_POOL_ADMISSION;
-    process.env.AGENT_POOL_COOLDOWN_FILE = path.join(TMP, 'cooldown.json');
+    process.env.AGENT_POOL_AVAILABILITY_FILE = path.join(TMP, 'availability.json');
     delete process.env.AGENT_POOL_ADMISSION;
     admission = await import('../src/runner/host-admission.js');
     processManager = await import('../src/runner/process-manager.js');
   });
 
   after(() => {
-    processManager.clearRateLimitCooldown();
-    if (previousCooldownFile === undefined) delete process.env.AGENT_POOL_COOLDOWN_FILE;
-    else process.env.AGENT_POOL_COOLDOWN_FILE = previousCooldownFile;
+    if (previousAvailabilityFile === undefined) delete process.env.AGENT_POOL_AVAILABILITY_FILE;
+    else process.env.AGENT_POOL_AVAILABILITY_FILE = previousAvailabilityFile;
     if (previousAdmission === undefined) delete process.env.AGENT_POOL_ADMISSION;
     else process.env.AGENT_POOL_ADMISSION = previousAdmission;
     fs.rmSync(TMP, { recursive: true, force: true });
@@ -119,13 +118,12 @@ describe('host admission', () => {
   });
 
   it('refuses a cooling provider until the window ends, and the concurrency limit', () => {
-    let until = processManager.recordRateLimit({ provider: 'claude', waitMs: 30_000 });
+    processManager.recordRateLimitFromResult({ exitCode: 1, errors: ['HTTP 429, retryDelayMs: 30000'] }, 'claude');
     let cooling = admission.evaluateHostAdmission({ provider: 'claude', readLoad: () => hostLoad() });
     assert.equal(cooling.reason, 'cooldown');
-    assert.equal(cooling.until, until);
     assert.ok(cooling.retryAfterMs > 0 && cooling.retryAfterMs <= 30_000);
     assert.equal(admission.evaluateHostAdmission({ provider: 'codex', readLoad: () => hostLoad() }).admitted, true);
-    processManager.clearRateLimitCooldown();
+    fs.rmSync(process.env.AGENT_POOL_AVAILABILITY_FILE);
 
     let limited = admission.evaluateHostAdmission({ runningTaskCount: 4, maxConcurrent: 4, readLoad: () => hostLoad() });
     assert.equal(limited.reason, 'concurrency');

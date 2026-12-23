@@ -91,6 +91,14 @@ for (const event of events) console.log(JSON.stringify(event));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  it('keeps an answered turn whose stderr quotes a rate limit', async () => {
+    process.env.KIMI_RUNNER_STDERR = 'test log: HTTP 429 Retry-After: 604800\n';
+    let { runKimiStreaming } = await import('../src/runner/kimi-runner.js');
+    let result = await runKimiStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+    assert.deepEqual(result.errors, []);
+    assert.match(result.warnings[0], /429/);
+  });
+
   it('runs kimi print mode and parses stream-json events', async () => {
     let argsFile = path.join(tmpDir, 'args.json');
     process.env.KIMI_RUNNER_ARGS_FILE = argsFile;
