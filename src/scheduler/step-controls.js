@@ -64,8 +64,8 @@ export function claudeStepControls(provider, stage, routing, effort = null, host
       watch.feed(chunk);
     },
     /**
-     * The route check once the process ended: requested against actual model and the action taken. The error of
-     * a stopped remote step says that the process may still run, until `remoteStop` resolves to true.
+     * The route check once the process ended: requested against actual model and the action taken. `doubt`
+     * says that the process of a stopped remote step may still run, which holds until `remoteStop` resolves to true.
      * @param {object[]} events
      */
     finish(events) {
@@ -78,13 +78,13 @@ export function claudeStepControls(provider, stage, routing, effort = null, host
       let check = checkAttemptRoute(result, routing, guard);
       let error = check.fail || stop ? (result.errors[0] ?? check.message) : null;
       let doubt = host && stop
-        ? ` The remote process on ${host} may still run: ${remoteStop ? 'its stop is not confirmed' : 'it reported no PID, so only the ssh connection was closed'}.`
-        : '';
+        ? `The remote process on ${host} may still run: ${remoteStop ? 'its stop is not confirmed' : 'it reported no PID, so only the ssh connection was closed'}.`
+        : null;
       return {
         routeCheck: result.routeCheck,
         failed: check.fail || Boolean(stop),
-        error: error && error + doubt,
-        confirmedError: error,
+        error,
+        doubt,
         remoteStop,
       };
     },

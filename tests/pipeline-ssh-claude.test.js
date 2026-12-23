@@ -14,6 +14,7 @@ const REMOTE = path.join(ROOT, "remote's checkout");
 const BIN = path.join(ROOT, 'bin');
 const LAUNCHES = path.join(ROOT, 'launches.log');
 const EVENTS = path.join(ROOT, 'events.json');
+const ONE_STOP = path.join(ROOT, 'one-stop');
 const HOST = 'stub-host';
 const MODEL = 'claude-haiku-5-5';
 const REMOTE_ENV = {
@@ -58,9 +59,9 @@ describe('Claude Code pipeline step on an ssh runner', () => {
   let availability;
 
   /** Runs the one-step pipeline with these remote events; `hold` keeps the remote process alive after them. */
-  function start(events, hold = false) {
+  function start(events, hold = false, id = 'remote') {
     fs.writeFileSync(EVENTS, JSON.stringify({ events, hold }));
-    let { runId } = pipeline.runPipeline(PROJECT, 'remote');
+    let { runId } = pipeline.runPipeline(PROJECT, id);
     let read = () => pipeline.getRun(PROJECT, runId);
     return {
       read,
@@ -83,8 +84,15 @@ describe('Claude Code pipeline step on an ssh runner', () => {
     fs.writeFileSync(path.join(BIN, 'ssh'), [
       '#!/usr/bin/env node',
       "const { spawn } = require('node:child_process');",
-      `const child = spawn('/bin/sh', ['-c', process.argv[3]], { detached: true, stdio: 'inherit', env: { ...process.env, ...${JSON.stringify(REMOTE_ENV)} } });`,
-      "child.on('close', code => process.exit(code ?? 1));",
+      "const fs = require('node:fs');",
+      '// While the file exists, the first stop command is carried out and every later one fails to connect.',
+      `if (process.argv[3].startsWith('sh -c') && fs.existsSync(${JSON.stringify(ONE_STOP)})) {`,
+      `  try { fs.writeFileSync(${JSON.stringify(`${ONE_STOP}.used`)}, '', { flag: 'wx' }); } catch { process.exit(255); }`,
+      '}',
+      `const child = spawn('/bin/sh', ['-c', process.argv[3]], { detached: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...${JSON.stringify(REMOTE_ENV)} } });`,
+      'child.stdout.pipe(process.stdout);',
+      'child.stderr.pipe(process.stderr);',
+      "child.on('close', code => { process.exitCode = code ?? 1; });",
     ].join('\n'), { mode: 0o755 });
     fs.writeFileSync(path.join(BIN, 'claude'), [
       '#!/usr/bin/env node',
@@ -109,6 +117,10 @@ describe('Claude Code pipeline step on an ssh runner', () => {
       name: 'remote',
       steps: [{ name: 'one', prompt: "it's a $HOME `test`", group: 'remote', trigger: 'start' }],
     });
+    pipeline.createPipeline(PROJECT, {
+      name: 'remote-two',
+      steps: [{ name: 'one', prompt: 'p', group: 'remote', trigger: 'start', count: 2 }],
+    });
   });
 
   afterEach(async () => {
@@ -117,7 +129,7 @@ describe('Claude Code pipeline step on an ssh runner', () => {
     if (pid) process.kill(pid, 'SIGTERM');
     await until(() => !scheduler.getDaemonStatus(PROJECT).running, 'the daemon stopped');
     for (let launch of launches()) if (isAlive(launch.pid)) process.kill(launch.pid, 'SIGKILL');
-    for (let file of [LAUNCHES, process.env.AGENT_POOL_AVAILABILITY_FILE]) fs.rmSync(file, { force: true });
+    for (let file of [ONE_STOP, `${ONE_STOP}.used`, LAUNCHES, process.env.AGENT_POOL_AVAILABILITY_FILE]) fs.rmSync(file, { force: true });
   });
 
   after(() => {
@@ -163,6 +175,27 @@ describe('Claude Code pipeline step on an ssh runner', () => {
       assert.equal(launches().length, 1, 'nothing was started on the refused host');
     });
   }
+
+  it('warns about parallel agents until every one of them is confirmed stopped', async () => {
+    let living = () => launches().filter(launch => isAlive(launch.pid)).length;
+    fs.writeFileSync(ONE_STOP, '');
+    let partly = start([init('user')], true, 'remote-two');
+    await partly.ended();
+    await until(() => living() === 1, 'one remote process ended');
+    // The confirmation of the first stop follows within a second or two.
+    await new Promise(resolve => setTimeout(resolve, 3_000));
+    assert.equal(living(), 1);
+    assert.match(partly.read().steps.one.error, /API key login.*may still run/);
+  });
+
+  it('drops the warning once all parallel agents are confirmed stopped', async () => {
+    let { read, ended } = start([init('user')], true, 'remote-two');
+    await ended();
+    await until(() => !/may still run/.test(read().steps.one.error), 'both stops were confirmed');
+    assert.equal(launches().length, 2);
+    assert.equal(launches().some(launch => isAlive(launch.pid)), false);
+    assert.match(read().steps.one.error, /API key login/);
+  });
 
   it('waits for the reset of a usage window its host reported used up, then starts', async () => {
     let report = availability.claudeRunObservation([usage({ status: 'rejected', resetsAt: Math.floor(Date.now() / 1000) + 5 })]);

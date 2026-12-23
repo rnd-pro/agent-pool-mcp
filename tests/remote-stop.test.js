@@ -58,6 +58,15 @@ describe('stopping the remote process of an ssh step', () => {
     }
   });
 
+  it('takes a line that ends with CRLF, wherever it is split', async () => {
+    let line = 'REMOTE_PID:12345\r\n';
+    for (let at = 1; at <= line.length; at++) {
+      fs.writeFileSync(COMMANDS, '');
+      let { commands } = await stopAfter(line.slice(0, at), line.slice(at) + VIOLATION);
+      assert.deepEqual(commands, [remoteStopCommand(12345)], `split at ${at}`);
+    }
+  });
+
   it('takes the first valid line only, and none from the output of the agent', async () => {
     let first = await stopAfter('REMOTE_PID:12345\nREMOTE_PID:777\n', 'REMOTE_PID:888\n', VIOLATION);
     assert.deepEqual(first.commands, [remoteStopCommand(12345)]);
@@ -77,7 +86,7 @@ describe('stopping the remote process of an ssh step', () => {
       let { check, commands } = await stopAfter(output, VIOLATION);
       assert.deepEqual(commands, ['']);
       assert.equal(check.failed, true);
-      assert.match(check.error, /may still run: it reported no PID/);
+      assert.match(check.doubt, /may still run: it reported no PID/);
     });
   }
 
@@ -89,11 +98,11 @@ describe('stopping the remote process of an ssh step', () => {
     for (let pid of [0, 1, -5, 1.5, NaN, '12345']) assert.throws(() => remoteStopCommand(pid), /Invalid remote PID/);
   });
 
-  it('keeps the doubt in the step error until the host confirms the stop', async () => {
+  it('reports the doubt apart from the error, and whether the host confirmed the stop', async () => {
     let confirmed = await stopAfter('REMOTE_PID:12345\n', VIOLATION);
     assert.equal(confirmed.isStopped, true);
-    assert.match(confirmed.check.error, /may still run: its stop is not confirmed/);
-    assert.doesNotMatch(confirmed.check.confirmedError, /may still run/);
+    assert.match(confirmed.check.doubt, /may still run: its stop is not confirmed/);
+    assert.doesNotMatch(confirmed.check.error, /may still run/);
     fs.writeFileSync(EXIT, '255');
     assert.equal(await killRemoteProcess('stub-host', 12345), false, 'a failed ssh is no confirmation');
   });

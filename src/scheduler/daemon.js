@@ -634,6 +634,9 @@ function spawnStep(stepDef, run, runId, bounceReason) {
   const runnerId = groupConfig.runner;
   const runner = runnerId ? getRunner(runnerId) : { type: 'local' };
   const isRemote = runner && runner.type === 'ssh';
+  // The parallel agents share one step error: it warns until every remote stop is confirmed.
+  const doubts = new Map();
+  const withDoubts = error => [error, ...new Set(doubts.values())].join(' ');
 
   for (let i = 0; i < count; i++) {
     let prompt = stepDef.prompt || '';
@@ -758,18 +761,22 @@ function spawnStep(stepDef, run, runId, bounceReason) {
       if (currentRun?.steps[stepDef.name] && check) currentRun.steps[stepDef.name].routeCheck = check.routeCheck;
       if (currentRun?.steps[stepDef.name] && check?.failed) {
         currentRun.steps[stepDef.name].exitCode = code || 1;
-        currentRun.steps[stepDef.name].error = check.error;
+        if (check.doubt) doubts.set(child, check.doubt);
+        const step = currentRun.steps[stepDef.name];
+        const { startedAt } = step;
+        step.error = withDoubts(check.error);
         persistRun(runId, currentRun);
         check.remoteStop?.then((isStopped) => {
-          const step = currentRun.steps[stepDef.name];
-          if (!isStopped || step.error !== check.error) return;
-          step.error = check.confirmedError;
+          if (!isStopped) return;
+          doubts.delete(child);
+          if (doubts.size || step.startedAt !== startedAt) return;
+          step.error = check.error;
           persistRun(runId, currentRun);
         });
       } else if (currentRun?.steps[stepDef.name]) {
         if (code !== 0) {
           currentRun.steps[stepDef.name].exitCode = code;
-          currentRun.steps[stepDef.name].error = boundedProcessError(stderr, code);
+          currentRun.steps[stepDef.name].error = withDoubts(boundedProcessError(stderr, code));
         } else if (currentRun.steps[stepDef.name].exitCode === null) {
           currentRun.steps[stepDef.name].exitCode = 0;
           currentRun.steps[stepDef.name].error = null;

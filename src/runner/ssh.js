@@ -82,7 +82,7 @@ export function createRemotePidReader() {
       if (isDone) return;
       const lines = (rest + chunk.toString()).split('\n');
       rest = lines.pop();
-      for (const line of lines) {
+      for (const line of lines.map(item => item.replace(/\r$/, ''))) {
         pid = parseRemotePid(line);
         isDone = pid !== null || line.startsWith('{');
         if (isDone) return;
