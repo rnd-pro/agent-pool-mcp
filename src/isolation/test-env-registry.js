@@ -16,9 +16,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { identityLost } from '../operations/lease-reconcile.js';
 import { ACTIVE_STATES } from '../operations/lease-scheduler.js';
 import { readLedgerFile } from '../operations/operation-records.js';
-import { identityOf, identityState, readProcessTable } from '../operations/process-identity.js';
+import { identityOf, identityState, processExists, readProcessTable } from '../operations/process-identity.js';
 import { readStateJson } from './state-file.js';
 import { SlotLedger } from '../runner/slot-ledger.js';
 import { transactionSync } from '../runner/slot-ledger-sync.js';
@@ -31,6 +32,7 @@ export const ROOT_MARKER = '.test-isolation.json';
  * @property {import('../operations/process-identity.js').ProcessIdentity} [identity]
  * @property {string} [leaseId] an operation lease (operation-ledger.js) that uses the environment
  * @property {string} [leaseDir] the ledger directory of that lease
+ * @property {number} [attachedAt] set by the registry
  */
 
 /**
@@ -109,7 +111,7 @@ export class TestEnvironmentRegistry {
         host: this.host,
         root: realRoot,
         paths: [{ path: realRoot, kind: 'disposable' }, ...paths],
-        consumers: [first],
+        consumers: [{ ...first, attachedAt: Date.now() }],
         state: 'active',
         createdAt: Date.now(),
       };
@@ -129,7 +131,7 @@ export class TestEnvironmentRegistry {
     return this.ledger.transaction((data) => {
       let entry = data.testEnvironments?.[id];
       if (!entry || entry.state !== 'active') return false;
-      entry.consumers.push(consumer);
+      entry.consumers.push({ ...consumer, attachedAt: Date.now() });
       return true;
     });
   }
@@ -146,7 +148,7 @@ export class TestEnvironmentRegistry {
 
   /**
    * Is a consumer still using the environment? `uncertain` when neither its process nor its lease can be
-   * confirmed either way.
+   * confirmed either way: also when it came after the table was read, before the ledger lock.
    * @param {Consumer} consumer
    * @param {import('../operations/process-identity.js').ProcessTable} table
    * @returns {'live'|'gone'|'uncertain'}
@@ -158,10 +160,8 @@ export class TestEnvironmentRegistry {
       if (!consumer.leaseDir) return 'uncertain';
     }
     if (!consumer.identity) return consumer.leaseId ? 'gone' : 'uncertain';
-    let state = identityState(consumer.identity, table);
-    if (state === 'alive') return 'live';
-    if (state === 'gone' || state === 'reused') return 'gone';
-    return 'uncertain';
+    if (identityLost(consumer.identity, consumer.attachedAt ?? 0, { table, pidExists: processExists })) return 'gone';
+    return identityState(consumer.identity, table) === 'alive' ? 'live' : 'uncertain';
   }
 
   /**
@@ -180,6 +180,7 @@ export class TestEnvironmentRegistry {
       if (current.state !== 'active' || current.consumers.some(consumer => this.consumerState(consumer, table) !== 'gone')) return null;
       current.state = 'cleaning';
       current.cleaner = identityFromTable(table);
+      current.cleaningAt = Date.now();
       return structuredClone(current);
     });
     return entry ? this._cleanSync(entry) : null;
@@ -205,7 +206,8 @@ export class TestEnvironmentRegistry {
           kept.push({ id: entry.id, reason: 'preserved-for-review' });
           continue;
         }
-        if (entry.state === 'cleaning' && entry.cleaner && identityState(entry.cleaner, table) === 'alive') {
+        if (entry.state === 'cleaning' && entry.cleaner
+          && this.consumerState({ identity: entry.cleaner, attachedAt: entry.cleaningAt }, table) !== 'gone') {
           kept.push({ id: entry.id, reason: 'being-cleaned' });
           continue;
         }
@@ -224,6 +226,7 @@ export class TestEnvironmentRegistry {
         }
         entry.state = 'cleaning';
         entry.cleaner = identityFromTable(table);
+        entry.cleaningAt = Date.now();
         chosen.push(structuredClone(entry));
       }
       return chosen;
@@ -291,6 +294,7 @@ export class TestEnvironmentRegistry {
         current.state = 'preserved';
         current.preserved = preserved;
         delete current.cleaner;
+        delete current.cleaningAt;
       } else {
         delete data.testEnvironments[entry.id];
       }

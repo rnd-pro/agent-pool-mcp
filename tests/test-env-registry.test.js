@@ -26,6 +26,14 @@ process.stdout.write(id + '\\n');
 setInterval(() => {}, 1000);
 `;
 
+// The process table at a time of the test's choice, with these processes.
+function tableAt(readAt, ...identities) {
+  return {
+    readAt,
+    rows: new Map(identities.map(identity => [identity.pid, identity])),
+  };
+}
+
 describe('test environment registry', () => {
   let dir;
   let registryDir;
@@ -106,6 +114,71 @@ describe('test environment registry', () => {
     }]);
     assert.equal(fs.existsSync(root), false);
     assert.equal(fs.existsSync(external), true);
+  });
+
+  describe('a process table read before the lock', () => {
+    let self = identityFromTable(readProcessTable());
+    let ended = { pid: 999_997, startedAt: 1_000, name: 'node' };
+    let earlier = { ...self, startedAt: self.startedAt - 3_600_000 };
+
+    let registryWith = table => new TestEnvironmentRegistry({
+      profiles: PROFILES,
+      dir: registryDir,
+      readTable: () => table,
+    });
+
+    async function environmentOf(name, consumer) {
+      let root = freshRoot(name);
+      let { id } = await registry.register({
+        owner: 'suite',
+        runId: name,
+        root,
+        consumer,
+      });
+      return { id, root };
+    }
+
+    // The PID of the new process is missing, or an ended process still holds it.
+    for (let [name, rows] of [['missing', []], ['of-an-ended-process', [earlier]]]) {
+      it(`keeps an environment registered after it by a process whose PID is ${name}`, async () => {
+        let table = tableAt(Date.now() - 1_000, ...rows);
+        let { id, root } = await environmentOf(`swept-${name}`, { identity: self });
+        let report = await registryWith(table).sweep();
+        assert.ok(report.kept.some(item => item.id === id && item.reason === 'uncertain-consumer'));
+        assert.ok(fs.existsSync(root));
+
+        await registry.attach(id, { identity: ended });
+        assert.equal(registryWith(table).releaseSync(id, ended.pid), null);
+        assert.ok(fs.existsSync(root));
+        assert.ok(registry.releaseSync(id));
+      });
+    }
+
+    it('keeps an environment that a process started to clean after it', async () => {
+      let { id, root } = await environmentOf('being-cleaned', { identity: ended });
+      await registry.ledger.transaction((data) => {
+        Object.assign(data.testEnvironments[id], {
+          state: 'cleaning',
+          cleaner: self,
+          cleaningAt: Date.now(),
+        });
+      });
+      let report = await registryWith(tableAt(Date.now() - 1_000)).sweep();
+      assert.ok(report.kept.some(item => item.id === id && item.reason === 'being-cleaned'));
+      assert.ok(fs.existsSync(root));
+      await registry.ledger.transaction((data) => {
+        data.testEnvironments[id].cleaner = ended;
+      });
+      await registryWith(tableAt(Date.now() + 1_000, self)).sweep();
+      assert.equal(fs.existsSync(root), false);
+    });
+
+    it('still cleans when a table read later shows the PID ended or taken by another process', async () => {
+      let first = await environmentOf('ended', { identity: ended });
+      let second = await environmentOf('pid-reused', { identity: earlier });
+      let report = await registryWith(tableAt(Date.now() + 1_000, self)).sweep();
+      assert.deepEqual(report.cleaned.map(item => item.id).sort(), [first.id, second.id].sort());
+    });
   });
 
   it('keeps an environment while an operation lease uses it', async () => {
