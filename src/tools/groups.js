@@ -145,6 +145,29 @@ export function groupRoleKey(group, column, stage, agent = null) {
 }
 
 /**
+ * The resource group of a delegate_task run and its binding for the run's role. Agent Pool launches with it and the
+ * Agent Portal derives the run's tool record from it.
+ * @param {string} cwd project directory
+ * @param {string|null|undefined} name
+ * @param {object} args delegate_task arguments
+ * @returns {{raw: object|null, role: string|null|undefined, group: object|null}}
+ */
+export function resolveRunGroup(cwd, name, args) {
+  let raw = name ? getGroup(cwd, name) : null;
+  let role = groupRoleKey(
+    raw,
+    args.resource_group_role,
+    args.stage || args.role || args.agent || args.agent_slug,
+    args.agent_slug || args.agent,
+  );
+  return {
+    raw,
+    role,
+    group: raw ? resolveGroupRole(raw, role) : null,
+  };
+}
+
+/**
  * Resolve the effort used to compare an execute choice with its current group binding.
  * @param {object} profile
  * @param {object} binding
