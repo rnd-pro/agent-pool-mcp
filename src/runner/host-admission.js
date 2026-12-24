@@ -259,17 +259,16 @@ export function evaluateHostAdmission({
     capacity: load.capacity,
   });
   let snapshot = compactLoad(load, budget);
-  let agentLimit = {
-    metric: 'agents',
-    actual: budget.running,
-    limit: budget.limit,
-  };
   if (budget.mode === 'hold') {
     return {
       admitted: false,
       ...admissionRefusal('host_processes', 'Host budget is 0%. Task not started; raise the budget to resume.', {
         load: snapshot,
-        limit: agentLimit,
+        limit: {
+          metric: 'budget_agents',
+          actual: budget.running,
+          limit: budget.limit,
+        },
         now,
       }),
     };
@@ -302,7 +301,11 @@ export function evaluateHostAdmission({
         `⏸️ Host is at its agent limit (${runningTaskCount} running${launchingTaskCount ? `, ${launchingTaskCount} just started` : ''}, limit ${budget.limit} at ${budget.percent}% budget and load ${snapshot.loadRatio1m} per CPU). Task not started; it can start when capacity is free.`,
         {
           load: snapshot,
-          limit: agentLimit,
+          limit: {
+            metric: 'host_agents',
+            actual: budget.running,
+            limit: budget.limit,
+          },
           now,
         }),
     };

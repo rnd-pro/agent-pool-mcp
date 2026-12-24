@@ -29,6 +29,9 @@ export { priorityOrdinal };
 /** A board waiter that was not refreshed for this long has left the queue. */
 export const WAITER_TTL_MS = 5 * 60_000;
 
+/** Event numbers of one adoption: a waiting task reports far fewer. */
+const ADOPTION_EVENT_SPAN = 1_000_000;
+
 /** Wakes in-process waiters when a slot is released, so they do not sleep until the next re-check. */
 export const admissionEvents = new EventEmitter();
 admissionEvents.setMaxListeners(0);
@@ -106,6 +109,7 @@ function upsertWaiter(ledger, request, refusal, holder) {
     reason: refusal.reason,
     message: refusal.message,
     attempts: (previous?.attempts ?? 0) + 1,
+    ...(previous?.adoptions ? { adoptions: previous.adoptions } : {}),
     // A caller with its own durable queue keeps the record there.
     ...(request.durable ? {
       capacityWait: continueCapacityWait(previous?.capacityWait, refusal, holder.now, { kind: 'agent' }),
@@ -150,7 +154,7 @@ export function decideAdmission(ledger, request, holder, evaluate) {
   let refuse = (refusal) => {
     let capacityWait = ended;
     if (refusal.terminal) delete ledger.waiters[request.admissionId];
-    else ({ capacityWait } = upsertWaiter(ledger, request, refusal, holder));
+    else capacityWait = upsertWaiter(ledger, request, refusal, holder).capacityWait;
     return {
       admitted: false,
       ...refusal,
@@ -365,8 +369,9 @@ export function removeWaiterSpec(admissionId, { ledger = getSlotLedger() } = {})
 
 /**
  * After a restart: take over the durable waiters whose owner process is gone and hand each spec to
- * `resume` once (the adopting process becomes the owner in the same ledger step).
- * @param {(spec: {tool: string, args: object, taskId: string}) => Promise<unknown>|unknown} resume
+ * `resume` once (the adopting process becomes the owner in the same ledger step). `eventSeq` is where the task's
+ * event numbers go on: above those of every earlier process, so a consumer that drops repeated events takes them.
+ * @param {(spec: {tool: string, args: object, taskId: string}, adoption: {eventSeq: number}) => Promise<unknown>|unknown} resume
  * @param {{ledger?: import('./slot-ledger.js').SlotLedger}} [options]
  * @returns {Promise<string[]>} adopted admission ids
  */
@@ -374,16 +379,17 @@ export async function adoptOrphanWaiters(resume, { ledger = getSlotLedger() } = 
   // Without a kept launch spec there is nothing to adopt: a start does not touch the ledger then.
   if (!fs.existsSync(path.join(ledger.dir, 'waiting-tasks'))) return [];
   let adopted = await ledger.transaction((data, holder) => {
-    let ids = [];
+    let ids = new Map();
     for (let waiter of Object.values(data.waiters)) {
       if (!waiter.durable || holder.isAlive(waiter.ownerPid, waiter.ownerHost)) continue;
       waiter.ownerPid = holder.pid;
       waiter.ownerHost = holder.host;
-      ids.push(waiter.admissionId);
+      waiter.adoptions = (waiter.adoptions ?? 0) + 1;
+      ids.set(waiter.admissionId, waiter.adoptions * ADOPTION_EVENT_SPAN);
     }
     return ids;
   });
-  for (let admissionId of adopted) {
+  for (let [admissionId, eventSeq] of adopted) {
     let spec;
     try {
       spec = JSON.parse(fs.readFileSync(specPath(ledger, admissionId), 'utf8'));
@@ -391,9 +397,11 @@ export async function adoptOrphanWaiters(resume, { ledger = getSlotLedger() } = 
       await withdrawWaiter(admissionId, { ledger });
       continue;
     }
-    await resume(spec);
+    await resume(spec, {
+      eventSeq,
+    });
   }
-  return adopted;
+  return [...adopted.keys()];
 }
 
 /**

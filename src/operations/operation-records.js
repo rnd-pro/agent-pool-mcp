@@ -13,6 +13,8 @@ import { readStateJson } from '../isolation/state-file.js';
 import { endCapacityWait } from '../runner/capacity-wait.js';
 
 export const HISTORY_FILE = 'operation-history.json';
+/** An entry whose wait ended within this time outlives newer entries without a wait. */
+const WAIT_HISTORY_MS = 24 * 60 * 60_000;
 
 /**
  * @param {string} key
@@ -168,29 +170,68 @@ export function historyEntry(lease, result, now) {
 }
 
 /**
+ * The history and from when its waits are complete. A full history of a version that did not note its cuts is
+ * complete from its oldest entry at most.
  * @param {string} dir ledger directory
- * @returns {object[]} oldest first; a damaged history throws (CorruptStateError) instead of reading as empty
+ * @param {number} [limit] the entries such a version kept
+ * @returns {{entries: object[], waitsCompleteFrom: number|null}} oldest first; null when no wait was cut. A damaged
+ *   history throws (CorruptStateError) instead of reading as empty
  */
-export function readHistory(dir) {
-  return readStateJson(path.join(dir, HISTORY_FILE), {
+export function readHistoryState(dir, limit = Infinity) {
+  let { entries, waitsCompleteFrom } = readStateJson(path.join(dir, HISTORY_FILE), {
     empty: () => ({ entries: [] }),
     valid: data => Array.isArray(data?.entries),
     label: 'operation history',
-  }).entries;
+  });
+  if (waitsCompleteFrom === undefined && entries.length >= limit) waitsCompleteFrom = entries[0]?.endedAt;
+  return {
+    entries,
+    waitsCompleteFrom: waitsCompleteFrom ?? null,
+  };
 }
 
 /**
- * Append entries and keep the newest `limit` (call under the ledger lock).
+ * @param {string} dir ledger directory
+ * @returns {object[]} oldest first
+ */
+export function readHistory(dir) {
+  return readHistoryState(dir).entries;
+}
+
+/**
+ * When the entry's operation stopped waiting, or null when it did not wait.
+ * @param {any} entry
+ * @returns {number|null}
+ */
+function waitEnd(entry) {
+  if (entry?.capacityWait) return entry.capacityWait.endedAt ?? null;
+  return entry?.waitReasons?.length && entry.queueMs ? entry.requestedAt + entry.queueMs : null;
+}
+
+/**
+ * Append entries and cut the history (call under the ledger lock). The newest `limit` entries always stay: a repeated
+ * request and the proof of a commit's tests read them. Of the older ones those whose wait ended within
+ * WAIT_HISTORY_MS stay too, at most `limit` more; the time of the last wait cut is noted.
  * @param {string} dir
  * @param {object[]} entries
  * @param {number} limit
+ * @param {number} [now]
  */
-export function appendHistory(dir, entries, limit) {
-  let all = [...readHistory(dir), ...entries].slice(-limit);
+export function appendHistory(dir, entries, limit, now = Date.now()) {
+  let stored = readHistoryState(dir, limit);
+  let all = [...stored.entries, ...entries];
+  let older = all.slice(0, -limit);
+  let kept = older.filter((entry) => {
+    let end = waitEnd(entry);
+    return end !== null && end >= now - WAIT_HISTORY_MS;
+  }).slice(-limit);
+  let cut = older.filter(entry => !kept.includes(entry)).map(waitEnd).filter(Number.isFinite);
+  let waitsCompleteFrom = [stored.waitsCompleteFrom, ...cut].reduce((latest, end) => end > (latest ?? -Infinity) ? end : latest, null);
   let file = path.join(dir, HISTORY_FILE);
   let tmp = `${file}.tmp.${process.pid}`;
   fs.writeFileSync(tmp, JSON.stringify({
-    entries: all,
+    entries: [...kept, ...all.slice(-limit)],
+    waitsCompleteFrom,
   }), { mode: 0o600 });
   fs.renameSync(tmp, file);
 }

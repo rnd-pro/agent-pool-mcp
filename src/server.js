@@ -835,7 +835,7 @@ function handleUntrackFiles(args) {
  * @param {string} defaults.label - Status label
  * @returns {{content: Array<{type: string, text: string}>}}
  */
-async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskId: adoptedTaskId = null } = {}) {
+async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskId: adoptedTaskId = null, eventSeq = 0 } = {}) {
   const config = loadConfig();
 
   // Pre-dispatch guard: reject an unknown provider before any side effect.
@@ -1315,6 +1315,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
         files: fileHints,
         sessionId: args.session_id ?? null,
         admissionId: ledgerAdmissionId,
+        eventSeq,
         promptSha256: sha256(prompt),
         promptBytes: Buffer.byteLength(prompt, 'utf8'),
         modelSha256: sha256(taskOpts.model ?? ''),
@@ -1538,9 +1539,12 @@ function handleDelegateReadonly(args, resume) {
  * their task ids (admission-queue.js keeps their launch specs). Nothing ran for them yet.
  */
 function resumeWaitingTasks() {
-  return adoptOrphanWaiters((spec) => {
+  return adoptOrphanWaiters((spec, { eventSeq }) => {
     let handler = spec.tool === 'delegate_task_readonly' ? handleDelegateReadonly : handleDelegateTask;
-    return handler(spec.args, { taskId: spec.taskId });
+    return handler(spec.args, {
+      taskId: spec.taskId,
+      eventSeq,
+    });
   }).then((adopted) => {
     if (adopted.length) console.error(`[agent-pool] Resumed ${adopted.length} waiting task(s) after a restart.`);
   }).catch((err) => {

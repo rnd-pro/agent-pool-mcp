@@ -4,12 +4,14 @@
  * with the limit they were compared with. The outer record that holds it (queue entry, waiter, lease, history
  * entry, chat event) names the card, task or lease.
  *
- * Only whitelisted numbers and short codes pass: a message, title, label or command never gets in.
+ * Only whitelisted numbers and short codes pass: a message, title, label or command never gets in. A record never
+ * stops the admission, start or release it describes: a malformed stored one counts as none, and guardRecord keeps
+ * a fault at the record's edge.
  *
  * @module agent-pool/runner/capacity-wait
  */
 
-/** Reason changes one record keeps: the first and the newest ones. */
+/** Phases (changes of the reason or limit) one record keeps: the first and the newest ones. */
 export const PHASE_LIMIT = 8;
 
 const WAITER_KINDS = [
@@ -25,7 +27,23 @@ const READING_KEYS = [
   'cpuCount',
   'runningAgents',
 ];
-const CODE_RE = /^[a-z][a-z0-9_:-]{0,39}$/;
+/** Limits that are measured, not set: they move at every check, and a wait is not written again for that. */
+const MEASURED_LIMITS = [
+  'host_agents',
+  'requests_ahead',
+  'retry_at',
+  'cpu_needed',
+  'ram_mb_needed',
+  'gpu_needed',
+  'disk_mb_needed',
+];
+/** Reasons whose `until` is the end of a provider window; any other one is only the next try. */
+const WINDOW_REASONS = [
+  'cooldown',
+  'quota',
+];
+const CODE_RE = /^[a-z]+(?:_[a-z]+)*(?::[a-z]+)?$/;
+const PROFILE_RE = /^[a-z][a-z0-9_-]*$/;
 const MIB = 1024 * 1024;
 
 /**
@@ -63,6 +81,29 @@ const MIB = 1024 * 1024;
  * @property {object|null} [load] host snapshot of an agent refusal (host-admission.js)
  */
 
+/** @type {Set<string>} the edges whose fault was reported */
+let reported = new Set();
+
+/**
+ * Run a step that only reads or writes a wait record: a fault is reported once per edge and never reaches the caller.
+ * @template T
+ * @param {string} edge
+ * @param {() => T} step
+ * @param {T|null} [fallback]
+ * @returns {T|null}
+ */
+export function guardRecord(edge, step, fallback = null) {
+  try {
+    return step();
+  } catch (error) {
+    if (!reported.has(edge)) {
+      reported.add(edge);
+      console.error(`[capacity-wait] ${edge}: a wait record failed and is left out (${error.message}). Later faults here are not repeated.`);
+    }
+    return fallback;
+  }
+}
+
 /**
  * @param {unknown} value
  * @returns {number|null}
@@ -73,10 +114,11 @@ function rounded(value) {
 
 /**
  * @param {unknown} value
+ * @param {RegExp} [form]
  * @returns {string|null}
  */
-function code(value) {
-  return typeof value === 'string' && CODE_RE.test(value) ? value : null;
+function code(value, form = CODE_RE) {
+  return typeof value === 'string' && value.length <= 40 && form.test(value) ? value : null;
 }
 
 /**
@@ -108,14 +150,16 @@ function cleanPhase(phase) {
 }
 
 /**
- * The record with only its whitelisted fields, or null when it is none.
+ * The record with only its whitelisted fields, or null when it is none or malformed.
  * @param {any} wait
  * @returns {CapacityWait|null}
  */
 export function cleanCapacityWait(wait) {
   let startedAt = rounded(wait?.startedAt);
-  if (startedAt === null) return null;
-  let profile = code(wait.waiter?.profile);
+  let attempts = rounded(wait?.attempts);
+  if (startedAt === null || attempts === null || !Array.isArray(wait.phases)) return null;
+  if (wait.phases.some(phase => rounded(phase?.at) === null)) return null;
+  let profile = code(wait.waiter?.profile, PROFILE_RE);
   let dropped = rounded(wait.dropped);
   return {
     startedAt,
@@ -124,8 +168,8 @@ export function cleanCapacityWait(wait) {
       kind: wait.waiter.kind,
       ...(profile ? { profile } : {}),
     } : null,
-    attempts: rounded(wait.attempts) ?? 0,
-    phases: (Array.isArray(wait.phases) ? wait.phases : []).map(cleanPhase),
+    attempts,
+    phases: wait.phases.map(cleanPhase),
     ...(dropped ? { dropped } : {}),
   };
 }
@@ -164,47 +208,63 @@ export function signalReadings(signals) {
 }
 
 /**
- * One more refused attempt: starts the record, adds a phase when the reason changed, else only counts.
- * @param {CapacityWait|null|undefined} previous
+ * Whether a repeated refusal says something new: another reason, another thing compared, or another set limit.
+ * @param {CapacityWaitPhase|undefined} last
+ * @param {CapacityWaitPhase} next
+ * @returns {boolean}
+ */
+function startsPhase(last, next) {
+  if (last?.reason !== next.reason || last.limit?.metric !== next.limit?.metric) return true;
+  return !MEASURED_LIMITS.includes(next.limit?.metric) && last.limit?.limit !== next.limit?.limit;
+}
+
+/**
+ * One more refused attempt: starts the record, adds a phase when the refusal says something new, else only counts.
+ * @param {CapacityWait|null|undefined} previous a malformed one counts as none
  * @param {CapacityDecision} decision
  * @param {number} now
  * @param {{kind: string, profile?: string}} [waiter]
- * @returns {CapacityWait}
+ * @returns {CapacityWait|null} null only when the record could not be made (guardRecord)
  */
 export function continueCapacityWait(previous, decision, now, waiter) {
-  let wait = previous && !previous.endedAt ? previous : {
-    startedAt: now,
-    attempts: 0,
-    phases: [],
-  };
-  let phases = [...wait.phases];
-  let last = phases.at(-1);
-  if (last?.reason !== decision.reason) {
-    if (last) phases[phases.length - 1] = {
-      ...last,
-      until: now,
+  return guardRecord('continue', () => {
+    let stored = cleanCapacityWait(previous);
+    let wait = stored && !stored.endedAt ? stored : {
+      startedAt: now,
+      waiter: null,
+      attempts: 0,
+      phases: [],
     };
-    phases.push({
+    let phases = [...wait.phases];
+    let last = phases.at(-1);
+    // The clock may have been set back.
+    let at = Math.max(now, last?.at ?? wait.startedAt);
+    let next = cleanPhase({
       reason: decision.reason,
-      at: now,
-      until: null,
+      at,
       readings: decision.readings ?? loadReadings(decision.load),
       limit: decision.limit ?? (decision.until ? {
-        metric: 'reset_at',
+        metric: WINDOW_REASONS.includes(decision.reason) ? 'reset_at' : 'retry_at',
         actual: now,
         limit: decision.until,
       } : null),
     });
-  }
-  let excess = Math.max(0, phases.length - PHASE_LIMIT);
-  phases.splice(1, excess);
-  return cleanCapacityWait({
-    ...wait,
-    endedAt: null,
-    waiter: wait.waiter ?? waiter,
-    attempts: wait.attempts + 1,
-    phases,
-    dropped: (wait.dropped ?? 0) + excess,
+    if (startsPhase(last, next)) {
+      if (last) phases[phases.length - 1] = {
+        ...last,
+        until: at,
+      };
+      phases.push(next);
+    }
+    let excess = Math.max(0, phases.length - PHASE_LIMIT);
+    phases.splice(1, excess);
+    return cleanCapacityWait({
+      ...wait,
+      waiter: wait.waiter ?? waiter,
+      attempts: wait.attempts + 1,
+      phases,
+      dropped: (wait.dropped ?? 0) + excess,
+    });
   });
 }
 
@@ -212,17 +272,27 @@ export function continueCapacityWait(previous, decision, now, waiter) {
  * Close the record; a closed one keeps its end.
  * @param {CapacityWait|null|undefined} wait
  * @param {number} at
- * @returns {CapacityWait|null}
+ * @returns {CapacityWait|null} null without a well-formed record
  */
 export function endCapacityWait(wait, at) {
-  if (!wait || wait.endedAt) return wait ?? null;
-  let endedAt = Math.max(at, wait.startedAt);
-  return cleanCapacityWait({
-    ...wait,
-    endedAt,
-    phases: wait.phases.map((phase, index) => index === wait.phases.length - 1 ? {
-      ...phase,
-      until: Math.max(endedAt, phase.at),
-    } : phase),
+  return guardRecord('end', () => {
+    let stored = cleanCapacityWait(wait);
+    if (!stored || stored.endedAt) return stored;
+    let last = stored.phases.at(-1);
+    let endedAt = Math.max(at, stored.startedAt, last?.at ?? 0);
+    if (last) last.until = endedAt;
+    return {
+      ...stored,
+      endedAt,
+    };
   });
+}
+
+/**
+ * The reason and limit changes of a record so far: a writer reports a wait again only when it grows.
+ * @param {CapacityWait|null|undefined} wait
+ * @returns {number}
+ */
+export function phaseCount(wait) {
+  return wait ? wait.phases.length + (wait.dropped ?? 0) : 0;
 }

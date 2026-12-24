@@ -7,7 +7,7 @@
  * @module agent-pool/tools/task-admission
  */
 import { admissionEvents, withdrawWaiter } from '../runner/admission-queue.js';
-import { endCapacityWait } from '../runner/capacity-wait.js';
+import { endCapacityWait, guardRecord, phaseCount } from '../runner/capacity-wait.js';
 import { ADMISSION_RECHECK_MS, waitForHostAdmission } from '../runner/host-admission.js';
 import { failTask, getTask, pushTaskEvent, setTaskWaiting } from './results.js';
 
@@ -38,16 +38,16 @@ function sleepUntilReleased(ms) {
  * @returns {Promise<boolean>}
  */
 export async function startWhenAdmitted(taskId, admission, evaluate, { admissionId = taskId, recheckMs = ADMISSION_RECHECK_MS } = {}) {
-  // The record of the wait goes with the task's events: at its start, at a new reason and at its end.
+  // The record of the wait goes with the task's events: at its start, at a new reason or limit and at its end.
   let capacityWait = admission.capacityWait ?? null;
   let announceEnd = () => {
     if (!capacityWait) return;
-    pushTaskEvent(taskId, {
+    guardRecord('end note', () => pushTaskEvent(taskId, {
       type: 'message',
       role: 'system',
       content: '[WAIT] Wait ended.',
       capacityWait: endCapacityWait(capacityWait, Date.now()),
-    });
+    }));
   };
   if (admission.admitted) {
     announceEnd();
@@ -60,9 +60,10 @@ export async function startWhenAdmitted(taskId, admission, evaluate, { admission
   }
   let announced = null;
   let announce = (refusal) => {
+    let said = `${refusal.reason} ${phaseCount(refusal.capacityWait)}`;
+    if (said === announced) return;
+    announced = said;
     setTaskWaiting(taskId, refusal);
-    if (refusal.reason === announced) return;
-    announced = refusal.reason;
     pushTaskEvent(taskId, {
       type: 'message',
       role: 'system',
@@ -75,10 +76,10 @@ export async function startWhenAdmitted(taskId, admission, evaluate, { admission
     let decision = await evaluate();
     capacityWait = decision.capacityWait ?? capacityWait;
     if (decision.admitted) setTaskWaiting(taskId, null);
+    else if (!decision.terminal) announce(decision);
     return decision;
   }, {
     isCancelled: () => getTask(taskId)?.status !== 'running',
-    onWait: announce,
     recheckMs,
     sleep: sleepUntilReleased,
   });

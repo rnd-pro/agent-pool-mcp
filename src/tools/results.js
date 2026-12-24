@@ -89,6 +89,8 @@ export function createTask(taskId, prompt, waitHint, approvalMode, cwd = process
     color: color || '#666',
     description: boardDesc,
     liveEvents: [],
+    // An adopted task numbers its events on after those of the process that is gone (admission-queue.js).
+    eventSeq: metadata.eventSeq ?? 0,
     lastEventAt: null,
     stderr: '',
   });
