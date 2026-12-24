@@ -355,6 +355,10 @@ export function runClaudeStreaming({
       if (taskId) pushTaskStderr(taskId, text);
     });
 
+    let exitedAt = null;
+    child.once('exit', () => {
+      exitedAt = Date.now();
+    });
     child.on('close', (code) => {
       if (watchdog) watchdog.stop();
       untrackChild(child.pid);
@@ -380,6 +384,7 @@ export function runClaudeStreaming({
         ...(violation ? { routeViolation: violation } : {}),
         ...(suspended ? { suspended } : {}),
         ...runLimitRecord(watchdog),
+        ...(exitedAt === null ? {} : { exitedAt }),
       };
 
       if (!resolved && startFreshSessionOnMissing({

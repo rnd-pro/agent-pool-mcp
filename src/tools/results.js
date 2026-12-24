@@ -6,7 +6,7 @@
  */
 
 import { getBoardStore } from './board-store.js';
-import { persistTaskResult } from '../runner/result-store.js';
+import { persistTaskResult, recordSlotRelease } from '../runner/result-store.js';
 import { ledgerRedeem, ledgerRelease } from './task-ledger.js';
 import { taskStore, notifyTask, getTaskMeta, preview } from './task-store.js';
 
@@ -246,7 +246,7 @@ export function completeTask(taskId, result) {
     recordResult(entry, result);
     entry.completedAt = Date.now();
     entry.pid = result?.softTimeout ? entry.pid : null;
-    ledgerRelease(entry);
+    noteSlotRelease(taskId, entry);
     if (result?.sessionId) entry.sessionId = result.sessionId;
     if (entry.consultations && result?.stats) result.stats.consultations = entry.consultations;
 
@@ -288,6 +288,18 @@ export function updateTaskResult(taskId, result) {
   }
 }
 
+// The slot release is observed after the task's record is written; its time is added to that record.
+function noteSlotRelease(taskId, entry) {
+  ledgerRelease(entry).then((released) => {
+    if (!released?.releasedAt) return;
+    try {
+      recordSlotRelease(taskId, released.releasedAt);
+    } catch (error) {
+      console.error(`[agent-pool] Could not record the slot release of ${taskId}: ${error.message}`);
+    }
+  });
+}
+
 // The result is on disk before the caller is notified (persist, then notify).
 function persistEntry(taskId, entry) {
   try {
@@ -318,7 +330,7 @@ export function failTask(taskId, errorMessage, result = null) {
     recordResult(entry, result);
     entry.completedAt = Date.now();
     entry.pid = null;
-    ledgerRelease(entry);
+    noteSlotRelease(taskId, entry);
     if (result?.sessionId) entry.sessionId = result.sessionId;
 
     getBoardStore(entry.cwd).updateNodeStatus(taskId, { status: 'error', completedAt: new Date().toISOString() });

@@ -198,7 +198,7 @@ export class SlotLedger {
       if (!ledger.slots[admissionId]) return { released: false, alreadyReleased: true };
       delete ledger.slots[admissionId];
       this._writeLedger(ledger);
-      return { released: true };
+      return { released: true, releasedAt: this._now() };
     });
   }
 

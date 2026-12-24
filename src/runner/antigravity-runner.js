@@ -544,6 +544,10 @@ export function runAntigravityStreaming({
       if (taskId) pushTaskStderr(taskId, msg);
     });
 
+    let exitedAt = null;
+    child.once('exit', () => {
+      exitedAt = Date.now();
+    });
     child.on('close', (code) => {
       if (watchdog) watchdog.stop();
       if (child.pid) untrackChild(child.pid);
@@ -583,6 +587,7 @@ export function runAntigravityStreaming({
         suspended,
         ...runLimitRecord(watchdog),
       });
+      if (exitedAt !== null) result.exitedAt = exitedAt;
       if (!resolved && startFreshSessionOnMissing({
         taskId,
         sessionId,

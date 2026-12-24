@@ -22,6 +22,6 @@ export function ledgerRedeem(entry, taskId, pid) {
 
 // Release a slot on task terminal (idempotent) and wake the tasks waiting for one.
 export function ledgerRelease(entry) {
-  if (!entry || !entry.admissionId) return;
-  releaseAgent(entry.admissionId).catch(() => {});
+  if (!entry || !entry.admissionId) return Promise.resolve(null);
+  return releaseAgent(entry.admissionId).catch(() => ({ released: false }));
 }

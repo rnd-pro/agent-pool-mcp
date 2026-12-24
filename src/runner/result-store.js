@@ -24,17 +24,41 @@ function prune(dir, now) {
   }
 }
 
-/**
- * Write a finished task's record (atomic rename, owner-only).
- * @param {{taskId: string, status: string, result?: object|null, error?: string|null, completedAt: number}} record
- * @param {{dir?: string, now?: number}} [options]
- */
-export function persistTaskResult(record, { dir = getSlotLedger().dir, now = Date.now() } = {}) {
+function writeRecord(dir, record) {
   let file = resultPath(dir, record.taskId);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(`${file}.tmp`, JSON.stringify(record), { mode: 0o600 });
   fs.renameSync(`${file}.tmp`, file);
+}
+
+/**
+ * Write a finished task's record (atomic rename, owner-only). A slot release recorded
+ * earlier for the same task is kept, so the two writes cannot erase each other.
+ * @param {{taskId: string, status: string, result?: object|null, error?: string|null, completedAt: number, slotReleasedAt?: number}} record
+ * @param {{dir?: string, now?: number}} [options]
+ */
+export function persistTaskResult(record, { dir = getSlotLedger().dir, now = Date.now() } = {}) {
+  let previous = readTaskResult(record.taskId, { dir });
+  let merged = previous?.slotReleasedAt && record.slotReleasedAt === undefined
+    ? { ...record, slotReleasedAt: previous.slotReleasedAt }
+    : record;
+  writeRecord(dir, merged);
   prune(dir, now);
+}
+
+/**
+ * Add the observed slot release time to a record already written for the task. A record that
+ * does not exist (removed from memory, or never written) is not recreated.
+ * @param {string} taskId
+ * @param {number} releasedAt epoch ms observed by the slot ledger
+ * @param {{dir?: string}} [options]
+ * @returns {boolean} true when the record was updated
+ */
+export function recordSlotRelease(taskId, releasedAt, { dir = getSlotLedger().dir } = {}) {
+  let record = readTaskResult(taskId, { dir });
+  if (!record) return false;
+  writeRecord(dir, { ...record, slotReleasedAt: releasedAt });
+  return true;
 }
 
 /**
