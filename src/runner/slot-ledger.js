@@ -3,7 +3,7 @@
  *
  * Both the agent-pool MCP server and the detached pipeline daemon reserve and
  * release execution slots through this ledger, serialized by one OS-level
- * advisory lock (an O_EXCL lockfile with a race-safe, liveness+age stale-break).
+ * advisory lock (an exclusive lockfile with a liveness+age stale-break).
  * This replaces the per-process `getGroupActiveCount` counter so capacity is
  * decided in exactly one place regardless of which process is up.
  *
@@ -23,8 +23,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import crypto from 'node:crypto';
 
+import { breakStaleLockFile, createLockFile } from '../isolation/lock-file.js';
 import { readStateJson } from '../isolation/state-file.js';
 import { getPortalStatePath } from '../runtime/paths.js';
 
@@ -453,20 +453,13 @@ export class SlotLedger {
     }
   }
 
-  // Single attempt to create the O_EXCL lock; true on success, false on EEXIST.
+  // Single attempt to create the lock; true on success, false when it exists.
   _tryWriteLock() {
-    try {
-      let fd = fs.openSync(this._lockPath, 'wx'); // O_CREAT | O_EXCL
-      try {
-        fs.writeSync(fd, JSON.stringify({ pid: this._selfPid, host: this._host, acquiredAt: this._now() }));
-      } finally {
-        fs.closeSync(fd);
-      }
-      return true;
-    } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
-      return false;
-    }
+    return createLockFile(this._lockPath, {
+      pid: this._selfPid,
+      host: this._host,
+      acquiredAt: this._now(),
+    });
   }
 
   // Synchronous lock acquire — blocks via Atomics.wait (no CPU busy-spin). Used
@@ -493,25 +486,14 @@ export class SlotLedger {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
   }
 
-  // Break a stale lock atomically: rename it aside (only one racer wins the
-  // rename), then unlink. After that, normal O_EXCL contention resumes.
+  // A lock without readable content has only its file age, held to the same limit as a holder.
   _maybeBreakStaleLock() {
-    let info;
-    try {
-      info = JSON.parse(fs.readFileSync(this._lockPath, 'utf8'));
-    } catch {
-      return; // unreadable/gone — next openSync('wx') will race normally
-    }
-    let stale = false;
-    if (!info || !Number.isInteger(info.pid)) stale = true;
-    else if (info.host === this._host && !this._isAlive(info.pid, info.host)) stale = true;
-    else if (this._now() - (info.acquiredAt || 0) > this._lockMaxHoldMs) stale = true;
-    if (!stale) return;
-    let brokenPath = `${this._lockPath}.broken.${this._selfPid}.${this._now()}.${crypto.randomBytes(4).toString('hex')}`;
-    try {
-      fs.renameSync(this._lockPath, brokenPath); // atomic: only one racer succeeds
-      fs.unlinkSync(brokenPath);
-    } catch { /* another racer broke it first */ }
+    breakStaleLockFile(this._lockPath, (holder, ageMs) => {
+      if (holder === undefined) return ageMs > this._lockMaxHoldMs;
+      if (!Number.isInteger(holder?.pid)) return true;
+      if (holder.host === this._host && !this._isAlive(holder.pid, holder.host)) return true;
+      return this._now() - (holder.acquiredAt || 0) > this._lockMaxHoldMs;
+    });
   }
 
   _releaseLock() {
