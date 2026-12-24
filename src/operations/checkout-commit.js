@@ -4,14 +4,13 @@
  *
  * @module agent-pool/operations/checkout-commit
  */
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { promisify } from 'node:util';
 
 /** For all reads of one state together: an operation waits for them, so a slow Git costs the record, not the run. */
 const READ_LIMIT_MS = 3000;
-const run = promisify(execFile);
+const OUTPUT_LIMIT = 16 * 1024 * 1024;
 
 /**
  * The commit of a clean checkout, or null: a changed or untracked file, a changed submodule, a folder that is not the
@@ -29,16 +28,29 @@ export async function checkoutCommit(cwd, { signal, limitMs = READ_LIMIT_MS } = 
   let limit = new Promise((resolve) => { end = () => resolve(null); });
   let timer = setTimeout(end, limitMs);
   signal?.addEventListener('abort', end, { once: true });
-  let git = async (args) => {
+  let git = args => new Promise((resolve, reject) => {
     if (ended) throw new Error('The read has ended');
-    let reading = run('git', ['--no-optional-locks', ...args], {
+    // Its own process group: Git starts filters and a Git for each submodule, which must end with it.
+    let started = spawn('git', ['--no-optional-locks', ...args], {
       cwd,
       env,
-      maxBuffer: 16 * 1024 * 1024,
+      detached: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
     });
-    child = reading.child;
-    return (await reading).stdout.trim();
-  };
+    child = started;
+    let output = '';
+    started.stdout.setEncoding('utf8');
+    started.stdout.on('data', (text) => {
+      output += text;
+      if (output.length > OUTPUT_LIMIT) end();
+    });
+    started.once('error', reject);
+    started.once('close', (code) => {
+      child = null;
+      if (code === 0) resolve(output.trim());
+      else reject(new Error(`Git ended with ${code}`));
+    });
+  });
   let read = async () => {
     try {
       let [commit, top] = (await git(['rev-parse', 'HEAD', '--show-toplevel'])).split('\n');
@@ -54,10 +66,12 @@ export async function checkoutCommit(cwd, { signal, limitMs = READ_LIMIT_MS } = 
     ended = true;
     clearTimeout(timer);
     signal?.removeEventListener('abort', end);
-    if (child && child.exitCode === null && child.signalCode === null) {
-      child.kill('SIGKILL');
+    if (child?.pid) {
+      // A Git that ended can still have a child that holds its output, so its group is not empty.
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch { /* the group has ended */ }
       child.stdout.destroy();
-      child.stderr.destroy();
       child.unref();
     }
   }
