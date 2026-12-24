@@ -1,7 +1,7 @@
 /**
  * Records of operation leases: idempotency key hashes, sanitized labels, the view of a lease, and the
  * bounded history file beside the ledger. Nothing here stores a command line, an argument or an
- * environment value.
+ * environment value; a finished operation keeps a hash of its command and the commit it ran on.
  *
  * @module agent-pool/operations/operation-records
  */
@@ -148,6 +148,9 @@ export function historyEntry(lease, result, now) {
     exitCode: Number.isInteger(result.exitCode) ? result.exitCode : null,
     signal: result.signal ?? null,
     exitReason: result.exitReason,
+    commit: result.commit ?? null,
+    startCommit: result.startCommit ?? null,
+    commandHash: result.commandHash ?? null,
     waitReasons: lease.waitReasons ?? [],
     usage: result.usage ?? lease.usage ?? null,
     cleanup: result.cleanup ?? null,

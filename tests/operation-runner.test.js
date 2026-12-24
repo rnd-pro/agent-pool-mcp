@@ -4,12 +4,13 @@
 // the fixture's own trees is ever signalled.
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { SlotLedger } from '../src/runner/slot-ledger.js';
+import { checkoutCommit, commandHash, commandRunOn } from '../src/operations/checkout-commit.js';
 import { injectedSignals } from '../src/operations/host-signals.js';
 import { OperationLedger } from '../src/operations/operation-ledger.js';
 import { EXIT_NOT_STARTED, EXIT_TIMEOUT, EXIT_CANCELLED, runOperation } from '../src/operations/operation-runner.js';
@@ -86,6 +87,137 @@ describe('op run with controlled child processes', () => {
     }
     started = [];
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  describe('the commit a command ran on', () => {
+    let repo;
+    let git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+    let command = script => [NODE, '-e', script, TAG];
+    let ran = async (argv, cwd = repo) => {
+      let operations = makeOperations(path.join(dir, 'ledger'));
+      let result = await runOperation({ argv, cwd, profile: 'light-test', stdio: 'ignore', operations });
+      return { result, history: operations.history() };
+    };
+
+    beforeEach(() => {
+      repo = path.join(dir, 'repo');
+      fs.mkdirSync(path.join(repo, 'part'), { recursive: true });
+      git('init', '-q', '-b', 'main');
+      fs.writeFileSync(path.join(repo, 'part', 'file.txt'), 'one');
+      git('add', '-A');
+      git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base');
+    });
+
+    it('is recorded with the result, and found by the exact command', async () => {
+      let commit = git('rev-parse', 'HEAD');
+      await ran(command('process.exit(1)'));
+      let { result, history } = await ran(command('process.exit(0)'));
+      assert.equal(result.commit, commit);
+      assert.equal(commandRunOn(history, { commit, argv: command('process.exit(0)') }).exitReason, 'success');
+      assert.equal(commandRunOn(history, { commit, argv: command('process.exit(1)') }).exitReason, 'failed');
+      assert.equal(commandRunOn(history, { commit, argv: command('process.exit(2)') }), null);
+      assert.equal(commandRunOn(history, { commit: '0'.repeat(40), argv: command('process.exit(0)') }), null);
+      assert.doesNotMatch(JSON.stringify(history), /process\.exit/, 'the command itself is not stored');
+    });
+
+    it('is missing for a changed checkout, a subfolder, a folder without Git and a run that changes files', async () => {
+      let ok = command('process.exit(0)');
+      assert.equal((await ran(ok, path.join(repo, 'part'))).result.commit, null);
+      assert.equal((await ran(ok, dir)).result.commit, null);
+      assert.equal((await ran(command("require('fs').writeFileSync('left.txt', '')"))).result.commit, null);
+      assert.equal((await ran(ok)).result.commit, null, 'an untracked file');
+      fs.rmSync(path.join(repo, 'left.txt'));
+      fs.writeFileSync(path.join(repo, 'part', 'file.txt'), 'two');
+      assert.equal((await ran(ok)).result.commit, null, 'a changed file');
+    });
+
+    it('counts a failure that leaves files behind against an older success, and names no program by its folder', async () => {
+      let commit = git('rev-parse', 'HEAD');
+      let argv = command("if (process.env.POOL_TEST_FAIL) { require('fs').writeFileSync('left.txt', ''); process.exit(1); }");
+      await ran(argv);
+      process.env.POOL_TEST_FAIL = '1';
+      try {
+        let { result, history } = await ran(argv);
+        assert.deepEqual([result.exitReason, result.commit, result.startCommit], ['failed', null, commit]);
+        assert.equal(commandRunOn(history, { commit, argv }).leaseId, result.leaseId);
+      } finally {
+        delete process.env.POOL_TEST_FAIL;
+      }
+      // A success that leaves files is no proof, and none against the older one.
+      let left = { commandHash: commandHash(argv), startCommit: commit, commit: null, exitReason: 'success' };
+      let clean = { ...left, commit };
+      assert.equal(commandRunOn([left], { commit, argv }), null);
+      assert.equal(commandRunOn([clean, left], { commit, argv }), clean);
+      assert.notEqual(commandHash(['/any/folder/npm', 'test']), commandHash(['npm', 'test']));
+    });
+
+    describe('with a Git that hangs', () => {
+      let previous;
+      let bin;
+
+      beforeEach(() => {
+        bin = path.join(dir, 'bin');
+        fs.mkdirSync(bin);
+        previous = process.env.PATH;
+        let real = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+        // Only the read of the commit hangs. It ends by itself, in case something leaves it behind.
+        fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
+case "$*" in *"rev-parse HEAD --show-toplevel") : > '${path.join(dir, 'reading')}'; exec sleep 8;; esac
+exec '${real}' "$@"
+`, { mode: 0o755 });
+        // After the refusing Keychain program, which the isolation expects first.
+        let [first, ...rest] = previous.split(path.delimiter);
+        process.env.PATH = [first, bin, ...rest].join(path.delimiter);
+      });
+
+      afterEach(() => { process.env.PATH = previous; });
+
+      it('runs the operation without a commit after a short wait', { timeout: 15_000 }, async () => {
+        let began = Date.now();
+        assert.equal(await checkoutCommit(repo, { limitMs: 100 }), null);
+        assert.ok(Date.now() - began < 1500);
+        let { result } = await ran(command('process.exit(0)'));
+        assert.deepEqual([result.exitReason, result.commit, result.startCommit], ['success', null, null]);
+        assert.ok(Date.now() - began < 7000);
+      });
+
+      for (let [name, cancel] of Object.entries({
+        'an abort': ({ controller }) => controller.abort(),
+        'a cancel in the ledger': ({ operations, leaseId }) => operations.cancel(leaseId),
+      })) {
+        it(`starts nothing after ${name} during the read, and keeps the lease alive`, { timeout: 15_000 }, async () => {
+          let operations = makeOperations(path.join(dir, 'ledger'));
+          let beats = 0;
+          let heartbeat = operations.heartbeat.bind(operations);
+          operations.heartbeat = (...args) => {
+            beats += 1;
+            return heartbeat(...args);
+          };
+          let controller = new AbortController();
+          let leaseId;
+          let started = false;
+          let running = runOperation({
+            argv: command('process.exit(0)'),
+            cwd: repo,
+            profile: 'light-test',
+            stdio: 'ignore',
+            recheckMs: 50,
+            operations,
+            abort: controller.signal,
+            onEvent: (event) => {
+              leaseId = event.leaseId;
+              started ||= event.type === 'started';
+            },
+          });
+          while (!fs.existsSync(path.join(dir, 'reading'))) await new Promise(resolve => setTimeout(resolve, 10));
+          await new Promise(resolve => setTimeout(resolve, 200));
+          assert.ok(beats >= 1);
+          await cancel({ controller, operations, leaseId });
+          let result = await running;
+          assert.deepEqual([result.exitReason, result.exitCode, started], ['cancelled_waiting', EXIT_NOT_STARTED, false]);
+        });
+      }
+    });
   });
 
   it('runs a command and records times, exit reason and peak usage in the history', async () => {

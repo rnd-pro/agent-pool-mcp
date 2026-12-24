@@ -9,6 +9,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { checkoutCommit } from './checkout-commit.js';
 import { WAKE_FILE } from './operation-ledger.js';
 import { identityOf, signalOwnedTree, treeMembers, treeUsage } from './process-identity.js';
 import { serviceDecision } from './shared-services.js';
@@ -38,6 +39,8 @@ const SIGNAL_NUMBERS = {
  * @property {number|null} cleanupMs
  * @property {object|null} usage peak RSS and CPU, CPU seconds, samples and sampling gaps
  * @property {object|null} cleanup what was left of the tree and what was signalled
+ * @property {string|null} commit the commit it ran on; null when the checkout was not clean before and after it
+ * @property {string|null} startCommit the commit of the checkout when it started; null when that was not clean
  * @property {boolean} duplicate the result is another request's with the same key
  * @property {boolean} adopted this request took over a waiter whose holder was gone
  */
@@ -114,6 +117,8 @@ export function emptyResult(leaseId, exitReason) {
     cleanupMs: null,
     usage: null,
     cleanup: null,
+    commit: null,
+    startCommit: null,
     duplicate: false,
     adopted: false,
   };
@@ -137,9 +142,37 @@ export function resultOf(entry, exitCode, { duplicate = false, adopted = false }
     cleanupMs: entry.cleanupMs,
     usage: entry.usage,
     cleanup: entry.cleanup,
+    commit: entry.commit ?? null,
+    startCommit: entry.startCommit ?? null,
     duplicate,
     adopted,
   };
+}
+
+/**
+ * Read the commit of the checkout while the lease stays alive. A cancel ends the read.
+ * @param {object} context
+ * @returns {Promise<{commit: string|null, cancelled: boolean}>}
+ */
+async function readCommit({ cwd, leaseId, operations, heartbeatMs, abort }) {
+  let reading = new AbortController();
+  let cancel = () => reading.abort();
+  if (abort?.aborted) cancel();
+  abort?.addEventListener('abort', cancel, { once: true });
+  let beat = setInterval(async () => {
+    let lease = await operations.heartbeat(leaseId).catch(() => undefined);
+    if (lease?.cancelRequestedAt) cancel();
+  }, heartbeatMs);
+  try {
+    let commit = await checkoutCommit(cwd, { signal: reading.signal });
+    return {
+      commit,
+      cancelled: reading.signal.aborted,
+    };
+  } finally {
+    clearInterval(beat);
+    abort?.removeEventListener('abort', cancel);
+  }
 }
 
 /**
@@ -148,7 +181,16 @@ export function resultOf(entry, exitCode, { duplicate = false, adopted = false }
  * @returns {Promise<OperationResult>}
  */
 export async function execute(context) {
-  let { argv, cwd, env, stdio, leaseId, operations, readTable, timeoutMs, cleanupGraceMs, heartbeatMs, sampleMs, abort, onEvent, adopted } = context;
+  let { argv, cwd, env, stdio, leaseId, operations, readTable, timeoutMs, cleanupGraceMs, heartbeatMs, sampleMs, abort, onEvent, adopted, commandHash } = context;
+  let start = await readCommit(context);
+  if (start.cancelled) {
+    let entry = await operations.release(leaseId, { exitReason: 'cancelled_waiting' });
+    onEvent({
+      type: 'cancelled_waiting',
+      leaseId,
+    });
+    return resultOf(entry, EXIT_NOT_STARTED, { adopted });
+  }
   let child;
   try {
     child = spawn(argv[0], argv.slice(1), {
@@ -259,6 +301,7 @@ export async function execute(context) {
   };
   let onAbort = () => stop('cancelled');
   abort?.addEventListener('abort', onAbort, { once: true });
+  if (abort?.aborted) onAbort();
   let timeoutTimer = Number.isFinite(timeoutMs) && timeoutMs > 0 ? setTimeout(() => stop('timeout'), timeoutMs) : null;
   let rootDone = false;
   let sampler = (async () => {
@@ -303,6 +346,8 @@ export async function execute(context) {
   // Cleanup clock: whatever of the owned tree outlived the root.
   let cleanup = await cleanupTree(tree, readTable, cleanupGraceMs, stopRequested ? stopRequested.at : exitedAt);
   let cleanedAt = Date.now();
+  // A run that changed its checkout, or was stopped, proves nothing about the commit.
+  let commit = start.commit && !stopRequested && (await readCommit(context)).commit === start.commit ? start.commit : null;
   let exitReason;
   let exitCode;
   if (stopRequested?.reason === 'idle_timeout') {
@@ -332,6 +377,9 @@ export async function execute(context) {
     cleanedAt,
     usage,
     cleanup,
+    commit,
+    startCommit: start.commit,
+    commandHash,
   });
   onEvent({
     type: 'finished',

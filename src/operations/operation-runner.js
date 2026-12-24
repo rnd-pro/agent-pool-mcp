@@ -23,6 +23,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 
 import { EXIT_REFUSED, admitOperation, recordRefusal } from './isolation-admission.js';
+import { commandHash } from './checkout-commit.js';
 import { OperationLedger } from './operation-ledger.js';
 import { resolveVector } from './profiles.js';
 import { readProcessTable } from './process-identity.js';
@@ -118,6 +119,8 @@ export async function runOperation(options) {
       readTable,
       operations,
       isolationDecision: admitted.decision,
+      // Of the command the caller named: a Sandbox run starts a wrapped one.
+      commandHash: options.argv?.length ? commandHash(options.argv) : null,
       verifyLaunch: admitted.verify,
     });
     return {
@@ -131,7 +134,7 @@ export async function runOperation(options) {
 
 /**
  * The lease and run steps of runOperation, after the isolation admission.
- * @param {Parameters<typeof runOperation>[0] & {isolationDecision: import('../isolation/isolation-modes.js').IsolationDecision, verifyLaunch?: () => string|null}} options
+ * @param {Parameters<typeof runOperation>[0] & {isolationDecision: import('../isolation/isolation-modes.js').IsolationDecision, commandHash: string|null, verifyLaunch?: () => string|null}} options
  * @returns {Promise<OperationResult>}
  */
 async function runLeased(options) {
@@ -283,6 +286,7 @@ async function runLeased(options) {
     abort,
     onEvent,
     adopted: requested.adopted,
+    commandHash: options.commandHash,
   });
 }
 
