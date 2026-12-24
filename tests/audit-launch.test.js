@@ -42,8 +42,10 @@ describe('launch of an audit and the mode text of a run', () => {
     });
     assert.ok(!response.isError, response.content[0].text);
     let deadline = Date.now() + 10_000;
-    while (!fs.existsSync(launches) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
-    let argv = JSON.parse(fs.readFileSync(launches, 'utf8').split('\n')[0]);
+    // The file exists before its first line is complete.
+    let written = () => (fs.existsSync(launches) ? fs.readFileSync(launches, 'utf8') : '');
+    while (!written().includes('\n') && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+    let argv = JSON.parse(written().split('\n')[0]);
     return {
       mode: argv[argv.indexOf('--permission-mode') + 1],
       prompt: argv[argv.indexOf('-p') + 1],
