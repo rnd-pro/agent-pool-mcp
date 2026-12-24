@@ -24,11 +24,13 @@
  *
  * @module agent-pool/runner/host-admission
  */
-import { getSystemLoad } from './process-manager.js';
+import { CONSTRAINED_LOAD_RATIO, getSystemLoad } from './process-manager.js';
 import { isProviderEnabled, readProviderSettings } from './provider-policy.js';
 import { availabilityRefusal } from './provider-availability.js';
 import { hostBudgetMode, readHostResourcesPolicy } from '../operations/profiles.js';
 import { getSlotLedger } from './slot-ledger.js';
+
+const MIB = 1024 * 1024;
 
 export const ADMISSION_REASONS = [
   'cooldown',
@@ -74,6 +76,8 @@ export const ADMISSION_RECHECK_MS = 15_000;
  * @property {number|null} until epoch ms when a known window ends (cooldown), else null
  * @property {number|null} retryAfterMs ms until `until`, else null (wait for a task to end or the load to drop)
  * @property {object|null} load compact host snapshot at the decision
+ * @property {import('./capacity-wait.js').CapacityLimit|null} limit what the decision compared; null for a known window (`until`)
+ *   and for a reason without a figure
  * @property {boolean} [terminal] true when the launch fails instead of waiting (provider_disabled, auth_mode, paid_credits)
  */
 
@@ -121,6 +125,8 @@ function compactLoad(load, budget) {
     cpuCount: load.cpu.count,
     loadRatio1m: Number(load.cpu.loadRatio1m.toFixed(2)),
     availableMemoryBytes: load.memory.availableBytes,
+    pressureLevel: load.memory.pressureLevel ?? null,
+    swapUsedPct: Number.isFinite(load.memory.swapUsedRatio) ? Math.round(load.memory.swapUsedRatio * 100) : null,
     runningTasks: budget.running,
     parallelLimit: budget.limit,
     state: load.capacity.state,
@@ -128,14 +134,29 @@ function compactLoad(load, budget) {
 }
 
 /**
+ * What a constrained host was compared with: the memory one more agent needs, else the pressure or swap threshold.
+ * @param {ReturnType<typeof getSystemLoad>} load
+ * @returns {import('./capacity-wait.js').CapacityLimit|null}
+ */
+function memoryLimit({ memory }) {
+  if (!(memory.deficitForNextTaskBytes > 0)) return memory.constraint ?? null;
+  return {
+    metric: 'available_mb',
+    actual: memory.availableBytes / MIB,
+    limit: (memory.reserveBytes + memory.requiredForNextTaskBytes) / MIB,
+  };
+}
+
+/**
  * @param {string} reason
  * @param {string} message
- * @param {{until?: number|null, load?: object|null, now?: number}} [details]
+ * @param {{until?: number|null, load?: object|null, limit?: import('./capacity-wait.js').CapacityLimit|null, now?: number}} [details]
  * @returns {AdmissionRefusal}
  */
 export function admissionRefusal(reason, message, {
   until = null,
   load = null,
+  limit = null,
   now = Date.now(),
 } = {}) {
   return {
@@ -146,6 +167,7 @@ export function admissionRefusal(reason, message, {
     until,
     retryAfterMs: until ? Math.max(0, until - now) : null,
     load,
+    limit,
   };
 }
 
@@ -214,6 +236,11 @@ export function evaluateHostAdmission({
       ...admissionRefusal('concurrency',
         `⚠️ Concurrency limit reached (${runningTaskCount}/${maxConcurrent} active tasks). Task not started; it can start when a task ends.`,
         {
+          limit: {
+            metric: 'agents',
+            actual: runningTaskCount,
+            limit: maxConcurrent,
+          },
           now,
         }),
     };
@@ -237,6 +264,11 @@ export function evaluateHostAdmission({
       admitted: false,
       ...admissionRefusal('host_processes', 'Host budget is 0%. Task not started; raise the budget to resume.', {
         load: snapshot,
+        limit: {
+          metric: 'budget_agents',
+          actual: budget.running,
+          limit: budget.limit,
+        },
         now,
       }),
     };
@@ -253,6 +285,11 @@ export function evaluateHostAdmission({
         `⏸️ Host is constrained (${capacity.reason}: ${detail}). Task not started; it can start when the host recovers.`,
         {
           load: snapshot,
+          limit: reason === 'host_memory' ? memoryLimit(load) : {
+            metric: 'load_ratio',
+            actual: load.cpu.loadRatio1m,
+            limit: CONSTRAINED_LOAD_RATIO,
+          },
           now,
         }),
     };
@@ -264,6 +301,11 @@ export function evaluateHostAdmission({
         `⏸️ Host is at its agent limit (${runningTaskCount} running${launchingTaskCount ? `, ${launchingTaskCount} just started` : ''}, limit ${budget.limit} at ${budget.percent}% budget and load ${snapshot.loadRatio1m} per CPU). Task not started; it can start when capacity is free.`,
         {
           load: snapshot,
+          limit: {
+            metric: 'host_agents',
+            actual: budget.running,
+            limit: budget.limit,
+          },
           now,
         }),
     };

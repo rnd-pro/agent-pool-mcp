@@ -135,6 +135,32 @@ describe('dispatch guards through the tool surface', () => {
     }
   });
 
+  it('numbers the events of a waiting task taken over from a stopped server after those it sent', async () => {
+    const { recordRateLimitFromResult } = await import('../src/runner/process-manager.js');
+    const { SlotLedger, getSlotLedger } = await import('../src/runner/slot-ledger.js');
+    const { admitAgent, writeWaiterSpec } = await import('../src/runner/admission-queue.js');
+    const { getTask } = await import('../src/tools/results.js');
+    const { createServer } = await import('../src/server.js');
+    recordRateLimitFromResult({ exitCode: 1, errors: ['HTTP 429'] }, 'codex');
+    try {
+      for (const tool of ['delegate_task', 'delegate_task_readonly']) {
+        const taskId = `taken-over-${tool}`;
+        const stopped = new SlotLedger({ dir: getSlotLedger().dir, selfPid: 2 ** 22 + 7 });
+        await admitAgent({ admissionId: taskId, taskId, durable: true, provider: 'codex' }, {
+          ledger: stopped,
+          evaluate: () => ({ admitted: false, reason: 'cooldown', message: 'fixture' }),
+        });
+        writeWaiterSpec(taskId, { tool, args: { cwd: TEST_CWD, provider: 'codex', prompt: 'p' }, taskId });
+        createServer();
+        for (let turn = 0; turn < 200 && !getTask(taskId)?.liveEvents.length; turn += 1) await new Promise(resolve => setTimeout(resolve, 10));
+        assert.ok(getTask(taskId).liveEvents[0].seq > 1000, tool);
+        await callTool('cancel_task', { task_id: taskId });
+      }
+    } finally {
+      fs.rmSync(process.env.AGENT_POOL_AVAILABILITY_FILE);
+    }
+  });
+
   it('keeps a peer consultation waiting for capacity instead of starting or failing it', async () => {
     const { recordRateLimitFromResult } = await import('../src/runner/process-manager.js');
     recordRateLimitFromResult({ exitCode: 1, errors: ['HTTP 429'] }, 'codex');

@@ -20,13 +20,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { continueCapacityWait, endCapacityWait, guardRecord, signalReadings } from '../runner/capacity-wait.js';
 import { getSlotLedger } from '../runner/slot-ledger.js';
 import { hostSignalReader } from './host-signals.js';
 import { planGrants } from './lease-scheduler.js';
 import { readHostResourcesPolicy } from './profiles.js';
 import { processExists, readProcessTable } from './process-identity.js';
 import { sweepLeases } from './lease-reconcile.js';
-import { appendHistory, historyEntry, keyHash, portList, publicLease, readHistory, readLedgerFile, sanitizeLabel } from './operation-records.js';
+import { appendHistory, historyEntry, keyHash, portList, publicLease, readHistory, readLedgerFile, readWaitHistory, sanitizeLabel } from './operation-records.js';
 
 export { HISTORY_FILE, keyHash, publicLease, sanitizeLabel } from './operation-records.js';
 
@@ -126,7 +127,9 @@ export class OperationLedger {
         lease.grantedAt = now;
         lease.heartbeatAt = Math.max(lease.heartbeatAt ?? 0, now);
         lease.wait = null;
+        lease.capacityWait = endCapacityWait(lease.capacityWait, now);
       }
+      let readings = guardRecord('readings', () => signalReadings(signals), {});
       for (let [leaseId, wait] of Object.entries(plan.waits)) {
         let lease = operations[leaseId];
         lease.wait = {
@@ -135,8 +138,16 @@ export class OperationLedger {
         };
         let code = wait.reason === 'metric_unknown' ? `metric_unknown:${wait.dimension}` : wait.reason;
         if (!(lease.waitReasons ?? []).includes(code)) lease.waitReasons = [...(lease.waitReasons ?? []), code].slice(-8);
+        lease.capacityWait = continueCapacityWait(lease.capacityWait, {
+          reason: code,
+          limit: wait.limit,
+          readings,
+        }, now, {
+          kind: 'operation',
+          profile: lease.profile,
+        });
       }
-      if (history.length) appendHistory(this.dir, history, policy.historyLimit);
+      if (history.length) appendHistory(this.dir, history, policy.historyLimit, now);
       return {
         value,
         grants: plan.grants.map(item => item.leaseId),
@@ -431,5 +442,10 @@ export class OperationLedger {
   /** @returns {object[]} oldest first */
   history() {
     return readHistory(this.dir);
+  }
+
+  /** The waits of the finished operations, for the list of waits only. */
+  waitHistory() {
+    return readWaitHistory(this.dir, this.policy().historyLimit);
   }
 }

@@ -64,6 +64,14 @@ const DIMENSION_LABELS = {
   diskMb: 'disk',
 };
 
+/** What a dimension's need is compared with its free amount as, in a wait's `limit`. */
+const NEED_METRICS = {
+  cpu: 'cpu_needed',
+  ramMb: 'ram_mb_needed',
+  gpu: 'gpu_needed',
+  diskMb: 'disk_mb_needed',
+};
+
 /** macOS pressure level of a warning: the system compresses or swaps, but may still have available pages. */
 const PRESSURE_WARNING_LEVEL = 2;
 
@@ -81,18 +89,19 @@ const CONSTRAINED_LOAD_RATIO = 1.5;
  * @property {string} reason one of OPERATION_WAIT_REASONS
  * @property {string|null} dimension the dimension that does not fit (cpu, memory, gpu, disk), or the key
  * @property {string} detail short human-readable cause
+ * @property {import('../runner/capacity-wait.js').CapacityLimit} limit what the decision compared
  * @property {Array<{leaseId: string, taskId: string|null, project: string|null, since: number|null}>} blockedBy
  * @property {number} position 1-based place in the admission order
  */
 
 /**
- * Why memory is constrained beyond the available-pages figure (pressure level or used swap), or null.
+ * What constrains memory beyond the available-pages figure (pressure level or used swap), or null.
  * The pressure threshold applies to the macOS level signal only. Below it the available-pages figure decides;
  * without that figure the warning level constrains too.
  *
  * @param {HostSignals} signals
  * @param {{pressureHighLevel: number, swapHighRatio: number}} policy
- * @returns {string|null}
+ * @returns {{detail: string, limit: import('../runner/capacity-wait.js').CapacityLimit}|null}
  */
 export function memoryConstraint(signals, policy) {
   let pressure = signals.memory.pressureLevel;
@@ -100,10 +109,26 @@ export function memoryConstraint(signals, policy) {
     ? policy.pressureHighLevel
     : Math.min(policy.pressureHighLevel, PRESSURE_WARNING_LEVEL);
   if (isKnown(pressure) && pressure.unit === 'level' && pressure.value >= threshold) {
-    return `memory pressure level ${pressure.value}`;
+    return {
+      detail: `memory pressure level ${pressure.value}`,
+      limit: {
+        metric: 'pressure_level',
+        actual: pressure.value,
+        limit: threshold,
+      },
+    };
   }
   let swap = signals.swap.usedRatio;
-  if (isKnown(swap) && swap.value >= policy.swapHighRatio) return `swap ${Math.round(swap.value * 100)}% used`;
+  if (isKnown(swap) && swap.value >= policy.swapHighRatio) {
+    return {
+      detail: `swap ${Math.round(swap.value * 100)}% used`,
+      limit: {
+        metric: 'swap_pct',
+        actual: swap.value * 100,
+        limit: policy.swapHighRatio * 100,
+      },
+    };
+  }
   return null;
 }
 
@@ -162,7 +187,16 @@ export function computeCapacity(signals, policy, leases, now) {
 
   let gpuBusy = null;
   if (isKnown(signals.gpu.utilizationPct)) {
-    if (signals.gpu.utilizationPct.value >= policy.gpuBusyPct) gpuBusy = `GPU ${signals.gpu.utilizationPct.value}% busy`;
+    if (signals.gpu.utilizationPct.value >= policy.gpuBusyPct) {
+      gpuBusy = {
+        detail: `GPU ${signals.gpu.utilizationPct.value}% busy`,
+        limit: {
+          metric: 'gpu_pct',
+          actual: signals.gpu.utilizationPct.value,
+          limit: policy.gpuBusyPct,
+        },
+      };
+    }
   } else unknown.add('gpu');
 
   let diskBudget = Infinity;
@@ -341,6 +375,11 @@ function misfit(lease, need, free, capacity, activeLeases) {
         reason: 'exclusive_held',
         dimension: key,
         detail: `${key} is held by ${holder.taskId ?? holder.leaseId}`,
+        limit: {
+          metric: 'exclusive_holders',
+          actual: 1,
+          limit: 1,
+        },
         blockedBy: [blockerOf(holder)],
       };
     }
@@ -349,7 +388,7 @@ function misfit(lease, need, free, capacity, activeLeases) {
     return {
       reason: 'host_memory',
       dimension: 'memory',
-      detail: capacity.memoryConstrained,
+      ...capacity.memoryConstrained,
       blockedBy: [],
     };
   }
@@ -357,7 +396,7 @@ function misfit(lease, need, free, capacity, activeLeases) {
     return {
       reason: 'host_gpu',
       dimension: 'gpu',
-      detail: capacity.gpuBusy,
+      ...capacity.gpuBusy,
       blockedBy: [],
     };
   }
@@ -365,11 +404,17 @@ function misfit(lease, need, free, capacity, activeLeases) {
     if (need[dim] <= free[dim] + 1e-9) continue;
     let label = DIMENSION_LABELS[dim];
     let blockedBy = activeLeases.filter(other => (Number(other.vector?.[dim]) || 0) > 0).map(blockerOf);
+    let limit = {
+      metric: NEED_METRICS[dim],
+      actual: need[dim],
+      limit: free[dim],
+    };
     if (capacity.unknown.has(dim)) {
       return {
         reason: 'metric_unknown',
         dimension: label,
         detail: `${label} metric unavailable; decided by reservation accounting (${formatAmount(dim, need[dim])} needed, ${formatAmount(dim, free[dim])} free)`,
+        limit,
         blockedBy,
       };
     }
@@ -377,6 +422,7 @@ function misfit(lease, need, free, capacity, activeLeases) {
       reason: DIMENSION_REASONS[dim],
       dimension: label,
       detail: `${formatAmount(dim, need[dim])} needed, ${formatAmount(dim, Math.max(0, free[dim]))} free`,
+      limit,
       blockedBy,
     };
   }
@@ -462,6 +508,11 @@ export function planGrants(leases, signals, policy, now) {
         reason: 'queued',
         dimension: null,
         detail: mode === 'hold' ? 'Host budget is 0%' : 'Quiet host budget allows one operation at a time',
+        limit: {
+          metric: 'operations',
+          actual: activeLeases.length,
+          limit: mode === 'hold' ? 0 : 1,
+        },
         blockedBy: mode === 'hold' ? [] : activeLeases.map(blockerOf),
         position: ++position,
       };
@@ -493,6 +544,11 @@ export function planGrants(leases, signals, policy, now) {
         reason: 'queued',
         dimension: null,
         detail: `held for ${head.taskId ?? head.leaseId}, which has waited longer than the aging limit`,
+        limit: {
+          metric: 'requests_ahead',
+          actual: position - 1,
+          limit: 0,
+        },
         blockedBy: [blockerOf(head)],
         position,
       };
