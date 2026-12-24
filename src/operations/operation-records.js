@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { readStateJson } from '../isolation/state-file.js';
+import { endCapacityWait } from '../runner/capacity-wait.js';
 
 export const HISTORY_FILE = 'operation-history.json';
 
@@ -101,6 +102,7 @@ export function publicLease(lease) {
     heartbeatAt: lease.heartbeatAt,
     wait: lease.wait ?? null,
     waitReasons: lease.waitReasons ?? [],
+    capacityWait: lease.capacityWait ?? null,
     cancelRequestedAt: lease.cancelRequestedAt ?? null,
     usage: lease.usage ?? null,
     isolation: lease.isolation ?? null,
@@ -152,6 +154,8 @@ export function historyEntry(lease, result, now) {
     startCommit: result.startCommit ?? null,
     commandHash: result.commandHash ?? null,
     waitReasons: lease.waitReasons ?? [],
+    // A waiter whose holder is gone waits no longer, although its lease is kept for adoption.
+    capacityWait: endCapacityWait(lease.capacityWait, lease.holderLost?.at ?? now),
     usage: result.usage ?? lease.usage ?? null,
     cleanup: result.cleanup ?? null,
     isolation: result.isolation ?? lease.isolation ?? null,

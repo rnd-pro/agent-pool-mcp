@@ -20,6 +20,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { continueCapacityWait, endCapacityWait, signalReadings } from '../runner/capacity-wait.js';
 import { getSlotLedger } from '../runner/slot-ledger.js';
 import { hostSignalReader } from './host-signals.js';
 import { planGrants } from './lease-scheduler.js';
@@ -126,7 +127,9 @@ export class OperationLedger {
         lease.grantedAt = now;
         lease.heartbeatAt = Math.max(lease.heartbeatAt ?? 0, now);
         lease.wait = null;
+        lease.capacityWait = endCapacityWait(lease.capacityWait, now);
       }
+      let readings = signalReadings(signals);
       for (let [leaseId, wait] of Object.entries(plan.waits)) {
         let lease = operations[leaseId];
         lease.wait = {
@@ -135,6 +138,14 @@ export class OperationLedger {
         };
         let code = wait.reason === 'metric_unknown' ? `metric_unknown:${wait.dimension}` : wait.reason;
         if (!(lease.waitReasons ?? []).includes(code)) lease.waitReasons = [...(lease.waitReasons ?? []), code].slice(-8);
+        lease.capacityWait = continueCapacityWait(lease.capacityWait, {
+          reason: code,
+          limit: wait.limit,
+          readings,
+        }, now, {
+          kind: 'operation',
+          profile: lease.profile,
+        });
       }
       if (history.length) appendHistory(this.dir, history, policy.historyLimit);
       return {

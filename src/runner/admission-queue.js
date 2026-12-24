@@ -19,6 +19,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { continueCapacityWait, endCapacityWait } from './capacity-wait.js';
 import { ADMISSION_WAIT_CLASSES, admissionRefusal, evaluateHostAdmission } from './host-admission.js';
 import { getSlotLedger, isLaunching } from './slot-ledger.js';
 import { priorityOrdinal } from './priority.js';
@@ -91,7 +92,7 @@ function liveWaiters(ledger, holder) {
 
 function upsertWaiter(ledger, request, refusal, holder) {
   let previous = ledger.waiters[request.admissionId];
-  ledger.waiters[request.admissionId] = {
+  let waiter = {
     admissionId: request.admissionId,
     project: request.project ?? null,
     priority: priorityOrdinal(request.priority),
@@ -105,7 +106,13 @@ function upsertWaiter(ledger, request, refusal, holder) {
     reason: refusal.reason,
     message: refusal.message,
     attempts: (previous?.attempts ?? 0) + 1,
+    // A caller with its own durable queue keeps the record there.
+    ...(request.durable ? {
+      capacityWait: continueCapacityWait(previous?.capacityWait, refusal, holder.now, { kind: 'agent' }),
+    } : {}),
   };
+  ledger.waiters[request.admissionId] = waiter;
+  return waiter;
 }
 
 /**
@@ -114,7 +121,7 @@ function upsertWaiter(ledger, request, refusal, holder) {
  * @param {AdmissionRequest} request
  * @param {{pid: number, host: string, generation: string, now: number, isAlive: Function}} holder
  * @param {(runningTaskCount: number, launchingTaskCount: number) => ReturnType<typeof evaluateHostAdmission>} evaluate
- * @returns {{admitted: true, slot: object, load: object|null} | ({admitted: false, position?: number, existingTaskId?: string} & import('./host-admission.js').AdmissionRefusal)}
+ * @returns {{admitted: true, slot: object, load: object|null, capacityWait?: import('./capacity-wait.js').CapacityWait} | ({admitted: false, position?: number, existingTaskId?: string, capacityWait?: import('./capacity-wait.js').CapacityWait} & import('./host-admission.js').AdmissionRefusal)}
  */
 export function decideAdmission(ledger, request, holder, evaluate) {
   let existing = ledger.slots[request.admissionId];
@@ -139,12 +146,15 @@ export function decideAdmission(ledger, request, holder, evaluate) {
   let slots = Object.values(ledger.slots);
   let running = slots.length;
   let launching = slots.filter(slot => isLaunching(slot.reservedAt, holder.now)).length;
+  let ended = endCapacityWait(ledger.waiters[request.admissionId]?.capacityWait, holder.now);
   let refuse = (refusal) => {
+    let capacityWait = ended;
     if (refusal.terminal) delete ledger.waiters[request.admissionId];
-    else upsertWaiter(ledger, request, refusal, holder);
+    else ({ capacityWait } = upsertWaiter(ledger, request, refusal, holder));
     return {
       admitted: false,
       ...refusal,
+      ...(capacityWait ? { capacityWait } : {}),
     };
   };
   if (request.groupKey && Number.isFinite(request.groupLimit) && request.groupLimit >= 0) {
@@ -152,7 +162,14 @@ export function decideAdmission(ledger, request, holder, evaluate) {
     if (inGroup >= request.groupLimit) {
       return refuse(admissionRefusal('group_capacity',
         `⚠️ Resource group \`${request.groupKey}\` is at capacity (${inGroup}/${request.groupLimit} active tasks). Task not started; it can start when a task in the group ends.`,
-        { now: holder.now }));
+        {
+          limit: {
+            metric: 'group_agents',
+            actual: inGroup,
+            limit: request.groupLimit,
+          },
+          now: holder.now,
+        }));
     }
   }
   let decision = evaluate(running, launching);
@@ -175,7 +192,15 @@ export function decideAdmission(ledger, request, holder, evaluate) {
     return {
       ...refuse(admissionRefusal('queued',
         `⏸️ ${ahead.length} waiting ${ahead.length === 1 ? 'request is' : 'requests are'} ahead in the admission order (priority, then the project with fewer running agents, then the oldest). Task not started; it starts when its turn comes.`,
-        { load: decision.load, now: holder.now })),
+        {
+          load: decision.load,
+          limit: {
+            metric: 'requests_ahead',
+            actual: ahead.length,
+            limit: free,
+          },
+          now: holder.now,
+        })),
       position: ahead.length + 1,
     };
   }
@@ -199,6 +224,7 @@ export function decideAdmission(ledger, request, holder, evaluate) {
     admitted: true,
     slot,
     load: decision.load,
+    ...(ended ? { capacityWait: ended } : {}),
   };
 }
 

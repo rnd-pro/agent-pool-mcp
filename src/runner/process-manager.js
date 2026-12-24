@@ -275,6 +275,9 @@ export function getSystemLoad(options = {}) {
       freeBytes: freeMemoryBytes,
       availableBytes: availableMemoryBytes,
       usedRatio: usedMemoryRatio,
+      pressureLevel: signals?.memory.pressureLevel.unit === 'level' ? signals.memory.pressureLevel.value : null,
+      swapUsedRatio: signals?.swap.usedRatio.value ?? null,
+      constraint: memoryConstrained?.limit ?? null,
       estimatedNewTaskBytes,
       reserveBytes: memoryReserveBytes,
       availableForNewTasksBytes: capacity.availableForNewTasksBytes,
@@ -299,7 +302,7 @@ export function getSystemLoad(options = {}) {
  * Why memory holds back new agents, or null. macOS grows its swap file on demand, so a nearly full one
  * says nothing while the kernel reports normal pressure.
  * @param {import('../operations/host-signals.js').HostSignals} signals
- * @returns {string|null}
+ * @returns {ReturnType<typeof memoryConstraint>}
  */
 function agentMemoryConstraint(signals) {
   let pressure = signals.memory.pressureLevel;
@@ -321,7 +324,7 @@ function agentMemoryConstraint(signals) {
  *
  * @param {object} input
  * @param {'cpu'|'memory'} [input.mode] default memory
- * @param {string|null} [input.memoryConstrained] memory mode: why memory is constrained (pressure, swap)
+ * @param {string|object|null} [input.memoryConstrained] memory mode: why memory is constrained (pressure, swap)
  * @param {number} input.cpuCount
  * @param {number} input.loadRatio1m
  * @param {number} input.availableMemoryBytes
