@@ -367,7 +367,7 @@ export class OperationLedger {
   /**
    * Release a lease and record its history entry.
    * @param {string} leaseId
-   * @param {{exitReason: string, exitCode?: number|null, signal?: string|null, exitedAt?: number|null, cleanedAt?: number|null, usage?: object|null, cleanup?: object|null, commit?: string|null, commandHash?: string|null}} result
+   * @param {{exitReason: string, exitCode?: number|null, signal?: string|null, exitedAt?: number|null, cleanedAt?: number|null, usage?: object|null, cleanup?: object|null, commit?: string|null, startCommit?: string|null, commandHash?: string|null}} result
    * @returns {Promise<object|null>} the history entry
    */
   async release(leaseId, result) {

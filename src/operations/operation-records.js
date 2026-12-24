@@ -149,6 +149,7 @@ export function historyEntry(lease, result, now) {
     signal: result.signal ?? null,
     exitReason: result.exitReason,
     commit: result.commit ?? null,
+    startCommit: result.startCommit ?? null,
     commandHash: result.commandHash ?? null,
     waitReasons: lease.waitReasons ?? [],
     usage: result.usage ?? lease.usage ?? null,
