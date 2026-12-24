@@ -129,6 +129,7 @@ describe('read directories of a run', () => {
     });
     assert.ok(settings.hooks.PreToolUse, 'the run guard stays in the same settings');
     assert.equal(args.includes('--add-dir'), false);
+    assert.ok(args[args.indexOf('-p') + 1].startsWith(`[Read directories] You may read these directories, and only read them:\n  - ${card}`));
   });
 
   it('adds no rule to a run without the argument', async () => {
@@ -163,5 +164,6 @@ describe('read directories of a run', () => {
     assert.equal(response.structuredContent.readDirs.applied, false);
     let args = await launchedArguments();
     assert.equal(args.some(arg => arg.includes(card)), false);
+    assert.ok(args.some(arg => arg.includes('Refused by the CLI permission layer of antigravity')), 'the run reads it before any tool call');
   });
 });

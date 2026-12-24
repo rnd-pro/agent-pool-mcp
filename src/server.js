@@ -23,14 +23,16 @@ import { runHistoryCleanup } from './runner/history-cleanup.js';
 import { getSystemLoad, recordRateLimitFromResult } from './runner/process-manager.js';
 import { VALID_PROVIDERS, isValidProvider, unknownProviderMessage } from './runner/provider-registry.js';
 import { defaultProvider, isProviderEnabled, resolveProvider } from './runner/provider-policy.js';
-import { auditApprovalMode, resolveExecutionRoute, routeRefusalResult } from './runner/execution-route.js';
+import { resolveExecutionRoute, routeRefusalResult } from './runner/execution-route.js';
 import { explicitModel, readModelRouting } from './runner/model-routing.js';
 import { CLAUDE_REASONING_EFFORTS, boundedEffort, reasoningEffortSource } from './runner/reasoning-effort.js';
 import { checkAttemptRoute, preflightAttempt } from './runner/launch-preflight.js';
 import { effortCheck } from './runner/codex-effective-effort.js';
 import { claudeRunGuard, isAuditGuard } from './runner/claude-run-guard.js';
 import { accessOfTaskScope, taskScopeOf } from './runner/agent-access.js';
-import { READ_DIRS_PROVIDER, readDirRefusal } from './runner/read-dirs.js';
+import { READ_DIRS_PROVIDER, readDirRefusal, readDirsIgnored, readDirsNotice } from './runner/read-dirs.js';
+import { mergeStringLists, runApprovalMode } from './runner/run-profile.js';
+import { narrowedToolList } from './runner/tool-record.js';
 import { describeRunLimit } from './runner/timeout-manager.js';
 import { unguardedWorkerRefusal } from './runner/worker-guard.js';
 import { getSlotLedger } from './runner/slot-ledger.js';
@@ -387,7 +389,6 @@ function isUnknownOpenCodeModel(provider, effectiveModel, knownIds) {
 const PROVIDER_REASONING_EFFORTS = {
   claude: new Set(CLAUDE_REASONING_EFFORTS),
 };
-const APPROVAL_MODES = new Set(['yolo', 'auto_edit', 'plan']);
 
 function normalizeReasoningEffort(value, provider = 'codex') {
   if (value !== undefined && value !== null) {
@@ -424,45 +425,8 @@ function normalizeServiceTier(value, provider = 'codex') {
   throw new Error(`serviceTier is only supported by Codex, not ${provider}`);
 }
 
-function normalizeApprovalMode(value) {
-  let normalized = typeof value === 'string' ? value.trim() : '';
-  return APPROVAL_MODES.has(normalized) ? normalized : null;
-}
-
-function approvalModeFromPolicy(policy) {
-  if (policy === 'read-only') return 'plan';
-  if (policy === 'read-write') return 'auto_edit';
-  if (policy === 'admin') return 'yolo';
-  return null;
-}
-
-function resourceGroupApprovalMode(resourceGroup) {
-  return normalizeApprovalMode(resourceGroup?.approval_mode ?? resourceGroup?.approvalMode)
-    ?? approvalModeFromPolicy(resourceGroup?.policy);
-}
-
 function profileOption(profile, camelName, snakeName) {
   return profile?.[camelName] ?? profile?.[snakeName] ?? profile?.profile?.[camelName] ?? profile?.profile?.[snakeName] ?? null;
-}
-
-function normalizeStringList(value) {
-  if (Array.isArray(value)) {
-    return value.map(item => typeof item === 'string' ? item.trim() : '').filter(Boolean);
-  }
-  if (typeof value === 'string') {
-    return value.split(',').map(item => item.trim()).filter(Boolean);
-  }
-  return [];
-}
-
-function mergeStringLists(...values) {
-  let merged = [];
-  for (let value of values) {
-    for (let item of normalizeStringList(value)) {
-      if (!merged.includes(item)) merged.push(item);
-    }
-  }
-  return merged;
 }
 
 function resolveRunProfile(profile, resourceGroup, agentDef) {
@@ -1024,20 +988,16 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   // direct call or a group profile the global stage route of the resource policy or the explicit model,
   // each checked against the policy (enabled provider, exact allowed model and tier, tool ceiling for
   // the permission mode, limits). Nothing below runs on a refused route.
-  const forcedMode = normalizeApprovalMode(approvalMode);
   const portalRoute = args.route && typeof args.route === 'object' ? args.route : null;
   const auditRun = isAuditGuard(claudeRunGuard({
     stage: portalRoute?.stage ?? args.stage ?? null,
     readOnly: args.read_only === true,
   }));
-  const resolvedMode = auditRun
-    ? auditApprovalMode([portalRoute, ...(args.resource_group_routes ?? []).map(entry => entry?.route)]
-      .map(route => route?.ceiling?.approvalMode))
-    : normalizeApprovalMode(args.approval_mode)
-      ?? (approvalMode === 'plan' ? forcedMode : null)
-      ?? resourceGroupApprovalMode(resourceGroup)
-      ?? forcedMode
-      ?? 'yolo';
+  const resolvedMode = runApprovalMode({ ...args, route: portalRoute }, {
+    audit: auditRun,
+    toolMode: approvalMode,
+    resourceGroup,
+  });
   const runtimeProfiles = portalRoute
     ? [{
       provider: portalRoute.provider,
@@ -1075,6 +1035,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       access: accessOfTaskScope(accessScope),
       workItemId: accessScope?.workItemId ?? null,
       commitDecisionCardId: accessScope?.commitDecisionCardId ?? null,
+      scope: accessScope,
     });
     // The standing effort of the stage caps the requested one; the record says what the run gets.
     const standing = isClaude ? runGuard.effort ?? null : null;
@@ -1412,18 +1373,24 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
           pushTaskEvent(taskId, {
             type: 'read_dirs_ignored',
             provider: profile.provider,
-            message: `${profile.provider} cannot limit a directory to reading: read_dirs is ignored.`,
+            message: readDirsIgnored(profile.provider),
             attempt: index + 1,
           });
         }
+        let attemptPrompt = switchedProvider ? (taskOpts.fallbackPrompt ?? taskOpts.prompt) : taskOpts.prompt;
+        let directoriesNotice = readDirsNotice(profile.provider, readDirs.dirs);
+        let withNotice = text => (directoriesNotice && text ? `${directoriesNotice}\n\n${text}` : text);
+        let allowedTools = mergeStringLists(args.allowedTools, args.allowed_tools, profile.allowedTools, taskOpts.allowedTools);
         let attemptOpts = {
           ...taskOpts,
           runGuard: attempt.runGuard,
-          prompt: switchedProvider ? (taskOpts.fallbackPrompt ?? taskOpts.prompt) : taskOpts.prompt,
+          prompt: withNotice(attemptPrompt),
+          fallbackPrompt: withNotice(taskOpts.fallbackPrompt),
           model: profile.model,
           reasoningEffort: profile.reasoningEffort,
           serviceTier: profile.serviceTier,
-          allowedTools: mergeStringLists(args.allowedTools, args.allowed_tools, profile.allowedTools, taskOpts.allowedTools),
+          allowedTools: accessScope?.working
+            ? narrowedToolList(allowedTools, accessScope.tools, profile.provider) : allowedTools,
           sessionId: switchedProvider ? undefined : taskOpts.sessionId,
           // The first attempt's native session id is the task id; a retry needs a fresh one.
           newSessionId: index === 0 ? taskId : randomUUID(),
@@ -1528,7 +1495,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   const waitInfo = admission.admitted ? '' : `\n\nWaiting for capacity, starts automatically: ${admission.message}${groupAlternatives}`;
   const readDirsApplied = starting.provider === READ_DIRS_PROVIDER;
   const readDirsInfo = readDirs.dirs.length && !readDirsApplied
-    ? `\n- **Read directories**: ignored, ${starting.provider} cannot limit a directory to reading`
+    ? `\n- **Read directories**: ignored, ${starting.provider} cannot limit a directory to reading (its CLI permission layer)`
     : '';
   const routeInfo = `\n- **Model**: ${starting.provider}/${starting.model ?? 'none'} (${starting.routing.source}: ${starting.routing.reason})`;
 

@@ -27,7 +27,7 @@ const BOARD_READ_OR_DELEGATE_ACTIONS = new Set([
 const CHILD_ITEM_KEYS = ['childItems', 'child_items', 'children', 'items', 'subtasks'];
 const MODEL_APPROVAL_KEYS = ['modelAuthorization', 'model_authorization'];
 const HUB_CALL_TOOL = 'call_tool';
-const PORTAL_SERVERS = new Set(['agent-portal', 'agent_portal_chat']);
+export const PORTAL_SERVERS = new Set(['agent-portal', 'agent_portal_chat']);
 const PLANNING_RECORD_PATCH_KEYS = new Set(['metadata', 'skillSelections', 'skill_selections']);
 const PROPOSAL_ACTIONS = new Set([
   'list_proposals',

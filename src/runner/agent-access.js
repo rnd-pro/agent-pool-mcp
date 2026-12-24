@@ -9,6 +9,7 @@
  * and the run starts without the Google credentials of the user's profile (an empty gcloud config, no
  * application default credentials). A script on disk that calls Google by itself, or an encoded command,
  * is not recognized: that part is measured only.
+ * The denied files stay denied for a working role (TaskScope `working`) while the agent scope is off.
  *
  * @module agent-pool/runner/agent-access
  */
@@ -18,11 +19,13 @@ import path from 'node:path';
 import { capabilityGrantOf } from '../capabilities/grant.js';
 import { readPortalConfig } from '../runtime/paths.js';
 import { consultationLayerOf } from './consultation-modes.js';
+import { toolRecordOf } from './tool-record.js';
 
 /**
  * @typedef {object} AgentAccess
  * @property {boolean} enforced the Portal's agent scope is on
  * @property {string[]} deniedIds Google file ids no agent run may name
+ * @property {boolean} [working] the run of a working role: deniedIds hold also while the agent scope is off
  */
 
 export const GOOGLE_HOSTS = /\b(?:[a-z0-9-]+\.)*googleapis\.com\b|\b(?:docs|drive|sheets|script)\.google\.com\b|\baccounts\.google\.com\/o\/oauth2\b/i;
@@ -63,11 +66,12 @@ export function trackerSpreadsheetIds(config = {}) {
  * The access policy of agent runs from the portal config.
  *
  * @param {object} config portal config
+ * @param {{working?: boolean}} [run] whether the run belongs to a working role
  * @returns {AgentAccess}
  */
-export function agentAccessFromConfig(config = {}) {
+export function agentAccessFromConfig(config = {}, { working = false } = {}) {
   let scope = config?.plugins?.['google-workspace']?.agentScope ?? {};
-  if (scope.enabled !== true) {
+  if (scope.enabled !== true && !working) {
     return {
       enforced: false,
       deniedIds: [],
@@ -78,17 +82,18 @@ export function agentAccessFromConfig(config = {}) {
     for (let id of trackerSpreadsheetIds(config)) denied.add(id);
   }
   return {
-    enforced: true,
+    enforced: scope.enabled === true,
     deniedIds: [...denied].filter(id => id.length >= MIN_ID_LENGTH),
   };
 }
 
 /**
  * @param {NodeJS.ProcessEnv} [env]
+ * @param {{working?: boolean}} [run]
  * @returns {AgentAccess}
  */
-export function readAgentAccess(env = process.env) {
-  return agentAccessFromConfig(readPortalConfig(env));
+export function readAgentAccess(env = process.env, run = {}) {
+  return agentAccessFromConfig(readPortalConfig(env), run);
 }
 
 /**
@@ -99,7 +104,7 @@ export function readAgentAccess(env = process.env) {
  * @returns {string|null}
  */
 export function deniedIdIn(value, access) {
-  if (!access?.enforced || !access.deniedIds?.length) return null;
+  if (!(access?.enforced || access?.working) || !access.deniedIds?.length) return null;
   let text = typeof value === 'string' ? value : JSON.stringify(value ?? '');
   return access.deniedIds.find(id => text.includes(id)) ?? null;
 }
@@ -112,10 +117,10 @@ export function deniedIdIn(value, access) {
  * @returns {string|null}
  */
 export function googleShellRefusal(command, access) {
-  if (!access?.enforced) return null;
   let text = String(command ?? '');
   let denied = deniedIdIn(text, access);
   if (denied) return `it names ${denied}, a file outside every agent route (task trackers are read and written only by the Portal's intake and reporting path)`;
+  if (!access?.enforced) return null;
   if (GOOGLE_HOSTS.test(text) || GOOGLE_LIBRARIES.test(text)) {
     return 'it calls Google directly; Google files are reached only through the Portal hub\'s Google tools, which apply the task\'s scope';
   }
@@ -161,6 +166,9 @@ export function accessEnv(access, runDir) {
  * @property {string[]} write Google products the route may write
  * @property {string[]} deny Google files no route of the task may name
  * @property {boolean} readOnly
+ * @property {boolean} working the run of a working role: not MAIN, an audit, a consultation or a chat of the owner
+ * @property {ToolRecord|null} [tools] the tools of the run (tool-record.js); it binds a working role
+ * @property {ReadFolder[]} [folders] local folders the run may read besides its working directory
  * @property {boolean} revisionGuard
  * @property {string} fingerprint
  * @property {string|null} [parentFingerprint] the initiator's scope of a consultation
@@ -170,10 +178,27 @@ export function accessEnv(access, runDir) {
  *   may invoke through the hub (capabilities/grant.js); a read-only holder keeps the read ones only
  */
 
+/**
+ * @typedef {import('./tool-record.js').ToolRecord} ToolRecord
+ *
+ * @typedef {object} ReadFolder
+ * @property {string} path
+ * @property {boolean} handedOver a folder handed over to the card: links out of it and writes into it are refused
+ */
+
 export const TASK_SCOPE_SCHEMA = 'task-scope/v1';
 
 function stringList(value) {
   return Array.isArray(value) ? value.filter(item => typeof item === 'string' && item) : [];
+}
+
+function readFolders(value) {
+  return (Array.isArray(value) ? value : [])
+    .filter(folder => typeof folder?.path === 'string' && folder.path)
+    .map(folder => ({
+      path: folder.path,
+      handedOver: folder.handedOver === true,
+    }));
 }
 
 /**
@@ -201,6 +226,9 @@ export function taskScopeOf(value) {
     write: scope.readOnly === true ? [] : stringList(scope.write),
     deny: stringList(scope.deny),
     readOnly: scope.readOnly === true,
+    working: scope.working === true && scope.readOnly !== true,
+    tools: toolRecordOf(scope.tools),
+    folders: readFolders(scope.folders),
     revisionGuard: scope.revisionGuard !== false,
     fingerprint: scope.fingerprint,
     parentFingerprint: typeof scope.parentFingerprint === 'string' ? scope.parentFingerprint : null,
@@ -217,7 +245,7 @@ export function taskScopeOf(value) {
  * @param {AgentAccess} [current] the config's policy now
  * @returns {AgentAccess}
  */
-export function accessOfTaskScope(scope, current = readAgentAccess()) {
+export function accessOfTaskScope(scope, current = readAgentAccess(process.env, { working: scope?.working === true })) {
   if (!scope) return current;
   return {
     enforced: scope.enforced || current.enforced,
@@ -225,6 +253,9 @@ export function accessOfTaskScope(scope, current = readAgentAccess()) {
       ...scope.deny,
       ...current.deniedIds,
     ])].filter(id => id.length >= MIN_ID_LENGTH),
+    ...(scope.working ? {
+      working: true,
+    } : {}),
   };
 }
 
@@ -243,6 +274,9 @@ export function consultationScope(scope, role) {
     stage: 'consult',
     write: [],
     readOnly: true,
+    working: false,
+    tools: null,
+    folders: [],
     parentFingerprint: scope.fingerprint,
     fingerprint: `${scope.fingerprint}:consult`,
   };
