@@ -48,6 +48,9 @@
  * reach Google directly and any call that names a denied file, and starts without the profile's Google
  * credentials.
  *
+ * Tool record (tool-record.js): a call of a hub tool that the task's record refuses is refused with the layer that
+ * decided. Handed-over folders (read-dirs.js): no link out of them and no write into them.
+ *
  * Suspension: a run with a control file stops at its next safe checkpoint once Agent Pool writes the file
  * (`suspend_task`, an owner pause): the hook refuses the next tool call before it starts and ends the turn
  * (`continue: false`), so no tool is cut off and Claude Code keeps the session for a resume.
@@ -96,7 +99,8 @@ import { readPortalConfig, readProjectsRoot } from '../runtime/paths.js';
 import { broadSearchRefusal, searchToolStarts } from './broad-search-guard.js';
 import { processStopRefusal, readProtectedProcesses } from './process-guard.js';
 import { takeWakes } from './run-wakes.js';
-import { readDirRules } from './read-dirs.js';
+import { FOLDER_TOOLS, handedFolderRefusal, READ_DIRS_PROVIDER, readDirRules } from './read-dirs.js';
+import { recordRefusal } from './tool-record.js';
 import { instructionExcludes } from './instruction-files.js';
 
 export { isReadOnlyCheckCommand, isReadOnlyCommand, isReadOnlyMcpCall };
@@ -172,6 +176,8 @@ export const SUSPEND_REACHED_SUFFIX = '.reached';
  * @property {number} [launcherPid] the process that starts the run: it, what is above it and its other children are protected
  * @property {string|null} [workItemId] the workflow card the run works on; the role choice may only target it
  * @property {string|null} [commitDecisionCardId] the card whose commit decision the orchestrator may make
+ * @property {{provider: string, record: import('./tool-record.js').ToolRecord}} [tools] the tool record that binds the run
+ * @property {string[]} [handedFolders] folders handed over to the card, for reading only
  */
 
 /** Command a pool-launched run uses to call the operation wrapper. */
@@ -204,6 +210,7 @@ export function readOperationGuard(env = process.env) {
  * @param {{mode: 'require', wrapper: string}|null} [run.operations] the operation guard (readOperationGuard)
  * @param {string|null} [run.workItemId] the workflow card the run works on; its role choice is the only card write allowed
  * @param {string|null} [run.commitDecisionCardId] the card the run's commit decision is open on (task scope)
+ * @param {import('./agent-access.js').TaskScope|null} [run.scope] the task scope, for its tool record and folders
  * @param {ReturnType<typeof readModelRouting>} [policy]
  * @returns {RunGuard}
  */
@@ -216,13 +223,25 @@ export function claudeRunGuard({
   operations = readOperationGuard(),
   workItemId = null,
   commitDecisionCardId = null,
+  scope = null,
 } = {}, policy = readModelRouting()) {
   let native = policy.nativeSubagents;
   let model = policy.models[provider]?.[native.tier] ?? null;
   let orchestrateOnly = Boolean(stage) && policy.orchestrateOnlyStages.includes(stage);
   let effort = standingEffort(policy, stage);
+  let handedFolders = provider === READ_DIRS_PROVIDER
+    ? (scope?.folders ?? []).filter(folder => folder.handedOver).map(folder => folder.path) : [];
   return {
     stage,
+    ...(scope?.working && scope.tools ? {
+      tools: {
+        provider,
+        record: refusingRecord(scope.tools, provider),
+      },
+    } : {}),
+    ...(handedFolders.length ? {
+      handedFolders,
+    } : {}),
     launcherPid: process.pid,
     ...(effort ? { effort } : {}),
     availableModels: provider === 'claude' ? claudeAvailableModels(policy) : null,
@@ -242,6 +261,14 @@ export function claudeRunGuard({
       maxPerRun: native.maxPerRun,
       types: native.types,
     } : null,
+  };
+}
+
+// The hook reads the guard from an environment variable: it needs the refused tools of its provider only.
+function refusingRecord(record, provider) {
+  return {
+    groups: record.groups.filter(group => group.provider === provider && !group.callable),
+    warnings: [],
   };
 }
 
@@ -299,14 +326,16 @@ export function runGuardHookCommand() {
  */
 export function hookMatchers(guard, controlFile = null) {
   if (controlFile || guard.consultation) return [ALL_TOOLS_MATCHER];
+  let everyMcpTool = guard.orchestrateOnly || guard.readOnly || guard.access?.enforced
+    || (guard.access?.working && guard.access.deniedIds.length > 0) || Boolean(guard.tools);
   return [...new Set([
     ...AGENT_TOOLS,
     ...SHELL_TOOLS,
     ...SEARCH_TOOLS,
-    ...(guard.orchestrateOnly || guard.readOnly ? [...WRITE_TOOLS, MCP_TOOL_MATCHER] : []),
-    ...(guard.access?.enforced ? [MCP_TOOL_MATCHER] : []),
-    ...(guard.workItemId && !guard.orchestrateOnly && !guard.readOnly && !guard.access?.enforced
-      ? [PORTAL_BOARD_MATCHER] : []),
+    ...(guard.orchestrateOnly || guard.readOnly ? WRITE_TOOLS : []),
+    ...(guard.handedFolders ? FOLDER_TOOLS : []),
+    ...(everyMcpTool ? [MCP_TOOL_MATCHER] : []),
+    ...(guard.workItemId && !everyMcpTool ? [PORTAL_BOARD_MATCHER] : []),
   ])];
 }
 
@@ -415,7 +444,20 @@ export function decideToolUse(event, guard, {
   return decidePolicy(event, guard, {
     admit,
     readProtected,
-  }) ?? decideBroadSearch(event, searchCwd, readRoot);
+  }) ?? decideRecord(event, guard) ?? decideBroadSearch(event, searchCwd, readRoot);
+}
+
+/**
+ * The tool record, after the run's own rules: a rule that explains the call better answers first.
+ *
+ * @param {{tool_name?: string, tool_input?: any}} event
+ * @param {RunGuard} guard
+ * @returns {string|null}
+ */
+function decideRecord(event, guard) {
+  if (!guard.tools) return null;
+  let refusal = recordRefusal(String(event?.tool_name ?? ''), event?.tool_input, guard.tools.record, guard.tools.provider);
+  return refusal ? `${RUN_GUARD_MARK} ${refusal}` : null;
 }
 
 /**
@@ -454,6 +496,8 @@ function decidePolicy(event, guard, { admit, readProtected }) {
   let tool = String(event?.tool_name ?? '');
   let accessRefusal = decideAccess(tool, event?.tool_input, guard);
   if (accessRefusal) return accessRefusal;
+  let folderRefusal = handedFolderRefusal(tool, event?.tool_input, guard.handedFolders, event?.cwd);
+  if (folderRefusal) return `${RUN_GUARD_MARK} ${folderRefusal}`;
   if (SHELL_TOOLS.includes(tool)) {
     let refusal = processStopRefusal(event?.tool_input?.command, readProtected);
     if (refusal) return `${RUN_GUARD_MARK} ${refusal}`;
@@ -513,7 +557,6 @@ function decidePolicy(event, guard, { admit, readProtected }) {
  * @returns {string|null}
  */
 function decideAccess(tool, input, guard) {
-  if (!guard.access?.enforced) return null;
   if (SHELL_TOOLS.includes(tool)) {
     let refusal = googleShellRefusal(input?.command ?? input?.ws?.url, guard.access);
     return refusal ? `${RUN_GUARD_MARK} This shell command is refused: ${refusal}.` : null;
