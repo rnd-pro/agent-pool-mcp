@@ -4,12 +4,13 @@
 // the fixture's own trees is ever signalled.
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { SlotLedger } from '../src/runner/slot-ledger.js';
+import { commandRunOn } from '../src/operations/checkout-commit.js';
 import { injectedSignals } from '../src/operations/host-signals.js';
 import { OperationLedger } from '../src/operations/operation-ledger.js';
 import { EXIT_NOT_STARTED, EXIT_TIMEOUT, EXIT_CANCELLED, runOperation } from '../src/operations/operation-runner.js';
@@ -86,6 +87,49 @@ describe('op run with controlled child processes', () => {
     }
     started = [];
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  describe('the commit a command ran on', () => {
+    let repo;
+    let git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+    let command = script => [NODE, '-e', script, TAG];
+    let ran = async (argv, cwd = repo) => {
+      let operations = makeOperations(path.join(dir, 'ledger'));
+      let result = await runOperation({ argv, cwd, profile: 'light-test', stdio: 'ignore', operations });
+      return { result, history: operations.history() };
+    };
+
+    beforeEach(() => {
+      repo = path.join(dir, 'repo');
+      fs.mkdirSync(path.join(repo, 'part'), { recursive: true });
+      git('init', '-q', '-b', 'main');
+      fs.writeFileSync(path.join(repo, 'part', 'file.txt'), 'one');
+      git('add', '-A');
+      git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base');
+    });
+
+    it('is recorded with the result, and found by the exact command', async () => {
+      let commit = git('rev-parse', 'HEAD');
+      await ran(command('process.exit(1)'));
+      let { result, history } = await ran(command('process.exit(0)'));
+      assert.equal(result.commit, commit);
+      assert.equal(commandRunOn(history, { commit, argv: command('process.exit(0)') }).exitReason, 'success');
+      assert.equal(commandRunOn(history, { commit, argv: command('process.exit(1)') }).exitReason, 'failed');
+      assert.equal(commandRunOn(history, { commit, argv: command('process.exit(2)') }), null);
+      assert.equal(commandRunOn(history, { commit: '0'.repeat(40), argv: command('process.exit(0)') }), null);
+      assert.doesNotMatch(JSON.stringify(history), /process\.exit/, 'the command itself is not stored');
+    });
+
+    it('is missing for a changed checkout, a subfolder, a folder without Git and a run that changes files', async () => {
+      let ok = command('process.exit(0)');
+      assert.equal((await ran(ok, path.join(repo, 'part'))).result.commit, null);
+      assert.equal((await ran(ok, dir)).result.commit, null);
+      assert.equal((await ran(command("require('fs').writeFileSync('left.txt', '')"))).result.commit, null);
+      assert.equal((await ran(ok)).result.commit, null, 'an untracked file');
+      fs.rmSync(path.join(repo, 'left.txt'));
+      fs.writeFileSync(path.join(repo, 'part', 'file.txt'), 'two');
+      assert.equal((await ran(ok)).result.commit, null, 'a changed file');
+    });
   });
 
   it('runs a command and records times, exit reason and peak usage in the history', async () => {

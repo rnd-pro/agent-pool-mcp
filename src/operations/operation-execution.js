@@ -9,6 +9,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { checkoutCommit } from './checkout-commit.js';
 import { WAKE_FILE } from './operation-ledger.js';
 import { identityOf, signalOwnedTree, treeMembers, treeUsage } from './process-identity.js';
 import { serviceDecision } from './shared-services.js';
@@ -38,6 +39,7 @@ const SIGNAL_NUMBERS = {
  * @property {number|null} cleanupMs
  * @property {object|null} usage peak RSS and CPU, CPU seconds, samples and sampling gaps
  * @property {object|null} cleanup what was left of the tree and what was signalled
+ * @property {string|null} commit the commit it ran on; null when the checkout was not clean before and after it
  * @property {boolean} duplicate the result is another request's with the same key
  * @property {boolean} adopted this request took over a waiter whose holder was gone
  */
@@ -114,6 +116,7 @@ export function emptyResult(leaseId, exitReason) {
     cleanupMs: null,
     usage: null,
     cleanup: null,
+    commit: null,
     duplicate: false,
     adopted: false,
   };
@@ -137,6 +140,7 @@ export function resultOf(entry, exitCode, { duplicate = false, adopted = false }
     cleanupMs: entry.cleanupMs,
     usage: entry.usage,
     cleanup: entry.cleanup,
+    commit: entry.commit ?? null,
     duplicate,
     adopted,
   };
@@ -148,7 +152,8 @@ export function resultOf(entry, exitCode, { duplicate = false, adopted = false }
  * @returns {Promise<OperationResult>}
  */
 export async function execute(context) {
-  let { argv, cwd, env, stdio, leaseId, operations, readTable, timeoutMs, cleanupGraceMs, heartbeatMs, sampleMs, abort, onEvent, adopted } = context;
+  let { argv, cwd, env, stdio, leaseId, operations, readTable, timeoutMs, cleanupGraceMs, heartbeatMs, sampleMs, abort, onEvent, adopted, commandHash } = context;
+  let commit = await checkoutCommit(cwd);
   let child;
   try {
     child = spawn(argv[0], argv.slice(1), {
@@ -303,6 +308,8 @@ export async function execute(context) {
   // Cleanup clock: whatever of the owned tree outlived the root.
   let cleanup = await cleanupTree(tree, readTable, cleanupGraceMs, stopRequested ? stopRequested.at : exitedAt);
   let cleanedAt = Date.now();
+  // A run that changed its checkout proves nothing about the commit.
+  if (commit && await checkoutCommit(cwd) !== commit) commit = null;
   let exitReason;
   let exitCode;
   if (stopRequested?.reason === 'idle_timeout') {
@@ -332,6 +339,8 @@ export async function execute(context) {
     cleanedAt,
     usage,
     cleanup,
+    commit,
+    commandHash,
   });
   onEvent({
     type: 'finished',
