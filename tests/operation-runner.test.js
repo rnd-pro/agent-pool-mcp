@@ -181,6 +181,24 @@ exec '${real}' "$@"
         assert.ok(Date.now() - began < 7000);
       });
 
+      for (let [name, waits] of Object.entries({
+        'waits for it': 'wait',
+        'ended before it': '',
+      })) {
+        it(`ends a child of a Git that ${name}`, { timeout: 15_000 }, async () => {
+          let pidFile = path.join(dir, 'child-pid');
+          fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
+sleep 30 &
+echo $! > '${pidFile}'
+${waits}
+`, { mode: 0o755 });
+          assert.equal(await checkoutCommit(repo, { limitMs: 1000 }), null);
+          let pid = Number(fs.readFileSync(pidFile, 'utf8'));
+          started.push(pid);
+          await waitFor(() => !aliveByPid(pid), 2000);
+        });
+      }
+
       for (let [name, cancel] of Object.entries({
         'an abort': ({ controller }) => controller.abort(),
         'a cancel in the ledger': ({ operations, leaseId }) => operations.cancel(leaseId),
