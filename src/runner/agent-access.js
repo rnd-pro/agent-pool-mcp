@@ -167,9 +167,9 @@ export function accessEnv(access, runDir) {
  * @property {string[]} deny Google files no route of the task may name
  * @property {boolean} readOnly
  * @property {boolean} working the run of a working role: not MAIN, an audit, a consultation or a chat of the owner
- * @property {boolean|null} [linkedOnly] the metadata and download tools reach only `taskFiles`; null in a scope written
+ * @property {boolean|null} [linkedOnly] the metadata and download tools reach only `releasedFiles`; null in a scope written
  *   before the field existed
- * @property {string[]} [unreleasedFiles] Google files the task text links to, without a trusted source for the link
+ * @property {string[]} [releasedFiles] the `taskFiles` whose link has a trusted source; none in a scope without the field
  * @property {ToolRecord|null} [tools] the tools of the run (tool-record.js); it binds a working role
  * @property {ReadFolder[]} [folders] local folders the run may read besides its working directory
  * @property {boolean} revisionGuard
@@ -231,7 +231,7 @@ export function taskScopeOf(value) {
     readOnly: scope.readOnly === true,
     working: scope.working === true,
     linkedOnly: typeof scope.linkedOnly === 'boolean' ? scope.linkedOnly : null,
-    unreleasedFiles: stringList(scope.unreleasedFiles),
+    releasedFiles: stringList(scope.releasedFiles),
     tools: toolRecordOf(scope.tools),
     folders: readFolders(scope.folders),
     revisionGuard: scope.revisionGuard !== false,

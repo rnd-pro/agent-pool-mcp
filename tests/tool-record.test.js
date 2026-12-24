@@ -167,13 +167,13 @@ describe('tool record of a run', () => {
     assert.equal(refusedTool(tools, 'google_docs_read_doc', 'claude'), null);
   });
 
-  it('keeps what the scope says of linked files, and an older scope says nothing', () => {
+  it('keeps what the scope says of linked files, and an older scope releases nothing', () => {
     let scope = scopeOf({
       linkedOnly: true,
-      unreleasedFiles: ['unreleased-document-001'],
+      releasedFiles: ['released-document-00001'],
     });
-    assert.deepEqual([scope.linkedOnly, scope.unreleasedFiles], [true, ['unreleased-document-001']]);
-    assert.deepEqual([scopeOf().linkedOnly, scopeOf().unreleasedFiles], [null, []]);
+    assert.deepEqual([scope.linkedOnly, scope.releasedFiles], [true, ['released-document-00001']]);
+    assert.deepEqual([scopeOf().linkedOnly, scopeOf().releasedFiles], [null, []]);
   });
 });
 
