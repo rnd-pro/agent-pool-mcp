@@ -483,6 +483,45 @@ describe('orchestrate-only stages', () => {
     for (let refusal of decide('agent-portal', { action: 'approve_proposal' })) assert.match(refusal, /Only reading MCP tools/);
   });
 
+  it('admits the known main_rights steps only on the orchestrate stage of the Portal', () => {
+    let guard = claudeRunGuard({
+      stage: 'orchestrate',
+    }, policy);
+    let consultation = {
+      mode: 'full-readonly',
+      resources: [],
+    };
+    let decide = (args, runGuard = guard, { server = 'agent-portal', name = 'main_rights' } = {}) => [
+      {
+        tool_name: `mcp__${server}__${name}`,
+        tool_input: args,
+      },
+      {
+        tool_name: `mcp__${server}__call_tool`,
+        tool_input: {
+          name,
+          arguments: args,
+        },
+      },
+    ].map(event => decideToolUse(event, runGuard, {
+      admit: admitted,
+    }));
+    for (let action of ['list', 'preview', 'prepare', 'apply', 'undo']) {
+      assert.deepEqual(decide({ action }), [null, null]);
+      for (let refusal of [
+        ...decide({ action }, guard, { server: 'other' }),
+        ...decide({ action }, guard, { name: 'main_rights_all' }),
+        ...decide({ action }, claudeRunGuard({ stage: 'scope' }, policy)),
+        ...decide({ action }, claudeRunGuard({ stage: 'audit', readOnly: true }, policy)),
+        ...decide({ action }, claudeRunGuard({ stage: 'execute', readOnly: true }, policy)),
+        ...decide({ action }, claudeRunGuard({ stage: 'orchestrate', readOnly: true, consultation }, policy)),
+      ]) assert.ok(refusal, action);
+    }
+    for (let args of [{}, { action: 'grant' }, { action: ['apply'] }, { action: '__proto__' }]) {
+      for (let refusal of decide(args)) assert.match(refusal, /Only reading MCP tools/);
+    }
+  });
+
   it('admits only typed stage requests for the orchestrator run card', () => {
     let scope = { stage: 'orchestrate', workItemId: 'card-1' };
     let guard = claudeRunGuard(scope, policy);

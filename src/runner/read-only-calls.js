@@ -34,6 +34,14 @@ const PROPOSAL_ACTIONS = new Set([
   'record_proposal',
   'revise_proposal',
 ]);
+const MAIN_RIGHTS_TOOL = 'main_rights';
+const MAIN_RIGHTS_ACTIONS = new Set([
+  'list',
+  'preview',
+  'prepare',
+  'apply',
+  'undo',
+]);
 const COMMIT_DECISION_ACTIONS = new Set([
   'commit_review',
   'commit_card',
@@ -175,6 +183,20 @@ export function isCommitDecisionCall(tool, input = {}, cardId = null) {
 export function isProposalCall(tool, input = {}) {
   let { server, name, args } = mcpCallTarget(tool, input);
   return PORTAL_SERVERS.has(server) && name === BOARD_TOOL && PROPOSAL_ACTIONS.has(String(args.action ?? ''));
+}
+
+/**
+ * Whether an MCP call is a known step of the Portal's `main_rights` tool. The Portal accepts it only from the live MAIN
+ * run and refuses and records every other orchestrator.
+ *
+ * @param {string} tool
+ * @param {object} [input]
+ * @returns {boolean}
+ */
+export function isMainRightsCall(tool, input = {}) {
+  let { server, name, args } = mcpCallTarget(tool, input);
+  return PORTAL_SERVERS.has(server) && name === MAIN_RIGHTS_TOOL
+    && typeof args.action === 'string' && MAIN_RIGHTS_ACTIONS.has(args.action);
 }
 
 const REQUEST_STAGE_TESTING_MODES = new Set([
