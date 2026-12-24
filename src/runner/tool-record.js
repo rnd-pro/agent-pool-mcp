@@ -30,6 +30,8 @@ const HUB_SERVER = 'mcp__agent-portal';
  * @property {string|null} layer the layer that decides, null when no layer has a rule
  * @property {string|null} reason
  * @property {string[]} names tool names as the hub lists them
+ * @property {number} [count] how many tools the decision covers when they are not named: it is information, and no layer
+ *   of the Portal applies it
  *
  * @typedef {object} ToolWarning
  * @property {string} code
@@ -62,6 +64,7 @@ export function toolRecordOf(value) {
         layer: text(group.layer),
         reason: text(group.reason),
         names: group.names.filter(text),
+        ...(Number.isInteger(group.count) ? { count: group.count } : {}),
       })),
     warnings: (Array.isArray(value.warnings) ? value.warnings : [])
       .filter(warning => text(warning?.code) && text(warning.name))
@@ -78,7 +81,7 @@ export function toolRecordOf(value) {
  * @returns {Array<{name: string, provider: string, callable: boolean, layer: string|null, reason: string|null}>}
  */
 export function toolEntries(record) {
-  return (record?.groups ?? []).flatMap(({ names, ...decision }) => names.map(name => ({
+  return (record?.groups ?? []).flatMap(({ names, count, ...decision }) => names.map(name => ({
     name,
     ...decision,
   })));

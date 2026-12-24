@@ -53,7 +53,7 @@ import { addSchedule, listSchedules, removeSchedule, getScheduledResults, getDae
 import { createPipeline, listPipelines, runPipeline, getRun, listRuns, cancelRun, signalStepComplete, bounceBack } from './scheduler/pipeline.js';
 import {
   boundRoleProfiles, createGroup, listGroups, getGroup, deleteGroup, getGroupNextProfile,
-  groupProfileEffort, groupRoleKey, resolveGroupRole, roleFallbackProfiles,
+  groupProfileEffort, resolveRunGroup, roleFallbackProfiles,
 } from './tools/groups.js';
 import { sendMessage, getMessages } from './tools/messaging.js';
 import { saveScript, listScripts } from './tools/scripts.js';
@@ -920,21 +920,18 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     || args.resourceGroup
     || (hasExplicitRuntimeRoute ? null : agentDef?.resourceGroup)
     || null;
-  const rawResourceGroup = resourceGroupName ? getGroup(cwd, resourceGroupName) : null;
   const columnRole = args.resource_group_role;
-  const resourceGroupRole = groupRoleKey(
-    rawResourceGroup,
-    columnRole,
-    args.stage || args.role || args.agent || args.agent_slug,
-    args.agent_slug || args.agent,
-  );
+  const {
+    raw: rawResourceGroup,
+    role: resourceGroupRole,
+    group: resourceGroup,
+  } = resolveRunGroup(cwd, resourceGroupName, args);
   if (rawResourceGroup && columnRole && !boundRoleProfiles(rawResourceGroup.roles?.[resourceGroupRole]).length) {
     return {
       isError: true,
       content: [{ type: 'text', text: 'Resource group requires an explicit profile for role ' + resourceGroupRole + '.' }],
     };
   }
-  const resourceGroup = rawResourceGroup ? resolveGroupRole(rawResourceGroup, resourceGroupRole) : null;
   // Read the current binding again before spending quota. An old planning record cannot widen it.
   let choice = args.resource_group_choice;
   let selectedProfile = null;

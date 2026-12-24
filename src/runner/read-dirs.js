@@ -4,9 +4,10 @@
  * access and loads no skills, commands or agents from the directory. Other providers have no such rule and
  * ignore the argument, and readDirsNotice tells the run so before its first tool call.
  *
- * A folder handed over to a card (TaskScope `folders`) is also held by the run guard: a file tool is judged by the real
- * path, so a link out of the folder is refused, and so are writes into it. A shell command is judged by its text: a
- * script that builds the path itself is not recognized.
+ * A folder handed over to a card (TaskScope `folders`, its real path when the run started) is also held by the run guard:
+ * a file tool is judged by the real path, so a link out of the folder is refused, and so are writes into it. A shell
+ * command is refused only when its text names the folder: a relative path or a script is not recognized. The Portal
+ * compares the folder after the run and reports a change.
  *
  * @module agent-pool/runner/read-dirs
  */
@@ -16,6 +17,9 @@ import path from 'node:path';
 import { isReadOnlyCommand } from './read-only-shell.js';
 
 export const READ_DIRS_PROVIDER = 'claude';
+
+// The letter case of a path means nothing on the default file systems of these platforms.
+const CASELESS = ['darwin', 'win32'].includes(process.platform);
 
 // Characters a permission rule reads as a pattern or as its own syntax, and control characters.
 const RULE_CHARACTERS = /[*?[\]{}()\\\p{Cc}]/u;
@@ -67,6 +71,25 @@ export function isInside(dir, target) {
   return relative === '' || (relative.split(path.sep)[0] !== '..' && !path.isAbsolute(relative));
 }
 
+function caseKey(text) {
+  return CASELESS ? text.toLowerCase() : text;
+}
+
+function lies(dir, target) {
+  return isInside(caseKey(dir), caseKey(target));
+}
+
+// The path a file tool starts from; a Glob pattern can name it itself, up to its first wildcard.
+function toolTarget(tool, input, argument, cwd) {
+  let value = typeof input?.[argument] === 'string' ? input[argument] : '';
+  if (tool === 'Glob' && typeof input?.pattern === 'string') {
+    let segments = input.pattern.split('/');
+    let wildcard = segments.findIndex(segment => /[*?[{]/.test(segment));
+    return path.resolve(cwd ?? path.sep, value, (wildcard < 0 ? segments : segments.slice(0, wildcard)).join('/') || (input.pattern.startsWith('/') ? '/' : '.'));
+  }
+  return value ? path.resolve(cwd ?? path.sep, value) : null;
+}
+
 /**
  * The real path of a file, or of its nearest existing parent with the rest appended.
  * @param {string} target
@@ -86,7 +109,7 @@ function realPath(target) {
  *
  * @param {string} tool
  * @param {any} input
- * @param {string[]|null|undefined} folders
+ * @param {string[]|null|undefined} folders their real paths when the run started
  * @param {string|undefined} cwd the run's working directory
  * @returns {string|null}
  */
@@ -94,23 +117,22 @@ export function handedFolderRefusal(tool, input, folders, cwd) {
   if (!folders?.length) return null;
   if (typeof input?.command === 'string') {
     let home = process.env.HOME;
-    let named = folders.find(dir => [dir, realPath(dir)].some(name => input.command.includes(name)
-      || (home && isInside(home, name) && ['~', '$HOME', '${HOME}'].some(short => input.command.includes(`${short}/${path.relative(home, name)}`)))));
+    let command = caseKey(input.command);
+    let named = folders.find(dir => command.includes(caseKey(dir))
+      || (home && isInside(home, dir) && ['~', '$HOME', '${HOME}'].some(short => command.includes(caseKey(`${short}/${path.relative(home, dir)}`)))));
     if (!named || isReadOnlyCommand(input.command)) return null;
     return `${named} was handed over for reading: only read-only shell commands without redirections may name it. Read its files first, then write in your own checkout without naming the folder.`;
   }
   let argument = READING_TOOLS[tool] ?? WRITING_TOOLS[tool];
-  let value = argument ? input?.[argument] : null;
-  if (typeof value !== 'string' || !value) return null;
-  let target = path.resolve(cwd ?? path.sep, value);
+  let target = argument ? toolTarget(tool, input, argument, cwd) : null;
+  if (!target) return null;
   let real = realPath(target);
-  let realFolders = folders.map(realPath);
-  let reaches = realFolders.some(dir => isInside(dir, real));
-  let named = folders.find(dir => isInside(dir, target));
+  let reaches = folders.some(dir => lies(dir, real));
+  let named = folders.some(dir => lies(dir, target));
   if (WRITING_TOOLS[tool]) {
-    return named || reaches ? `${value} is in a folder that was handed over for reading; nothing may be written there.` : null;
+    return named || reaches ? `${target} is in a folder that was handed over for reading; nothing may be written there.` : null;
   }
-  return named && !reaches ? `${value} is a link that leaves the folder handed over for reading.` : null;
+  return named && !reaches ? `${target} is reached through a link that leaves the folder handed over for reading.` : null;
 }
 
 /**

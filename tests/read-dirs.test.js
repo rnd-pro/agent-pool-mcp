@@ -132,6 +132,35 @@ describe('read directories of a run', () => {
     assert.ok(args[args.indexOf('-p') + 1].startsWith(`[Read directories] You may read these directories, and only read them:\n  - ${card}`));
   });
 
+  it('starts a working role with its allowed tools narrowed by the record, and another run with its own list', async () => {
+    let allowed_tools = ['google_docs_read_doc', 'google_docs_search'].map(name => `mcp__agent-portal__${name}`);
+    for (let working of [true, false]) {
+      let response = await delegate({
+        provider: 'claude',
+        allowed_tools,
+        access_scope: {
+          schema: 'task-scope/v1',
+          fingerprint: 'f1',
+          stage: 'orchestrate',
+          working,
+          tools: {
+            groups: [{
+              provider: 'claude',
+              callable: false,
+              layer: 'google_scope',
+              reason: 'nothing is linked',
+              names: ['google_docs_search'],
+            }],
+          },
+        },
+      });
+      assert.ok(!response.isError, response.content[0].text);
+      let args = await launchedArguments();
+      assert.equal(args.includes(allowed_tools[0]), true);
+      assert.equal(args.includes(allowed_tools[1]), !working, `working=${working}`);
+    }
+  });
+
   it('adds no rule to a run without the argument', async () => {
     let response = await delegate({
       provider: 'claude',

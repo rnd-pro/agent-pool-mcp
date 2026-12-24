@@ -118,16 +118,62 @@ describe('tool record of a run', () => {
     assert.deepEqual(narrowedToolList(['mcp__agent-portal__google_docs_search'], null, 'claude'), ['mcp__agent-portal__google_docs_search']);
   });
 
-  it('binds working roles only: a read-only run and a consultation carry no binding record', () => {
+  it('binds working roles only, a read-only one too: an audit and a consultation carry no binding record', () => {
+    let research = guardOf(scopeOf({
+      readOnly: true,
+    }), {
+      readOnly: true,
+    });
+    assert.ok(research.tools);
+    assert.match(decide(research, 'mcp__agent-portal__google_docs_read_doc', { documentId: TRACKER }), /outside every agent route/);
     let audit = scopeOf({
       stage: 'audit',
       readOnly: true,
+      working: false,
     });
     assert.equal(audit.working, false);
     assert.equal(guardOf(audit, { readOnly: true }).tools, undefined);
     let consult = consultationScope(scopeOf(), 'peer-reviewer');
     assert.equal(consult.working, false);
     assert.equal(consult.tools, null);
+    assert.equal(consult.linkedOnly, false);
+  });
+
+  it('reaches the hook by itself, without a denied file or another rule for connected tools', () => {
+    let guard = guardOf(scopeOf(), {
+      access: {
+        enforced: false,
+        deniedIds: [],
+      },
+    });
+    assert.ok(hookMatchers(guard).includes('mcp__.*'));
+    assert.equal(hookMatchers({ ...guard, tools: undefined }).includes('mcp__.*'), false);
+  });
+
+  it('keeps a count of tools it does not name, and refuses none of them by it', () => {
+    let { tools } = scopeOf({
+      tools: {
+        groups: [{
+          provider: 'claude',
+          callable: false,
+          layer: 'role_list',
+          reason: 'the role has no list',
+          names: [],
+          count: 7,
+        }],
+      },
+    });
+    assert.equal(tools.groups[0].count, 7);
+    assert.equal(refusedTool(tools, 'google_docs_read_doc', 'claude'), null);
+  });
+
+  it('keeps what the scope says of linked files, and an older scope says nothing', () => {
+    let scope = scopeOf({
+      linkedOnly: true,
+      unreleasedFiles: ['unreleased-document-001'],
+    });
+    assert.deepEqual([scope.linkedOnly, scope.unreleasedFiles], [true, ['unreleased-document-001']]);
+    assert.deepEqual([scopeOf().linkedOnly, scopeOf().unreleasedFiles], [null, []]);
   });
 });
 
@@ -137,7 +183,7 @@ describe('denied files with the agent scope off', () => {
     assert.match(decide(working, 'mcp__agent-portal__google_docs_read_doc', { documentId: TRACKER }), /outside every agent route/);
     assert.match(decide(working, 'Bash', { command: `grep ${TRACKER} notes.txt` }), /outside every agent route/);
     assert.equal(googleShellRefusal('gcloud auth list', working.access), null, 'only the deny list outlives the switch');
-    for (let scope of [scopeOf({ stage: 'audit', readOnly: true }), consultationScope(scopeOf(), 'peer-reviewer'), scopeOf({ stage: null, working: false })]) {
+    for (let scope of [scopeOf({ stage: 'audit', readOnly: true, working: false }), consultationScope(scopeOf(), 'peer-reviewer'), scopeOf({ stage: null, working: false })]) {
       let access = accessOfTaskScope(scope, agentAccessFromConfig(CONFIG));
       assert.equal(googleShellRefusal(`grep ${TRACKER} notes.txt`, access), null);
     }
@@ -183,7 +229,31 @@ describe('folders handed over to a card', () => {
     assert.equal(decide(guard(), 'Read', { file_path: path.join(folder, 'notes.md') }, checkout), null);
     assert.match(decide(guard(), 'Read', { file_path: path.join(folder, 'out', 'secret.md') }, checkout), /link that leaves/);
     assert.match(decide(guard(), 'Grep', { path: path.join(folder, 'out'), pattern: 'x' }, checkout), /link that leaves/);
+    assert.match(decide(guard(), 'Glob', { pattern: `${folder}/out/*` }, checkout), /link that leaves/);
+    assert.match(decide(guard(), 'Glob', { path: folder, pattern: 'out/**/*.md' }, checkout), /link that leaves/);
+    for (let input of [{ pattern: `${folder}/*.md` }, { path: folder, pattern: '**/*.md' }, { pattern: '**/*.md' }]) {
+      assert.equal(decide(guard(), 'Glob', input, checkout), null, JSON.stringify(input));
+    }
     assert.ok(hookMatchers(guard()).includes('Read'));
+  });
+
+  it('are the folders the run started with: a link put in their place later opens nothing', () => {
+    let started = guard();
+    fs.rmSync(folder, {
+      recursive: true,
+    });
+    fs.symlinkSync(path.join(root, 'private'), folder);
+    assert.match(decide(started, 'Read', { file_path: path.join(folder, 'secret.md') }, checkout), /link that leaves/);
+    assert.match(decide(started, 'Grep', { path: folder, pattern: 'x' }, checkout), /link that leaves/);
+    assert.match(decide(started, 'Write', { file_path: path.join(folder, 'new.md') }, checkout), /nothing may be written/);
+  });
+
+  it('are the same in another letter case where the file system does not tell them apart', { skip: !['darwin', 'win32'].includes(process.platform) }, () => {
+    let other = folder.toUpperCase();
+    assert.match(decide(guard(), 'Read', { file_path: path.join(other, 'out', 'secret.md') }, checkout), /link that leaves/);
+    assert.equal(decide(guard(), 'Read', { file_path: path.join(other, 'notes.md') }, checkout), null);
+    assert.match(decide(guard(), 'Write', { file_path: path.join(other, 'new.md') }, checkout), /nothing may be written/);
+    assert.match(decide(guard(), 'Bash', { command: `touch ${other}/new.md` }, checkout), /only read-only shell commands/);
   });
 
   it('cannot be written, by a file tool, through a link into them or by a shell command that names them', () => {
@@ -208,6 +278,7 @@ describe('folders handed over to a card', () => {
       operations: null,
       scope: scopeOf({
         readOnly: true,
+        working: false,
         folders: [{
           path: folder,
           handedOver: true,
