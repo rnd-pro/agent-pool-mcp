@@ -27,7 +27,7 @@ import { planGrants } from './lease-scheduler.js';
 import { readHostResourcesPolicy } from './profiles.js';
 import { processExists, readProcessTable } from './process-identity.js';
 import { sweepLeases } from './lease-reconcile.js';
-import { appendHistory, historyEntry, keyHash, portList, publicLease, readHistory, readHistoryState, readLedgerFile, sanitizeLabel } from './operation-records.js';
+import { appendHistory, historyEntry, keyHash, portList, publicLease, readHistory, readLedgerFile, readWaitHistory, sanitizeLabel } from './operation-records.js';
 
 export { HISTORY_FILE, keyHash, publicLease, sanitizeLabel } from './operation-records.js';
 
@@ -444,8 +444,8 @@ export class OperationLedger {
     return readHistory(this.dir);
   }
 
-  /** @returns {number|null} the history lacks waits that ended up to then; null when none was cut */
-  historyCompleteFrom() {
-    return readHistoryState(this.dir, this.policy().historyLimit).waitsCompleteFrom;
+  /** The waits of the finished operations, for the list of waits only. */
+  waitHistory() {
+    return readWaitHistory(this.dir, this.policy().historyLimit);
   }
 }

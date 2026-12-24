@@ -10,11 +10,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { readStateJson } from '../isolation/state-file.js';
-import { endCapacityWait } from '../runner/capacity-wait.js';
+import { cleanCapacityWait, endCapacityWait } from '../runner/capacity-wait.js';
 
 export const HISTORY_FILE = 'operation-history.json';
-/** An entry whose wait ended within this time outlives newer entries without a wait. */
+/** The wait of an entry that left the history is kept this long. */
 const WAIT_HISTORY_MS = 24 * 60 * 60_000;
+/** Most waits kept with their records, whatever the history limit is. */
+export const WAIT_LIMIT = 400;
 
 /**
  * @param {string} key
@@ -170,68 +172,128 @@ export function historyEntry(lease, result, now) {
 }
 
 /**
- * The history and from when its waits are complete. A full history of a version that did not note its cuts is
- * complete from its oldest entry at most.
- * @param {string} dir ledger directory
- * @param {number} [limit] the entries such a version kept
- * @returns {{entries: object[], waitsCompleteFrom: number|null}} oldest first; null when no wait was cut. A damaged
- *   history throws (CorruptStateError) instead of reading as empty
+ * The wait of a finished operation without anything that says how it ended: no proof can be read from it.
+ * @typedef {object} HistoryWait
+ * @property {string} leaseId
+ * @property {number} startedAt
+ * @property {number|null} endedAt null when an older version did not record it
+ * @property {import('../runner/capacity-wait.js').CapacityWait|null} capacityWait null for an older version
  */
-export function readHistoryState(dir, limit = Infinity) {
-  let { entries, waitsCompleteFrom } = readStateJson(path.join(dir, HISTORY_FILE), {
+
+/**
+ * @param {string} dir ledger directory
+ * @returns {{entries: object[], waits?: HistoryWait[], waitsCompleteFrom?: number|null}} a damaged history throws
+ *   (CorruptStateError) instead of reading as empty
+ */
+function readHistoryFile(dir) {
+  return readStateJson(path.join(dir, HISTORY_FILE), {
     empty: () => ({ entries: [] }),
     valid: data => Array.isArray(data?.entries),
     label: 'operation history',
   });
-  if (waitsCompleteFrom === undefined && entries.length >= limit) waitsCompleteFrom = entries[0]?.endedAt;
-  return {
-    entries,
-    waitsCompleteFrom: waitsCompleteFrom ?? null,
-  };
 }
 
 /**
  * @param {string} dir ledger directory
- * @returns {object[]} oldest first
+ * @returns {object[]} the newest entries without a gap, oldest first
  */
 export function readHistory(dir) {
-  return readHistoryState(dir).entries;
+  return readHistoryFile(dir).entries;
 }
 
 /**
- * When the entry's operation stopped waiting, or null when it did not wait.
  * @param {any} entry
- * @returns {number|null}
+ * @returns {HistoryWait[]} none when the operation did not wait
  */
-function waitEnd(entry) {
-  if (entry?.capacityWait) return entry.capacityWait.endedAt ?? null;
-  return entry?.waitReasons?.length && entry.queueMs ? entry.requestedAt + entry.queueMs : null;
+function waitOf(entry) {
+  let capacityWait = cleanCapacityWait(entry?.capacityWait);
+  if (!capacityWait && !entry?.waitReasons?.length) return [];
+  let startedAt = capacityWait?.startedAt ?? entry.requestedAt;
+  let queueEnd = entry.grantedAt ?? (entry.queueMs ? entry.requestedAt + entry.queueMs : null);
+  let endedAt = capacityWait ? capacityWait.endedAt : queueEnd;
+  return Number.isFinite(startedAt) && endedAt !== startedAt ? [{
+    leaseId: entry.leaseId,
+    startedAt,
+    endedAt,
+    capacityWait,
+  }] : [];
 }
 
 /**
- * Append entries and cut the history (call under the ledger lock). The newest `limit` entries always stay: a repeated
- * request and the proof of a commit's tests read them. Of the older ones those whose wait ended within
- * WAIT_HISTORY_MS stay too, at most `limit` more; the time of the last wait cut is noted.
+ * The time that decides how long a wait is kept.
+ * @param {HistoryWait} wait
+ * @returns {number}
+ */
+function waitTime(wait) {
+  return wait.endedAt ?? wait.startedAt;
+}
+
+/**
+ * The waits kept beside the entries, and from when all of them are there. A full history of a version that did not
+ * note its cuts is complete from its oldest entry at most.
+ * @param {{entries: object[], waits?: HistoryWait[], waitsCompleteFrom?: number|null}} file
+ * @param {number} limit
+ * @returns {{waits: HistoryWait[], completeFrom: number|null}}
+ */
+function keptWaits({ entries, waits, waitsCompleteFrom }, limit) {
+  let noted = waitsCompleteFrom === undefined && entries.length >= limit ? entries[0]?.endedAt : waitsCompleteFrom;
+  return {
+    waits: Array.isArray(waits) ? waits.filter(wait => Number.isFinite(wait?.startedAt)) : [],
+    completeFrom: Number.isFinite(noted) ? noted : null,
+  };
+}
+
+/**
+ * The waits of entries that have none beside them: written by an older version, or cut.
+ * @param {object[]} entries
+ * @param {HistoryWait[]} waits
+ * @returns {HistoryWait[]}
+ */
+function waitsWithoutRecord(entries, waits) {
+  let kept = new Set(waits.map(wait => wait.leaseId));
+  return entries.flatMap(waitOf).filter(wait => !kept.has(wait.leaseId));
+}
+
+/**
+ * The waits of the finished operations, for the list of waits only.
+ * @param {string} dir ledger directory
+ * @param {number} limit the entries the history keeps
+ * @returns {{waits: HistoryWait[], completeFrom: number|null}} null when no wait was cut
+ */
+export function readWaitHistory(dir, limit) {
+  let file = readHistoryFile(dir);
+  let { waits, completeFrom } = keptWaits(file, limit);
+  return {
+    waits: [...waitsWithoutRecord(file.entries, waits), ...waits],
+    completeFrom,
+  };
+}
+
+/**
+ * Append entries and keep the newest `limit` (call under the ledger lock). A repeated request and the proof of a
+ * commit's tests take the newest matching entry, so the entries have no gaps. The waits are kept beside them: those
+ * of the kept entries and of the last WAIT_HISTORY_MS, at most WAIT_LIMIT; the end of the last one cut is noted.
  * @param {string} dir
  * @param {object[]} entries
  * @param {number} limit
  * @param {number} [now]
  */
 export function appendHistory(dir, entries, limit, now = Date.now()) {
-  let stored = readHistoryState(dir, limit);
-  let all = [...stored.entries, ...entries];
-  let older = all.slice(0, -limit);
-  let kept = older.filter((entry) => {
-    let end = waitEnd(entry);
-    return end !== null && end >= now - WAIT_HISTORY_MS;
-  }).slice(-limit);
-  let cut = older.filter(entry => !kept.includes(entry)).map(waitEnd).filter(Number.isFinite);
-  let waitsCompleteFrom = [stored.waitsCompleteFrom, ...cut].reduce((latest, end) => end > (latest ?? -Infinity) ? end : latest, null);
+  let stored = readHistoryFile(dir);
+  let newest = [...stored.entries, ...entries].slice(-limit);
+  let { waits, completeFrom } = keptWaits(stored, limit);
+  let left = waitsWithoutRecord(stored.entries, waits).filter(wait => waitTime(wait) > (completeFrom ?? -Infinity));
+  let all = [...waits, ...left, ...entries.flatMap(waitOf)];
+  let ids = new Set(newest.map(entry => entry.leaseId));
+  let isKept = wait => ids.has(wait.leaseId) || waitTime(wait) >= now - WAIT_HISTORY_MS;
+  let kept = all.filter(isKept);
+  let cut = [...all.filter(wait => !isKept(wait)), ...kept.slice(0, -WAIT_LIMIT)];
   let file = path.join(dir, HISTORY_FILE);
   let tmp = `${file}.tmp.${process.pid}`;
   fs.writeFileSync(tmp, JSON.stringify({
-    entries: [...kept, ...all.slice(-limit)],
-    waitsCompleteFrom,
+    entries: newest.map(({ capacityWait: _record, ...entry }) => entry),
+    waits: kept.slice(-WAIT_LIMIT),
+    waitsCompleteFrom: cut.reduce((latest, wait) => Math.max(latest ?? -Infinity, waitTime(wait)), completeFrom),
   }), { mode: 0o600 });
   fs.renameSync(tmp, file);
 }

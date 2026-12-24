@@ -8,7 +8,8 @@ import path from 'node:path';
 
 import { injectedSignals } from '../src/operations/host-signals.js';
 import { ADOPTION_WINDOW_MS, OperationLedger, publicLease } from '../src/operations/operation-ledger.js';
-import { appendHistory, readHistoryState } from '../src/operations/operation-records.js';
+import { commandHash, commandRunOn } from '../src/operations/checkout-commit.js';
+import { appendHistory, readHistory, readWaitHistory, WAIT_LIMIT } from '../src/operations/operation-records.js';
 import { resolveHostResourcesPolicy, resolveVector } from '../src/operations/profiles.js';
 import { admitAgent, adoptOrphanWaiters, releaseAgent, writeWaiterSpec } from '../src/runner/admission-queue.js';
 import { cleanCapacityWait, continueCapacityWait, endCapacityWait, guardRecord, PHASE_LIMIT, phaseCount } from '../src/runner/capacity-wait.js';
@@ -499,42 +500,116 @@ describe('capacity waits of operations', () => {
       endedAt,
       capacityWait: waited ? { startedAt: endedAt - 500, endedAt: endedAt - 400, attempts: 1, phases: [] } : null,
     });
-    let ids = () => readHistoryState(dir).entries.map(item => item.leaseId);
+    let file = () => JSON.parse(fs.readFileSync(path.join(dir, 'operation-history.json'), 'utf8'));
+    let ids = () => readHistory(dir).map(item => item.leaseId);
+    let waitIds = limit => readWaitHistory(dir, limit).waits.map(item => item.leaseId);
+    let completeFrom = limit => readWaitHistory(dir, limit).completeFrom;
 
-    it('keeps the waits of 24 hours when it is cut, entries without a wait go first', () => {
+    it('returns the newest entries without a gap, and keeps the cut waits of 24 hours apart', () => {
       let now = 10 * DAY;
       appendHistory(dir, [entry('old', now - DAY - 1000, true), entry('wait-1', now - 5000, true), entry('plain-1', now - 4000, false), entry('wait-2', now - 3000, true)], 3, now);
       assert.deepEqual(ids(), ['wait-1', 'plain-1', 'wait-2']);
-      assert.equal(readHistoryState(dir).waitsCompleteFrom, now - DAY - 1400, 'a wait left the history');
+      assert.equal(completeFrom(3), now - DAY - 1400, 'a wait was cut');
       appendHistory(dir, [entry('plain-2', now, false), entry('plain-3', now, false), entry('plain-4', now, false)], 3, now);
-      assert.deepEqual(ids(), ['wait-1', 'wait-2', 'plain-2', 'plain-3', 'plain-4'], 'the newest entries always stay');
-      assert.equal(readHistoryState(dir).waitsCompleteFrom, now - DAY - 1400);
+      assert.deepEqual(ids(), ['plain-2', 'plain-3', 'plain-4']);
+      assert.deepEqual(waitIds(3), ['wait-1', 'wait-2']);
+      assert.equal(completeFrom(3), now - DAY - 1400);
+      assert.ok(readHistory(dir).every(item => !('capacityWait' in item)), 'an entry is what it was without the records');
       appendHistory(dir, [entry('plain-5', now + DAY, false)], 3, now + DAY);
-      assert.deepEqual(ids(), ['plain-3', 'plain-4', 'plain-5'], 'after 24 hours the waits go too');
-      assert.equal(readHistoryState(dir).waitsCompleteFrom, now - 3400);
+      assert.deepEqual(waitIds(3), [], 'after 24 hours they go');
+      assert.equal(completeFrom(3), now - 3400);
     });
 
-    it('keeps a wait an older version recorded without its readings', () => {
+    it('proves nothing with a success that waited once a later failure left the history', () => {
+      let commit = 'a'.repeat(40);
+      let argv = ['npm', 'test'];
+      let run = { commandHash: commandHash(argv), commit, startCommit: commit };
       let now = 10 * DAY;
+      appendHistory(dir, [{ ...entry('success', now, true), ...run, exitReason: 'success', exitCode: 0 }], 200, now);
+      appendHistory(dir, [{ ...entry('failure', now + 1, false), ...run, exitReason: 'failed', exitCode: 1 }], 200, now + 1);
+      assert.equal(commandRunOn(readHistory(dir), { commit, argv }).leaseId, 'failure');
+      for (let index = 0; index < 200; index += 1) appendHistory(dir, [entry(`later-${index}`, now + 2 + index, false)], 200, now + 2 + index);
+      assert.equal(commandRunOn(readHistory(dir), { commit, argv }), null);
+      assert.deepEqual(waitIds(200), ['success'], 'its wait is still listed');
+      let [kept] = file().waits;
+      assert.deepEqual(Object.keys(kept).sort(), ['capacityWait', 'endedAt', 'leaseId', 'startedAt']);
+      assert.equal(commandRunOn(file().waits, { commit, argv }), null);
+    });
+
+    it('bounds the kept waits by a fixed number, whatever the history limit is', () => {
+      let now = 10 * DAY;
+      let count = WAIT_LIMIT + 5;
+      let many = Array.from({ length: count }, (_, index) => ({ ...entry(`w-${index}`, now + index, true), requestedAt: now + index - 500, grantedAt: now + index - 400, waitReasons: ['host_cpu'] }));
+      appendHistory(dir, many, 10_000, now + count);
+      let { waits } = file();
+      assert.deepEqual([waits.length, waits[0].leaseId, waits.at(-1).leaseId], [WAIT_LIMIT, 'w-5', `w-${count - 1}`]);
+      assert.equal(ids().length, count);
+      assert.equal(completeFrom(10_000), now + 4 - 400);
+      let listed = readWaitHistory(dir, 10_000).waits;
+      assert.deepEqual([listed.length, listed.filter(wait => !wait.capacityWait).length], [count, 5], 'an entry still tells that it waited');
+      appendHistory(dir, [entry('plain', now + count, false)], 10_000, now + count);
+      assert.equal(file().waits[0].leaseId, 'w-5', 'a cut wait does not come back');
+    });
+
+    it('keeps the record of an entry that is still in the history after 24 hours', () => {
+      let now = 10 * DAY;
+      appendHistory(dir, [entry('wait-1', now, true)], 2, now);
+      appendHistory(dir, [entry('plain-1', now + 3 * DAY, false)], 2, now + 3 * DAY);
+      assert.deepEqual([file().waits.length, completeFrom(2)], [1, null]);
+      appendHistory(dir, [entry('plain-2', now + 3 * DAY, false)], 2, now + 3 * DAY);
+      assert.deepEqual([file().waits.length, completeFrom(2)], [0, now - 400]);
+    });
+
+    it('keeps no wait of an operation that started at once', () => {
+      appendHistory(dir, [{ leaseId: 'at-once', requestedAt: 5, grantedAt: 5, endedAt: 9, waitReasons: ['host_cpu'], capacityWait: null }], 2, 9);
+      assert.deepEqual(waitIds(2), []);
+    });
+
+    it('keeps the wait of an operation that ran long after it', () => {
+      let now = 10 * DAY;
+      appendHistory(dir, [entry('first', now - DAY - 1000, true), entry('plain-1', now, false)], 1, now);
+      let long = { ...entry('long', now, true), capacityWait: { startedAt: now - 2 * DAY, endedAt: now - 2 * DAY + 5, attempts: 1, phases: [] } };
+      appendHistory(dir, [long], 1, now);
+      assert.deepEqual([waitIds(1), readWaitHistory(dir, 1).waits[0].capacityWait.attempts], [['long'], 1]);
+    });
+
+    it('reads a history of an older version, and its waits without readings', () => {
+      let now = 10 * DAY;
+      let old = (entries, extra) => fs.writeFileSync(path.join(dir, 'operation-history.json'), JSON.stringify({ entries, ...extra }));
+      let first = { leaseId: 'first', requestedAt: now - 9900, grantedAt: now - 9800, endedAt: now - 9700, waitReasons: ['host_cpu'] };
       let older = { leaseId: 'older', requestedAt: now - 9000, queueMs: 4000, endedAt: now - 1000, waitReasons: ['host_cpu'] };
-      appendHistory(dir, [older, entry('plain-1', now, false), entry('plain-2', now, false)], 2, now);
-      assert.deepEqual(ids(), ['older', 'plain-1', 'plain-2']);
+      let granted = { leaseId: 'granted', requestedAt: now - 9000, grantedAt: now - 8000, queueMs: 1000, endedAt: now - 900, waitReasons: ['host_cpu'] };
+      let abandoned = { leaseId: 'abandoned', requestedAt: now - 9000, grantedAt: null, queueMs: null, endedAt: now - 800, waitReasons: ['host_cpu'] };
+      old([first, older, granted, abandoned]);
+      assert.equal(completeFrom(5), null);
+      assert.equal(completeFrom(4), now - 9700, 'a full one is complete from its oldest entry only');
+      let spans = () => readWaitHistory(dir, 4).waits.map(wait => [wait.leaseId, wait.startedAt, wait.endedAt]);
+      let expected = [['older', now - 9000, now - 5000], ['granted', now - 9000, now - 8000], ['abandoned', now - 9000, null]];
+      assert.deepEqual(spans(), [['first', now - 9900, now - 9800], ...expected]);
+      appendHistory(dir, [1, 2, 3, 4].map(index => entry(`plain-${index}`, now, false)), 4, now);
+      assert.deepEqual(ids(), ['plain-1', 'plain-2', 'plain-3', 'plain-4']);
+      assert.deepEqual(spans(), expected);
+      assert.equal(completeFrom(4), now - 9700);
     });
 
-    it('stays within twice the limit and says from when it is complete', () => {
+    it('loses only listed waits when an older version writes the file again', () => {
       let now = 10 * DAY;
-      for (let index = 0; index < 20; index += 1) appendHistory(dir, [entry(`w-${index}`, now + index, true)], 3, now + index);
-      assert.deepEqual(ids(), ['w-14', 'w-15', 'w-16', 'w-17', 'w-18', 'w-19']);
-      assert.equal(readHistoryState(dir).waitsCompleteFrom, now + 13 - 400);
+      appendHistory(dir, [entry('wait-1', now - 5000, true), entry('plain-1', now - 4000, false), entry('plain-2', now - 3000, false)], 2, now);
+      assert.deepEqual(waitIds(2), ['wait-1']);
+      let { entries } = file();
+      fs.writeFileSync(path.join(dir, 'operation-history.json'), JSON.stringify({ entries: [...entries, entry('plain-3', now, false)].slice(-2) }));
+      assert.deepEqual([ids(), waitIds(2), completeFrom(2)], [['plain-2', 'plain-3'], [], now - 3000]);
+      appendHistory(dir, [entry('wait-2', now, true)], 2, now);
+      assert.deepEqual([ids(), waitIds(2), completeFrom(2)], [['plain-3', 'wait-2'], ['wait-2'], now - 3000]);
     });
 
-    it('takes a full history of an older version as complete from its oldest entry only', () => {
-      let old = entries => fs.writeFileSync(path.join(dir, 'operation-history.json'), JSON.stringify({ entries }));
-      old([entry('a', 1000, false), entry('b', 2000, false)]);
-      assert.equal(readHistoryState(dir, 3).waitsCompleteFrom, null);
-      assert.equal(readHistoryState(dir, 2).waitsCompleteFrom, 1000);
-      appendHistory(dir, [entry('c', 3000, false)], 2, 3000);
-      assert.equal(readHistoryState(dir, 2).waitsCompleteFrom, 1000);
+    it('reads and writes a history whose kept waits are damaged', () => {
+      for (let waits of ['x', null, [null, 7, { leaseId: 'x' }]]) {
+        fs.writeFileSync(path.join(dir, 'operation-history.json'), JSON.stringify({ entries: [entry('plain', 5, false)], waits, waitsCompleteFrom: 'x' }));
+        assert.deepEqual([ids(), waitIds(3), completeFrom(3)], [['plain'], [], null]);
+        appendHistory(dir, [entry('next', 6, false)], 3, 6);
+        assert.deepEqual([ids(), file().waits], [['plain', 'next'], []]);
+      }
     });
   });
 
@@ -546,9 +621,8 @@ describe('capacity waits of operations', () => {
     await ops.reconcile();
     clock += ADOPTION_WINDOW_MS + 1;
     await ops.reconcile();
-    let entry = ops.history().at(-1);
-    assert.equal(entry.leaseId, lease.leaseId);
-    assert.equal(entry.exitReason, 'abandoned_waiting');
-    assert.equal(entry.capacityWait.endedAt, START + 1000);
+    assert.equal(ops.history().at(-1).leaseId, lease.leaseId);
+    assert.equal(ops.history().at(-1).exitReason, 'abandoned_waiting');
+    assert.equal(ops.waitHistory().waits.at(-1).endedAt, START + 1000);
   });
 });
