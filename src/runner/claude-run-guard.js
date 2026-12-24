@@ -86,7 +86,7 @@ import { isModelDisabled } from './model-restrictions.js';
 import { evaluateHostAdmission } from './host-admission.js';
 import {
   BOARD_TOOL, gitHistoryWrite, isCardOrderingCall, isCommitDecisionCall, isOwnCardTransitionCall, isOwnStageRequestCall, isProposalCall,
-  isOwnerAnswerCall, isPlanningRecordCall, isReadOnlyCheckCommand, isReadOnlyCommand,
+  isMainRightsCall, isOwnerAnswerCall, isPlanningRecordCall, isReadOnlyCheckCommand, isReadOnlyCommand,
   isReadOnlyMcpCall, mcpCallTarget, decomposeCarriesApproval,
 } from './read-only-calls.js';
 import { claimSubagentSlot, managedChildReason, MANAGED_CHILD_HINT, routeSubagentCall } from './subagent-routing.js';
@@ -494,6 +494,7 @@ function decidePolicy(event, guard, { admit, readProtected }) {
     && !(guard.stage === 'orchestrate' && isCardOrderingCall(tool, event?.tool_input, guard.workItemId))
     && !(guard.stage === 'orchestrate' && isOwnStageRequestCall(tool, event?.tool_input, guard.workItemId))
     && !(guard.stage === 'orchestrate' && isProposalCall(tool, event?.tool_input))
+    && !(guard.stage === 'orchestrate' && isMainRightsCall(tool, event?.tool_input))
     && !isCommitDecisionCall(tool, event?.tool_input, guard.commitDecisionCardId)) {
     let order = guard.stage === 'orchestrate' && mcpCallTarget(tool, event?.tool_input).name === BOARD_TOOL
       ? ' Start or order a card with transition (cardId, toColumnId) or link_dependency (cardId, dependsOn), without other arguments.' : '';
