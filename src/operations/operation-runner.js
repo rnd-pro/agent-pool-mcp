@@ -316,6 +316,8 @@ async function waitForDuplicate(duplicate, operations, { onEvent, recheckMs, abo
   while (!finished) {
     if (abort?.aborted) return emptyResult(leaseId, 'cancelled_waiting');
     await waitForWake(operations.dir, recheckMs, abort);
+    // Nobody else may look at the lease of a holder that was killed.
+    await operations.reconcile();
     finished = operations.history().find(entry => entry.leaseId === leaseId) ?? null;
     if (!finished && !operations.read().operations[leaseId]) {
       finished = operations.history().find(entry => entry.leaseId === leaseId) ?? null;
