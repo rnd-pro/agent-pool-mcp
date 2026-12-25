@@ -43,12 +43,26 @@ const SUBCOMMANDS = {
   go: { build: 'build', test: 'heavy-test' },
   docker: { build: 'build' },
 };
-const NODE_VALUE_OPTION = /^(--import|--require|-r|--loader|--experimental-loader|--conditions|-C|--test-concurrency|--test-timeout|--test-reporter|--test-reporter-destination|--test-name-pattern|--test-skip-pattern|--test-shard|--env-file)$/;
-const WORKER_OPTION = /^(?:--(?:test-concurrency|max-?workers|workers|jobs|numprocesses)|-[jnw])(?:=(.*))?$/i;
+const NODE_VALUE_OPTION = /^(--import|--require|-r|--loader|--experimental-loader|--conditions|-C|--test-concurrency|--test-isolation|--experimental-test-isolation|--test-timeout|--test-reporter|--test-reporter-destination|--test-name-pattern|--test-skip-pattern|--test-shard|--env-file)$/;
+const WORKER_OPTION = /^--(?:test-concurrency|max-?workers|workers|jobs|numprocesses|poolOptions\.\w+\.max(?:Threads|Forks))(?:=(.*))?$/i;
+/** The short form of that option; the same letter means something else to other tools (`vitest -w` watches). */
+const SHORT_WORKER_OPTION = {
+  jest: /^-w=?(\d.*)?$/,
+  pytest: /^-n=?(\d.*|auto|logical)?$/,
+  playwright: /^-j=?(\d.*)?$/,
+  mocha: /^-j=?(\d.*)?$/,
+  make: /^-j=?(\d.*)?$/,
+  cargo: /^-j=?(\d.*)?$/,
+};
+const ONE_WORKER_OPTION = /^--(?:run-?in-?band|no-file-?parallelism|file-?parallelism=false|poolOptions\.\w+\.single(?:Thread|Fork)|(?:experimental-)?test-isolation=none)(?:=true)?$/i;
+/** `-i` of Jest, also together with its other flags (`-bi`). */
+const JEST_IN_BAND = /^-[befou]*i[befou]*(?:=true)?$/;
 const TEST_FILE = /\.[cm]?[jt]sx?$/;
 const BROWSER_PATH = /(^|\/)(browser|e2e)(\/|$)/i;
 const BROWSER_NAME = /(^|[^a-z])(browser|e2e)([^a-z]|$)/i;
 const HEAVY_SCRIPT_NAME = /^(test|build)/;
+/** What a read-only run must know about the wrapper. */
+export const SINGLE_WRAPPED_CHECK = 'This run may use the wrapper only for one check as a single command: no pipe, no `cd` and nothing chained to it.';
 const MANAGERS = ['npm', 'pnpm', 'yarn', 'bun'];
 const MAX_SCRIPT_DEPTH = 6;
 
@@ -69,19 +83,29 @@ const MAX_SCRIPT_DEPTH = 6;
  */
 
 /**
+ * @param {string} program
  * @param {string[]} args
  * @returns {number|null} the workers the arguments name
  */
-function namedWorkers(args) {
-  if (args.some(arg => ['--runInBand', '--no-file-parallelism'].includes(arg))) return 1;
+function namedWorkers(program, args) {
+  if (args.some(arg => ONE_WORKER_OPTION.test(arg) || (program === 'jest' && JEST_IN_BAND.test(arg)))) return 1;
   for (let [index, arg] of args.entries()) {
-    let option = WORKER_OPTION.exec(arg);
-    // `-j4` and `-n4`.
-    let value = option ? option[1] ?? args[index + 1] : /^-[jn](\d+)$/.exec(arg)?.[1];
+    let option = workerOption(program, arg);
+    let value = option && (option[1] ?? args[index + 1]);
     let [, number, percent] = /^(\d+)(%?)$/.exec(value ?? '') ?? [];
     if (number) return Math.max(1, percent ? Math.floor(os.availableParallelism() * Number(number) / 100) : Number(number));
   }
   return null;
+}
+
+/**
+ * @param {string} program
+ * @param {string} arg
+ * @returns {RegExpExecArray|null} the option for the number of workers, with its value when they are one word
+ */
+function workerOption(program, arg) {
+  let short = Object.hasOwn(SHORT_WORKER_OPTION, program) ? SHORT_WORKER_OPTION[program] : null;
+  return WORKER_OPTION.exec(arg) ?? short?.exec(arg) ?? null;
 }
 
 /**
@@ -109,7 +133,7 @@ function nodeTest(args) {
   let named = operands.every(file => TEST_FILE.test(file) && !/[*?[{]/.test(file) && !file.includes(UNKNOWN));
   let files = operands.length && named ? operands.length : Infinity;
   let profile = files === 1 ? 'light-test' : 'heavy-test';
-  let stated = namedWorkers(options);
+  let stated = namedWorkers('node', options);
   return {
     profile: operands.some(file => BROWSER_PATH.test(file)) ? 'browser' : profile,
     workers: Math.min(files, stated ?? 1),
@@ -136,11 +160,14 @@ function toolCall(name, args) {
   let tool = Object.hasOwn(TOOLS, program) ? TOOLS[program] : null;
   let profile = tool?.profile ?? (Object.hasOwn(SUBCOMMANDS, program) && Object.hasOwn(SUBCOMMANDS[program], words[0] ?? '')
     ? SUBCOMMANDS[program][words[0]] : null);
-  let stated = namedWorkers(args);
+  let stated = namedWorkers(program, args);
+  // A runner told to use workers without a number that can be read here (`-n auto`, `make -j`, `mocha --parallel`).
+  let parallel = tool?.parallel
+    || args.some(arg => workerOption(program, arg) || (program === 'mocha' && ['--parallel', '-p'].includes(arg)));
   return profile ? {
     profile,
     workers: stated ?? 1,
-    assumed: stated === null && tool?.parallel ? Infinity : 0,
+    assumed: stated === null && parallel ? Infinity : 0,
   } : null;
 }
 
@@ -303,7 +330,8 @@ export function commandWorkers(argv, { cwd = process.cwd(), home = os.homedir() 
  *
  * @param {string[]} argv a command that does not state its workers
  * @param {number} workers
- * @returns {string[]|null} null when the runner cannot be told: a package script, a wrapper, an unknown tool
+ * @returns {string[]|null} null when the runner cannot be told: a package script, a wrapper, an unknown tool, or a
+ *   command that already has such an option, also with a value that cannot be read here
  */
 export function limitWorkers(argv, workers) {
   let [program, ...args] = argv;
@@ -319,18 +347,20 @@ export function limitWorkers(argv, workers) {
     leased: false,
   });
   let tool = path.basename(call?.tool?.[0] ?? program).replace(/@[^@]*$/, '');
-  return ['vitest', 'jest'].includes(tool) && !args.includes('--') ? [...argv, `--maxWorkers=${workers}`] : null;
+  let stated = namedWorkers(tool, args) !== null || args.some(arg => workerOption(tool, arg) || /^--min-?workers\b/i.test(arg));
+  return ['vitest', 'jest'].includes(tool) && !stated && !args.includes('--') ? [...argv, `--maxWorkers=${workers}`] : null;
 }
 
 /**
  * The refusal of an unwrapped heavy command, or null when the command may run.
  * @param {string} command
  * @param {string} mark prefix that identifies the guard
- * @param {{wrapper?: string, cwd?: string|null, wakes?: boolean}} [options] how the run calls the wrapper, where the
- *   command runs, and whether the runner starts a new turn when a background command ends
+ * @param {{wrapper?: string, cwd?: string|null, wakes?: boolean, single?: boolean}} [options] how the run calls the
+ *   wrapper, where the command runs, whether the runner starts a new turn when a background command ends, and whether
+ *   the run may use the wrapper only as a single command (a read-only run)
  * @returns {string|null}
  */
-export function operationGuardRefusal(command, mark, { wrapper = 'agent-pool op run', cwd = null, wakes = false } = {}) {
+export function operationGuardRefusal(command, mark, { wrapper = 'agent-pool op run', cwd = null, wakes = false, single = false } = {}) {
   let verdict = classifyCommand(command, { cwd });
   if (!verdict.heavy) return null;
   let call = `${wrapper} --profile ${verdict.profile} --label "<short label>"`;
@@ -341,6 +371,7 @@ export function operationGuardRefusal(command, mark, { wrapper = 'agent-pool op 
     + (wakes
       ? `\`${call} -- <command>\` in the background (run_in_background) and end your turn: you are woken when it exits, and no turn is spent while it waits.`
       : `\`${call} --timeout <seconds> -- <command>\` in the foreground and wait for its end, with a tool timeout that also covers the queue: nothing wakes you later.`)
+    + (single ? ` ${SINGLE_WRAPPED_CHECK}` : '')
     + workers;
 }
 

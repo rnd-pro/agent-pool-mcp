@@ -141,11 +141,42 @@ describe('operation guard', () => {
     assert.deepEqual(workers('sh', '-c', 'make -j6 all && npx vitest'), [6, Infinity]);
     assert.deepEqual(workers('agent-pool', 'op', 'run', '--', 'make', '-j6'), [6, 0], 'an inner lease uses the outer one');
     assert.equal(commandWorkers(['node', 'server.js', '--jobs', '8']), null);
+    for (let argv of [
+      ['npx', 'jest', '-i'],
+      ['npx', 'jest', '-bi', 'src'],
+      ['npx', 'jest', '--runInBand=true'],
+      ['npx', 'vitest', '--no-file-parallelism'],
+      ['npx', 'vitest', '--fileParallelism=false'],
+      ['npx', 'vitest', '--poolOptions.forks.singleFork'],
+      ['node', '--test', '--test-isolation=none', 'test/*.test.js'],
+    ]) assert.deepEqual(workers(...argv), [1, 0], argv.join(' '));
+    for (let argv of [
+      ['npx', 'jest', '-w4'],
+      ['npx', 'jest', '-w', '4'],
+      ['npx', 'vitest', '--poolOptions.threads.maxThreads=4'],
+      ['npx', 'playwright', 'test', '-j', '4'],
+      ['pytest', '-n4'],
+    ]) assert.deepEqual(workers(...argv), [4, 0], argv.join(' '));
+    for (let argv of [
+      ['pytest', '-n', 'auto'],
+      ['make', '-j'],
+      ['mocha', '--parallel'],
+      ['npx', 'vitest', '-w'],
+    ]) assert.deepEqual(workers(...argv), [1, Infinity], argv.join(' '));
+    assert.deepEqual(workers('make', '-i', 'all'), [1, 0]);
   });
 
   it('limits a runner only where it has an option for it', () => {
     assert.deepEqual(limitWorkers(['node', '--test', 'test/*.test.js'], 6), ['node', '--test-concurrency=6', '--test', 'test/*.test.js']);
     assert.deepEqual(limitWorkers(['npx', 'vitest', 'run'], 6), ['npx', 'vitest', 'run', '--maxWorkers=6']);
+    for (let args of [
+      ['-i'],
+      ['-bi'],
+      ['-w4'],
+      ['--maxWorkers', 'half'],
+    ]) assert.equal(limitWorkers(['npx', 'jest', ...args], 6), null, `jest ${args.join(' ')} states its workers`);
+    for (let arg of ['--fileParallelism=false', '--minWorkers=8']) assert.equal(limitWorkers(['npx', 'vitest', arg], 6), null, arg);
+    assert.deepEqual(limitWorkers(['npx', 'jest', '-u'], 6), ['npx', 'jest', '-u', '--maxWorkers=6']);
     for (let argv of [['npm', 'test'], ['sh', '-c', 'npx jest'], ['npx', 'jest', '--', 'a'], ['node', 'run.js']]) assert.equal(limitWorkers(argv, 6), null);
   });
 
@@ -228,6 +259,19 @@ describe('operation guard', () => {
         `node ./cli.js op run -- npm test`,
       ];
       for (let command of refused) assert.match(decide(command) ?? 'allowed', /read-only/, command);
+    });
+
+    it('hears that the wrapper takes a single command only', () => {
+      let single = /single command: no pipe, no `cd`/;
+      assert.match(decide('npm test'), single);
+      assert.match(decide(`${wrapper} -- npm test | tail`), single);
+      assert.match(decide(`cd app && ${wrapper} -- npm test`), single);
+      assert.doesNotMatch(decide('rm -rf dist', null), single, 'without the setting there is no wrapper');
+      assert.doesNotMatch(decideToolUse(bash('npm test'), claudeRunGuard({
+        stage: 'execute',
+        access: { enforced: false },
+        operations,
+      }, ROUTING)), single);
     });
 
     it('is told to use the wrapper for a check that must queue', () => {

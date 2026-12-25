@@ -95,7 +95,7 @@ import {
 } from './read-only-calls.js';
 import { claimSubagentSlot, managedChildReason, MANAGED_CHILD_HINT, routeSubagentCall } from './subagent-routing.js';
 import { consultationBuiltInTools, decideConsultationTool } from './consultation-guard.js';
-import { operationGuardRefusal } from '../operations/command-classes.js';
+import { SINGLE_WRAPPED_CHECK, operationGuardRefusal } from '../operations/command-classes.js';
 import { readPortalConfig, readProjectsRoot } from '../runtime/paths.js';
 import { broadSearchRefusal, searchToolStarts } from './broad-search-guard.js';
 import { processStopRefusal, readProtectedProcesses } from './process-guard.js';
@@ -527,6 +527,7 @@ function decidePolicy(event, guard, { admit, readProtected, shellCwd }) {
       || operationGuardRefusal(event?.tool_input?.command, RUN_GUARD_MARK, {
         ...guard.operations,
         cwd: shellCwd,
+        single: Boolean(guard.readOnly) && !isAuditGuard(guard),
       });
     if (refusal) return refusal;
   }
@@ -599,7 +600,8 @@ function decideReadOnly(tool, input, guard, cwd) {
   }
   if (SHELL_TOOLS.includes(tool) && !audit && !isReadOnlyCheckCommand(input?.command)
     && !(guard.operations && isWrappedCheckCommand(input?.command, guard.operations.wrapper))) {
-    return `${readOnly} Only reads and checks (tests, lint, type checks, git log and diff, Project Graph reads) run here, without redirections; report the change you would make in your answer.`;
+    return `${readOnly} Only reads and checks (tests, lint, type checks, git log and diff, Project Graph reads) run here, without redirections; report the change you would make in your answer.`
+      + (guard.operations ? ` ${SINGLE_WRAPPED_CHECK}` : '');
   }
   return null;
 }
