@@ -430,7 +430,7 @@ describe('capacity waits of operations', () => {
 
   const CASES = [
     ['host_memory', 'build', { pressureLevel: 4 }, { metric: 'pressure_level', actual: 4, limit: 4 }],
-    ['host_memory', 'build', { swapUsedMb: 950 }, { metric: 'swap_pct', actual: 95, limit: 90 }],
+    ['host_memory', 'build', { pressureLevel: 2, swapUsedMb: 950 }, { metric: 'swap_pct', actual: 95, limit: 90 }],
     ['host_memory', 'build', { availableMb: 100 }, { metric: 'ram_mb_needed' }],
     ['host_cpu', 'build', { load1m: 9.5 }, { metric: 'cpu_needed' }],
     ['host_gpu', 'render', { gpuUtilizationPct: 95 }, { metric: 'gpu_pct', actual: 95, limit: 85 }],

@@ -152,7 +152,8 @@ export const BUILT_IN_PROFILES = Object.freeze({
  * @property {number} heartbeatMs holder heartbeat period; a lease expires after 3 missed periods
  * @property {number} rampMs a new lease counts its full vector against measured memory and CPU this long
  * @property {number} gpuBusyPct measured GPU utilization from which no GPU lease is granted
- * @property {number} swapHighRatio used swap fraction from which memory-heavy leases wait
+ * @property {number} swapHighRatio used swap fraction from which memory-heavy leases wait; not used
+ *   while macOS reports normal memory pressure
  * @property {number} pressureHighLevel macOS memory pressure level from which memory-heavy leases wait
  * @property {number} historyLimit bounded operation history entries
  * @property {'cpu'|'memory'} agentAdmission agent admission mode
@@ -346,6 +347,31 @@ export function agentAdmissionMode(env = process.env) {
   if (AGENT_ADMISSION_MODES.includes(fromEnv)) return /** @type {'cpu'|'memory'} */ (fromEnv);
   let configured = readPortalConfig(env)?.agentPortal?.hostResources?.agentAdmission;
   return AGENT_ADMISSION_MODES.includes(configured) ? configured : BUILT_IN_HOST_POLICY.agentAdmission;
+}
+
+/**
+ * Cores of the main budget: what the reserve and the light lane leave.
+ *
+ * @param {HostResourcesPolicy} policy
+ * @param {number} cpuCount
+ * @returns {number}
+ */
+export function mainCpuBudget(policy, cpuCount) {
+  let budget = Math.max(0, cpuCount * policy.cpuLoadTarget - policy.reserve.cpu);
+  return Math.max(1, budget - policy.lightLane.cpu);
+}
+
+/**
+ * The most cores an operation asks for when nobody stated how many workers it starts: more than half of the main budget,
+ * so two of them never run together, and less than all of it, so it still starts beside a small operation.
+ *
+ * @param {HostResourcesPolicy} policy
+ * @param {number} cpuCount
+ * @returns {number}
+ */
+export function assumedCpuShare(policy, cpuCount) {
+  let budget = mainCpuBudget(policy, cpuCount) * policy.budgetPercent / 100;
+  return Math.max(1, Math.min(Math.floor(budget / 2) + 1, Math.floor(budget) - 1));
 }
 
 /**
