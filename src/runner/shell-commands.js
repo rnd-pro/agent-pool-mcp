@@ -20,6 +20,7 @@ const RUNNERS = new Set(['sudo', 'env', 'nohup', 'exec', 'command', 'builtin', '
 // Their options that take a word, such as `sudo -u user`.
 const RUNNER_VALUE_OPTION = /^-[ugsIdECktwa]$/;
 const ASSIGNMENT = /^(\w+)=([^]*)$/;
+const OPERATION_PROGRAM = /(^|\/)(agent-pool(-mcp)?|operations\/cli\.js)$/;
 const BLANK = /[ \t\r]/;
 const MAX_DEPTH = 50;
 // Characters read plus COMMAND_WORK for each command and nested part.
@@ -34,9 +35,11 @@ export class ShellLimitError extends Error {}
  * @property {string[]} args
  * @property {string|null} cwd null when a `cd` before it went to an unknown place
  * @property {boolean} piped its input comes from a pipe, a file or `xargs`
+ * @property {boolean} leased `agent-pool op run` runs it, so it holds a reservation of the host
  *
  * @typedef {object} Scope
  * @property {string|null} cwd
+ * @property {boolean} [leased]
  * @property {Record<string, string>} vars
  */
 
@@ -58,6 +61,28 @@ export function shellCommands(text, { cwd, home, vars = {} }) {
       ...vars,
     },
   });
+  return reader.commands;
+}
+
+/**
+ * The simple commands that a program with these arguments runs.
+ *
+ * @param {string[]} words
+ * @param {{ cwd: string|null, home: string }} options
+ * @returns {ShellCommand[]}
+ * @throws {ShellLimitError}
+ */
+export function argvCommands(words, { cwd, home }) {
+  let reader = new Reader('', home, [], {
+    depth: 0,
+    left: MAX_WORK,
+  });
+  reader.run(words, {
+    cwd,
+    vars: {
+      HOME: home,
+    },
+  }, false);
   return reader.commands;
 }
 
@@ -187,7 +212,7 @@ class Reader {
   /** A subshell or substitution: its `cd` and variables end with it. */
   nested(scope, closer = ')') {
     this.deeper(() => this.read({
-      cwd: scope.cwd,
+      ...scope,
       vars: { ...scope.vars },
     }, closer));
   }
@@ -275,7 +300,7 @@ class Reader {
   /** Text another shell runs. */
   script(text, scope) {
     this.deeper(() => new Reader(text, this.home, this.commands, this.work).read({
-      cwd: scope.cwd,
+      ...scope,
       vars: { ...scope.vars },
     }));
   }
@@ -302,23 +327,35 @@ class Reader {
     } else if (RUNNERS.has(name)) {
       if (name === 'command' && /^-[vV]/.test(args[0] ?? '')) return;
       let start = runnerTarget(args);
-      if (start !== -1) this.deeper(() => this.run(args.slice(start), { cwd: scope.cwd, vars: { ...scope.vars } }, piped || name === 'xargs'));
+      if (start !== -1) this.deeper(() => this.run(args.slice(start), { ...scope, vars: { ...scope.vars } }, piped || name === 'xargs'));
     } else if (name === 'eval') {
       this.script(args.join(' '), scope);
     } else if (SHELLS.has(name)) {
       let flag = args.findIndex(word => /^-\w*c$/.test(word));
       if (flag !== -1) this.script(args[flag + 1] ?? '', scope);
-    } else if (args.includes('op') && args[args.indexOf('op') + 1] === 'run' && args.includes('--')) {
-      this.deeper(() => this.run(args.slice(args.indexOf('--') + 1), scope, false));
+    } else if (operationStart(rest) !== -1) {
+      this.deeper(() => this.run(rest.slice(operationStart(rest)), { ...scope, leased: true }, false));
     } else if (name === 'cd' || name === 'pushd') {
       let target = args.find(word => word === '-' || !word.startsWith('-')) ?? this.home;
       scope.cwd = target === '-' ? null : resolveWord(target, scope.cwd);
     } else if (name === 'popd') {
       scope.cwd = null;
     } else {
-      this.commands.push({ name, args, cwd: scope.cwd, piped });
+      this.commands.push({ name, args, cwd: scope.cwd, piped, leased: Boolean(scope.leased) });
     }
   }
+}
+
+/**
+ * @param {string[]} words such as `agent-pool op run --profile build -- npm run build`
+ * @returns {number} the index of the command the operation wrapper runs, or -1 for another program
+ */
+function operationStart(words) {
+  let program = words.findIndex(word => OPERATION_PROGRAM.test(word));
+  let end = words.indexOf('--');
+  if (program === -1 || end < program) return -1;
+  let named = words[program + 1] === 'op' ? words[program + 2] : words[program + 1];
+  return named === 'run' ? end + 1 : -1;
 }
 
 /**

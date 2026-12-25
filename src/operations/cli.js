@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { SlotLedger } from '../runner/slot-ledger.js';
 import { getPortalStatePath } from '../runtime/paths.js';
 import { priorityOrdinal } from '../runner/priority.js';
+import { commandWorkers } from './command-classes.js';
 import { OperationLedger } from './operation-ledger.js';
 import { runOperation } from './operation-runner.js';
 import { stopOrphanedTree } from './operation-execution.js';
@@ -38,7 +39,7 @@ const USAGE = `Usage:
     --nested                an operation of a running parent (ranks above new work)
     --key <key>             idempotency key: a repeat waits for or returns the same operation
     --retryable             the caller may retry this command; refused without a stable --key
-    --parallel <n>          internal parallelism (counts as n cores)
+    --parallel <n>          internal parallelism (counts as n cores); without it, what the command says
     --cpu <n> --ram-mb <n> --gpu <0|1> --disk-mb <n> --exclusive <k1,k2>   refine the profile's vector
     --ports <p1,p2>         ports the operation listens on (shown in the registry)
     --share <key>           a service other tasks attach to (op attach); started once per key
@@ -178,7 +179,7 @@ async function runCommand(flags, command) {
     argv: command,
     profile: typeof flags.profile === 'string' ? flags.profile : 'light-test',
     overrides: {
-      parallel: numberFlag(flags, 'parallel'),
+      parallel: numberFlag(flags, 'parallel') ?? commandWorkers(command),
       cpu: numberFlag(flags, 'cpu'),
       ramMb: numberFlag(flags, 'ram-mb'),
       gpu: numberFlag(flags, 'gpu'),
@@ -219,6 +220,7 @@ async function runCommand(flags, command) {
       else if (event.type === 'duplicate') say(`lease ${event.leaseId} with the same key is ${event.state}; not running it again`);
       else if (event.type === 'draining') say(`cancel waits for ${event.consumers} consumer(s) of the shared service`);
       else if (event.type === 'cancelled_waiting') say('cancelled while waiting; not started');
+      else if (event.type === 'lease_lost') say('the reservation was lost; the command does not run without one');
       else if (event.type === 'spawn_error') say(`could not start: ${event.message}`);
     },
   });

@@ -444,6 +444,7 @@ export function decideToolUse(event, guard, {
   return decidePolicy(event, guard, {
     admit,
     readProtected,
+    shellCwd: searchCwd,
   }) ?? decideRecord(event, guard) ?? decideBroadSearch(event, searchCwd, readRoot);
 }
 
@@ -489,10 +490,10 @@ function decideBroadSearch(event, cwd, readRoot) {
  *
  * @param {{tool_name?: string, tool_input?: any, cwd?: string}} event
  * @param {RunGuard} guard
- * @param {{admit: () => ReturnType<typeof evaluateHostAdmission>, readProtected: () => ReturnType<typeof readProtectedProcesses>}} options
+ * @param {{admit: () => ReturnType<typeof evaluateHostAdmission>, readProtected: () => ReturnType<typeof readProtectedProcesses>, shellCwd: string|null}} options
  * @returns {string|null}
  */
-function decidePolicy(event, guard, { admit, readProtected }) {
+function decidePolicy(event, guard, { admit, readProtected, shellCwd }) {
   let tool = String(event?.tool_name ?? '');
   let accessRefusal = decideAccess(tool, event?.tool_input, guard);
   if (accessRefusal) return accessRefusal;
@@ -516,7 +517,7 @@ function decidePolicy(event, guard, { admit, readProtected }) {
     return decideReadOnly(tool, event?.tool_input, guard) ?? decideConsultationTool(tool, event?.tool_input, guard.consultation, RUN_GUARD_MARK);
   }
   if (guard.operations && SHELL_TOOLS.includes(tool)) {
-    let refusal = operationGuardRefusal(event?.tool_input?.command, RUN_GUARD_MARK, guard.operations.wrapper);
+    let refusal = operationGuardRefusal(event?.tool_input?.command, RUN_GUARD_MARK, guard.operations.wrapper, shellCwd);
     if (refusal) return refusal;
   }
   if (AGENT_TOOLS.has(tool)) {

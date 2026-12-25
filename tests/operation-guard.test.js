@@ -2,13 +2,18 @@
 // Coverage is shown with a stub CLI that applies the `--settings` hooks Agent Pool passes the way the
 // documented PreToolUse contract does (event JSON on stdin, a deny decision on stdout); no model is called
 // and no user or project settings file is read or written.
-import { describe, it } from 'node:test';
+import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
-import { classifyCommand, commandSegments, operationGuardRefusal } from '../src/operations/command-classes.js';
+import { classifyCommand, commandWorkers, heavyCommandPatterns, operationGuardRefusal } from '../src/operations/command-classes.js';
 import { RUN_GUARD_ENV, claudeRunControls, claudeRunGuard, decideToolUse, readOperationGuard } from '../src/runner/claude-run-guard.js';
 import { calculateCapacity } from '../src/runner/process-manager.js';
+import { decideAntigravityToolUse } from '../src/runner/antigravity-run-guard.js';
+import { openCodePermissionsForRun } from '../src/runner/opencode-runner.js';
 import { agentAdmissionMode } from '../src/operations/profiles.js';
 
 const ROUTING = {
@@ -67,7 +72,7 @@ describe('operation guard', () => {
   it('classifies heavy commands and passes wrapped or light ones', () => {
     assert.equal(classifyCommand('npm test').profile, 'heavy-test');
     assert.equal(classifyCommand('cd app && npm run test:unit -- --watch=false').profile, 'heavy-test');
-    assert.equal(classifyCommand('NODE_ENV=test node --test tests/a.test.js').profile, 'heavy-test');
+    assert.equal(classifyCommand('NODE_ENV=test node --test tests/*.test.js').profile, 'heavy-test');
     assert.equal(classifyCommand('npm ci').profile, 'install');
     assert.equal(classifyCommand('nice -n 10 npm run build').profile, 'build');
     assert.equal(classifyCommand('npx playwright test').profile, 'browser');
@@ -75,8 +80,120 @@ describe('operation guard', () => {
     assert.equal(classifyCommand("'/x/node' '/y/src/operations/cli.js' op run --profile build -- npm run build").heavy, false);
     assert.equal(classifyCommand('git status && ls').heavy, false);
     assert.equal(classifyCommand('node scripts/measure.mjs').heavy, false, 'a script that starts a browser inside is not seen');
-    assert.deepEqual(commandSegments('a && b | c; d'), ['a', 'b', 'c', 'd']);
     assert.match(operationGuardRefusal('npm test', '[mark]'), /agent-pool op run --profile heavy-test/);
+  });
+
+  it('judges every command of a line by itself, whatever starts it', () => {
+    let wrapped = 'agent-pool op run --profile heavy-test -- npm test';
+    let heavy = {
+      [`${wrapped}; npm run build`]: 'build',
+      'echo agent-pool op run && npm test': 'heavy-test',
+      'timeout 600 npm run test:unit': 'heavy-test',
+      'npm --prefix app test': 'heavy-test',
+      'npm run --prefix app test': 'heavy-test',
+      'pnpm -C app test': 'heavy-test',
+      "sh -c 'cd app && npm test'": 'heavy-test',
+      'result=$(npm test)': 'heavy-test',
+      'ls *.test.js | xargs node --test': 'heavy-test',
+      '/opt/node/bin/node --import ./setup.js --test --test-concurrency 4 test/*.test.js': 'heavy-test',
+      'node_modules/.bin/vitest run': 'heavy-test',
+      'node node_modules/jest/bin/jest.js': 'heavy-test',
+      'npx --yes vitest@3': 'heavy-test',
+      'npm exec -- playwright test': 'browser',
+      'node --test test/browser/a.test.js': 'browser',
+      'npm ci && npm test': 'heavy-test',
+      yarn: 'install',
+    };
+    for (let [command, profile] of Object.entries(heavy)) assert.equal(classifyCommand(command).profile, profile, command);
+    let light = [
+      wrapped,
+      `cd app && ${wrapped}`,
+      "agent-pool op run --profile build -- sh -c 'npm ci && npm run build'",
+      'npx agent-pool-mcp op run --profile heavy-test -- npm test',
+      'git commit -m "run npm test && npm run build"',
+      'echo "npm test"',
+      'node scripts/report.js --test',
+      'npm view vitest version',
+      'npm run lint',
+    ];
+    for (let command of light) assert.equal(classifyCommand(command).heavy, false, command);
+  });
+
+  it('a single test file is a light test and shares the light lane', () => {
+    assert.equal(classifyCommand('node --test tests/a.test.js').profile, 'light-test');
+    assert.equal(classifyCommand('node --test tests/a.test.js tests/b.test.js').profile, 'heavy-test');
+    assert.equal(classifyCommand('node --test tests').profile, 'heavy-test');
+    assert.equal(classifyCommand('node --test "$FILE"').profile, 'heavy-test');
+  });
+
+  it('counts the workers a command starts', () => {
+    let spare = Math.max(1, os.availableParallelism() - 1);
+    assert.equal(commandWorkers(['node', '--test', '--test-concurrency', '4', 'test/*.test.js']), 4);
+    assert.equal(commandWorkers(['node', '--test', '--test-concurrency=4', 'a.test.js', 'b.test.js']), 2);
+    assert.equal(commandWorkers(['node', '--test', 'test/*.test.js']), spare);
+    assert.equal(commandWorkers(['nice', '-n', '10', 'npx', 'vitest', 'run', '--maxWorkers=3']), 3);
+    assert.equal(commandWorkers(['npx', 'jest', '--runInBand']), 1);
+    assert.equal(commandWorkers(['sh', '-c', 'make -j6 all']), 6);
+    assert.equal(commandWorkers(['node', 'server.js', '--jobs', '8']), undefined);
+  });
+
+  describe('package scripts', () => {
+    let dir;
+    before(() => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'op-scripts-'));
+      fs.mkdirSync(path.join(dir, 'scripts'));
+      fs.writeFileSync(path.join(dir, 'scripts', 'gate.js'), "await import('agent-pool-mcp/src/operations/cli.js');");
+      fs.writeFileSync(path.join(dir, 'scripts', 'suite.js'), '');
+      fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+        scripts: {
+          test: 'npm run test:unit && npm run test:more',
+          'test:unit': 'node --test --test-concurrency 4 test/unit/*.test.js',
+          'test:more': 'node --test --test-concurrency 6 test/more/*.test.js',
+          'test:browser': 'npm run build && node --test --test-concurrency 1 test/browser/*.test.js',
+          'test:gate': 'node scripts/gate.js',
+          'test:own': 'node scripts/suite.js',
+          'test:leased': 'agent-pool op run --profile heavy-test -- node --test test/*.test.js',
+          build: 'node scripts/bundle.js',
+          verify: 'npm test',
+          start: 'node server.js',
+          loop: 'npm run loop',
+        },
+      }));
+    });
+    after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    it('are judged by what they run', () => {
+      let verdict = command => classifyCommand(command, { cwd: dir });
+      assert.deepEqual([verdict('npm test').profile, verdict('npm test').workers], ['heavy-test', 6]);
+      assert.equal(verdict('npm run verify').profile, 'heavy-test');
+      assert.equal(verdict('node --run test:unit').workers, 4);
+      assert.equal(verdict('npm run test:browser').profile, 'browser');
+      assert.equal(verdict('npm run build').profile, 'build');
+      assert.equal(verdict('npm run test:own').profile, 'heavy-test', 'a script file that says nothing is judged by the name');
+      for (let script of ['test:gate', 'test:leased', 'start', 'loop']) assert.equal(verdict(`npm run ${script}`).heavy, false, script);
+      assert.equal(classifyCommand(`cd ${dir}/scripts && npm run verify`).profile, 'heavy-test', 'the nearest package.json');
+      assert.equal(classifyCommand(`npm --prefix ${dir} run test:unit`).workers, 4);
+      assert.equal(commandWorkers(['npm', 'test'], { cwd: dir }), 6);
+    });
+
+    it('are found from the working directory the hook reports', () => {
+      let guard = claudeRunGuard({ stage: null, access: { enforced: false }, operations: readOperationGuard({ AGENT_POOL_OPERATION_GUARD: 'require' }) }, ROUTING);
+      assert.match(decideToolUse({ ...bash('npm run verify'), cwd: dir }, guard), /--profile heavy-test/);
+      assert.equal(decideToolUse({ ...bash('npm run test:gate'), cwd: dir }, guard), null);
+      let refused = decideAntigravityToolUse({ toolCall: { name: 'run_command', args: { CommandLine: 'npm run verify', Cwd: dir } } }, guard);
+      assert.match(refused, /--profile heavy-test/);
+    });
+  });
+
+  it('gives a runner without a hook the same rule as patterns, only when required', () => {
+    let operations = readOperationGuard({ AGENT_POOL_OPERATION_GUARD: 'require' });
+    let { bash: rules } = openCodePermissionsForRun({ stage: 'execute', runGuard: { operations } });
+    assert.equal(rules['npm test*'], 'deny');
+    assert.equal(openCodePermissionsForRun({ stage: 'execute' }).bash['npm test*'], undefined);
+    let matches = (pattern, command) => new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*')}$`).test(command);
+    let denied = command => heavyCommandPatterns().some(pattern => matches(pattern, command));
+    for (let command of ['npm test', 'npm run test:unit', 'node --import ./a.js --test test/a.test.js', 'npx vitest run']) assert.ok(denied(command), command);
+    for (let command of [`${operations.wrapper} --profile heavy-test -- node --test a.test.js`, 'agent-pool op run -- npm test', 'npm run lint']) assert.ok(!denied(command), command);
   });
 
   it('is off by default: the guard has no operations and allows an unwrapped heavy command', () => {

@@ -14,6 +14,7 @@ import { withTeamInstructions } from './team-instructions.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { readModelRouting } from './model-routing.js';
 import { broadSearchPatterns } from './broad-search-guard.js';
+import { heavyCommandPatterns } from '../operations/command-classes.js';
 import { processStopPatterns } from './process-guard.js';
 
 const GIT_HISTORY_DENY_PATTERNS = Object.freeze({
@@ -35,17 +36,21 @@ const GIT_HISTORY_DENY_PATTERNS = Object.freeze({
   'git update-ref*': 'deny',
 });
 
-/** @returns {Record<string, string>} the shell rules of a guarded run: no git history write, no stop of the Portal, no broad search */
-function shellRules() {
+/**
+ * @param {Record<string, string>} operationRules
+ * @returns {Record<string, string>} the shell rules of a guarded run: no git history write, no stop of the Portal, no broad search
+ */
+function shellRules(operationRules) {
   return {
     ...GIT_HISTORY_DENY_PATTERNS,
+    ...operationRules,
     ...Object.fromEntries([...processStopPatterns(), ...broadSearchPatterns()].map(pattern => [pattern, 'deny'])),
   };
 }
 
 /**
  * Derive process-local OpenCode permission rules for orchestrate-only, read-only audit, or guarded execute runs.
- * @param {{ approvalMode?: string | null, stage?: string | null, runGuard?: { stage?: string | null, orchestrateOnly?: boolean, readOnly?: boolean } | null, runContext?: { stage?: string | null, readOnly?: boolean } | null }} [options]
+ * @param {{ approvalMode?: string | null, stage?: string | null, runGuard?: { stage?: string | null, orchestrateOnly?: boolean, readOnly?: boolean, operations?: object | null } | null, runContext?: { stage?: string | null, readOnly?: boolean } | null }} [options]
  * @returns {Record<string, unknown> | null}
  */
 export function openCodePermissionsForRun({ approvalMode = null, stage = null, runGuard = null, runContext = null } = {}) {
@@ -55,6 +60,8 @@ export function openCodePermissionsForRun({ approvalMode = null, stage = null, r
     runGuard?.orchestrateOnly
     || (effectiveStage && routing.orchestrateOnlyStages?.includes(effectiveStage)),
   );
+  let operationRules = runGuard?.operations
+    ? Object.fromEntries(heavyCommandPatterns().map(pattern => [pattern, 'deny'])) : {};
   let readOnly = Boolean(
     runGuard?.readOnly
     || runContext?.readOnly
@@ -73,12 +80,12 @@ export function openCodePermissionsForRun({ approvalMode = null, stage = null, r
       edit: 'deny',
       write: 'deny',
       patch: 'deny',
-      bash: shellRules(),
+      bash: shellRules(operationRules),
     };
   }
   if (effectiveStage === 'execute') {
     return {
-      bash: shellRules(),
+      bash: shellRules(operationRules),
     };
   }
   return null;

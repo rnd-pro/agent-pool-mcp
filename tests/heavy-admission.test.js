@@ -1,0 +1,212 @@
+// Host-wide admission of distinct test suites as separate `op run` processes from two projects, with small fixture
+// suites that declare workers but only wait. Host metrics, policy and ledger belong to the test.
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { OperationLedger } from '../src/operations/operation-ledger.js';
+import { SlotLedger } from '../src/runner/slot-ledger.js';
+
+const CLI = fileURLToPath(new URL('../src/operations/cli.js', import.meta.url));
+const ACTIVE = ['granted', 'running', 'cleanup', 'orphaned'];
+// 14 cores less the reserve and the light lane.
+const MAIN_CORES = 10;
+const HOST = {
+  cpuCount: 14,
+  load1m: 0,
+  totalMb: 24576,
+  availableMb: 20000,
+  pressureLevel: 1,
+  swapTotalMb: 7168,
+  swapUsedMb: 100,
+  gpuUtilizationPct: 0,
+  diskFreeMb: 100_000,
+};
+
+async function waitFor(check, timeoutMs = 20_000) {
+  let deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    let value = await check();
+    if (value) return value;
+    await new Promise(resolve => setTimeout(resolve, 30));
+  }
+  throw new Error('condition not met in time');
+}
+
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+describe('admission of concurrent suites across projects', () => {
+  let dir;
+  let env;
+  let operations;
+  let started;
+  beforeEach(() => {
+    started = [];
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'heavy-admission-'));
+    let config = path.join(dir, 'agent-portal.json');
+    fs.writeFileSync(config, JSON.stringify({ agentPortal: { hostResources: { heartbeatMs: 500, rampMs: 0 } } }));
+    let ledger = path.join(dir, 'ledger');
+    env = {
+      ...process.env,
+      PORTAL_CONFIG_PATH: config,
+      AGENT_POOL_LEDGER_DIR: ledger,
+      AGENT_POOL_INJECTED_SIGNALS: JSON.stringify(HOST),
+    };
+    // This file runs under the test runner, whose marker would make the fixture suites skip their tests.
+    delete env.NODE_TEST_CONTEXT;
+    operations = new OperationLedger({ ledger: new SlotLedger({ dir: ledger }) });
+  });
+  afterEach(() => {
+    for (let pid of started) {
+      if (alive(pid)) process.kill(pid, 'SIGKILL');
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** A project with a suite that ends when the file `finish` exists, or when the test removed its folder. */
+  let project = (name, { workers, fails = false }) => {
+    let cwd = path.join(dir, name);
+    fs.mkdirSync(path.join(cwd, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({
+      name,
+      scripts: { test: `node --test --test-concurrency ${workers} test/*.test.js` },
+    }));
+    fs.writeFileSync(path.join(cwd, 'test', 'a.test.js'), `
+      const test = require('node:test');
+      const fs = require('node:fs');
+      test('waits', async () => {
+        fs.writeFileSync(${JSON.stringify(path.join(cwd, 'started'))}, '');
+        while (fs.existsSync(${JSON.stringify(cwd)}) && !fs.existsSync(${JSON.stringify(path.join(cwd, 'finish'))})) await new Promise(resolve => setTimeout(resolve, 30));
+        if (${fails}) throw new Error('fixture failure');
+      });
+    `);
+    return {
+      name,
+      cwd,
+      finish: () => fs.writeFileSync(path.join(cwd, 'finish'), ''),
+      running: () => fs.existsSync(path.join(cwd, 'started')),
+    };
+  };
+  let start = ({ cwd }, profile, command = ['npm', 'test']) => {
+    let child = spawn(process.execPath, [CLI, 'op', 'run', '--profile', profile, '--', ...command], {
+      cwd,
+      env,
+      stdio: 'ignore',
+    });
+    started.push(child.pid);
+    return {
+      pid: child.pid,
+      done: new Promise(resolve => child.once('exit', code => resolve(code))),
+    };
+  };
+  let leases = () => Object.values(operations.read().operations);
+  let leaseOf = ({ name }) => leases().find(lease => lease.project === name);
+  let waiting = suite => waitFor(() => leaseOf(suite)?.state === 'waiting' && leaseOf(suite).wait);
+  let coresHeld = () => leases().filter(lease => ACTIVE.includes(lease.state) && lease.lane === 'main').reduce((sum, lease) => sum + lease.vector.cpu, 0);
+
+  it('two suites whose workers exceed the host never run together; the second starts when capacity returns', async () => {
+    let one = project('one', { workers: 8 });
+    let two = project('two', { workers: 6 });
+    let runs = [start(one, 'heavy-test')];
+    await waitFor(one.running);
+    runs.push(start(two, 'heavy-test'));
+    let wait = await waiting(two);
+    assert.equal(wait.reason, 'host_cpu');
+    assert.deepEqual([leaseOf(one).vector.cpu, leaseOf(two).vector.cpu], [8, 6], 'the workers of both package scripts count');
+    assert.ok(coresHeld() <= MAIN_CORES);
+    assert.equal(two.running(), false);
+    one.finish();
+    await waitFor(two.running);
+    assert.equal(leaseOf(one), undefined);
+    two.finish();
+    assert.deepEqual(await Promise.all(runs.map(run => run.done)), [0, 0]);
+    let [first, second] = ['one', 'two'].map(name => operations.history().find(entry => entry.project === name));
+    assert.ok(second.startedAt >= first.exitedAt);
+    assert.deepEqual(leases(), []);
+  });
+
+  it('light tests and a suite that fits run beside a heavy one while another waits', async () => {
+    let suites = {
+      heavy: project('heavy', { workers: 6 }),
+      waits: project('waits', { workers: 8 }),
+      fits: project('fits', { workers: 4 }),
+      light: project('light', { workers: 1 }),
+    };
+    let runs = [start(suites.heavy, 'heavy-test')];
+    await waitFor(suites.heavy.running);
+    runs.push(start(suites.waits, 'heavy-test'));
+    await waiting(suites.waits);
+    runs.push(start(suites.fits, 'heavy-test'));
+    runs.push(start(suites.light, 'light-test', [process.execPath, '--test', 'test/a.test.js']));
+    await waitFor(() => suites.fits.running() && suites.light.running());
+    assert.equal(suites.heavy.running() && !suites.waits.running(), true);
+    assert.equal(leaseOf(suites.light).lane, 'light');
+    assert.ok(coresHeld() <= MAIN_CORES);
+    for (let suite of Object.values(suites)) suite.finish();
+    assert.deepEqual(await Promise.all(runs.map(run => run.done)), [0, 0, 0, 0]);
+  });
+
+  it('other load of the host counts against a new suite', async () => {
+    env.AGENT_POOL_INJECTED_SIGNALS = JSON.stringify({ ...HOST, load1m: 8 });
+    let suite = project('busy', { workers: 4 });
+    let run = start(suite, 'heavy-test');
+    assert.equal((await waiting(suite)).reason, 'host_cpu');
+    process.kill(run.pid, 'SIGTERM');
+    assert.equal(await run.done, 75);
+    assert.equal(suite.running(), false);
+    assert.deepEqual(leases(), []);
+  });
+
+  for (let [how, end] of Object.entries({
+    fails: async ({ suite, run }) => {
+      suite.finish();
+      assert.equal(await run.done, 1);
+    },
+    'is cancelled': async ({ run, lease }) => {
+      await operations.cancel(lease.leaseId);
+      assert.equal(await run.done, 130);
+    },
+    'is interrupted': async ({ run }) => {
+      process.kill(run.pid, 'SIGTERM');
+      assert.equal(await run.done, 130);
+    },
+    'loses its wrapper and is then stopped': async ({ run, lease }) => {
+      process.kill(run.pid, 'SIGKILL');
+      await run.done;
+      await waitFor(() => leases().find(item => item.leaseId === lease.leaseId)?.state === 'orphaned');
+      assert.equal(alive(lease.process.rootPid), true, 'a suite that still runs keeps its reservation');
+      process.kill(-lease.process.pgid, 'SIGKILL');
+    },
+  })) {
+    it(`a suite that ${how} frees its capacity for the next one`, async () => {
+      let one = project('one', { workers: 8, fails: true });
+      let two = project('two', { workers: 8 });
+      let run = start(one, 'heavy-test');
+      await waitFor(one.running);
+      let next = start(two, 'heavy-test');
+      await waiting(two);
+      let lease = leaseOf(one);
+      started.push(lease.process.rootPid);
+      await end({
+        suite: one,
+        run,
+        lease,
+      });
+      await waitFor(two.running);
+      two.finish();
+      assert.equal(await next.done, 0);
+      assert.deepEqual(leases(), []);
+    });
+  }
+});
