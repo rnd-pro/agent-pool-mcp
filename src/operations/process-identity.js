@@ -198,7 +198,8 @@ export function identityState(identity, table) {
 /**
  * Was the root's PID (which is also its group ID) taken by another process after the root ended? The system
  * frees a group ID only when no member is left, so a different leader under that ID means none of the
- * group's current rows and none of that PID's children belong to the operation.
+ * group's current rows and none of that PID's children belong to the operation. A root may rename itself after
+ * it was recorded (`npm` does as it starts), so with the exact start time it is the same process under any name.
  *
  * @param {{rootPid: number, pgid: number, startedAt: number, name: string}} tree
  * @param {ProcessTable} table
@@ -206,7 +207,8 @@ export function identityState(identity, table) {
  */
 export function rootReused(tree, table) {
   let row = table.rows.get(tree.rootPid);
-  return Boolean(row) && (Math.abs(row.startedAt - tree.startedAt) > START_TOLERANCE_MS || row.name !== tree.name);
+  if (!row || row.startedAt === tree.startedAt) return false;
+  return Math.abs(row.startedAt - tree.startedAt) > START_TOLERANCE_MS || row.name !== tree.name;
 }
 
 /**
