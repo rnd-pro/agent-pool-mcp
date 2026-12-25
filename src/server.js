@@ -1075,6 +1075,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   const unguarded = ({ provider }) => unguardedWorkerRefusal([provider], {
     stage: primaryRoute.routing.stage,
     workItemId: accessScope?.workItemId ?? null,
+    sharedCopy: Boolean(accessScope?.sharedCopy),
     restricted: resolvedMode === 'plan' || primaryAttempt.runGuard.orchestrateOnly || primaryAttempt.runGuard.readOnly,
   });
   const unguardedPrimary = unguarded(primaryRoute);

@@ -379,6 +379,29 @@ export function gitHistoryWrite(command) {
   return null;
 }
 
+/**
+ * The Git calls named in a shell line, chained and quoted ones included, by their words only.
+ *
+ * @param {string} command
+ * @returns {{subcommand: string|undefined, args: string[]}[]}
+ */
+export function gitCalls(command) {
+  let calls = [];
+  for (let part of String(command ?? '').split(/[;&|()<>`\n]+/)) {
+    let words = part.split(/[\s'"]+/).filter(Boolean);
+    for (let index = 0; index < words.length; index++) {
+      if (words[index].split('/').at(-1) !== 'git') continue;
+      let rest = words.slice(index + 1);
+      let at = gitSubcommandIndex(rest);
+      if (at !== -1) calls.push({
+        subcommand: rest[at],
+        args: rest.slice(at + 1),
+      });
+    }
+  }
+  return calls;
+}
+
 // Reads that touch no file: they use no consultation resource.
 const FILE_FREE_COMMANDS = new Set([
   'cd',
