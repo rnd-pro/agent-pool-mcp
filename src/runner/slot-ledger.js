@@ -3,7 +3,7 @@
  *
  * Both the agent-pool MCP server and the detached pipeline daemon reserve and
  * release execution slots through this ledger, serialized by one OS-level
- * advisory lock (an O_EXCL lockfile with a race-safe, liveness+age stale-break).
+ * advisory lock (an exclusive lockfile with a liveness+age stale-break).
  * This replaces the per-process `getGroupActiveCount` counter so capacity is
  * decided in exactly one place regardless of which process is up.
  *
@@ -23,8 +23,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import crypto from 'node:crypto';
 
+import { takeLockFile } from '../isolation/lock-file.js';
 import { readStateJson } from '../isolation/state-file.js';
 import { getPortalStatePath } from '../runtime/paths.js';
 
@@ -432,20 +432,20 @@ export class SlotLedger {
   // shorter than lockMaxHoldMs), then release.
   async _withLock(fn) {
     if (!fs.existsSync(this._dir)) fs.mkdirSync(this._dir, { recursive: true });
-    await this._acquireLock();
+    let release = await this._acquireLock();
     try {
       let ledger = this._readLedger();
       return fn(ledger);
     } finally {
-      this._releaseLock();
+      release();
     }
   }
 
   async _acquireLock() {
     let deadline = this._now() + this._lockTimeoutMs;
     for (;;) {
-      if (this._tryWriteLock()) return;
-      this._maybeBreakStaleLock();
+      let release = this._tryLock();
+      if (release) return release;
       if (this._now() >= deadline) {
         throw new LedgerLockTimeoutError(`SlotLedger: lock acquire timed out after ${this._lockTimeoutMs}ms`);
       }
@@ -453,20 +453,19 @@ export class SlotLedger {
     }
   }
 
-  // Single attempt to create the O_EXCL lock; true on success, false on EEXIST.
-  _tryWriteLock() {
-    try {
-      let fd = fs.openSync(this._lockPath, 'wx'); // O_CREAT | O_EXCL
-      try {
-        fs.writeSync(fd, JSON.stringify({ pid: this._selfPid, host: this._host, acquiredAt: this._now() }));
-      } finally {
-        fs.closeSync(fd);
-      }
-      return true;
-    } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
-      return false;
-    }
+  // Single attempt; the release function, or null while another process holds the lock.
+  // A lock without readable content has only its file age, held to the same limit as a holder.
+  _tryLock() {
+    return takeLockFile(this._lockPath, {
+      pid: this._selfPid,
+      host: this._host,
+      acquiredAt: this._now(),
+    }, (holder, ageMs) => {
+      if (holder === undefined) return ageMs > this._lockMaxHoldMs;
+      if (!Number.isInteger(holder?.pid)) return true;
+      if (holder.host === this._host && !this._isAlive(holder.pid, holder.host)) return true;
+      return this._now() - (holder.acquiredAt || 0) > this._lockMaxHoldMs;
+    });
   }
 
   // Synchronous lock acquire — blocks via Atomics.wait (no CPU busy-spin). Used
@@ -474,48 +473,23 @@ export class SlotLedger {
   _withLockSync(fn) {
     if (!fs.existsSync(this._dir)) fs.mkdirSync(this._dir, { recursive: true });
     let deadline = this._now() + this._lockTimeoutMs;
-    for (;;) {
-      if (this._tryWriteLock()) break;
-      this._maybeBreakStaleLock();
+    let release = this._tryLock();
+    while (!release) {
       if (this._now() >= deadline) {
         throw new LedgerLockTimeoutError(`SlotLedger: lock acquire timed out after ${this._lockTimeoutMs}ms`);
       }
       this._sleepSync(this._spinMs);
+      release = this._tryLock();
     }
     try {
       return fn(this._readLedger());
     } finally {
-      this._releaseLock();
+      release();
     }
   }
 
   _sleepSync(ms) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  }
-
-  // Break a stale lock atomically: rename it aside (only one racer wins the
-  // rename), then unlink. After that, normal O_EXCL contention resumes.
-  _maybeBreakStaleLock() {
-    let info;
-    try {
-      info = JSON.parse(fs.readFileSync(this._lockPath, 'utf8'));
-    } catch {
-      return; // unreadable/gone — next openSync('wx') will race normally
-    }
-    let stale = false;
-    if (!info || !Number.isInteger(info.pid)) stale = true;
-    else if (info.host === this._host && !this._isAlive(info.pid, info.host)) stale = true;
-    else if (this._now() - (info.acquiredAt || 0) > this._lockMaxHoldMs) stale = true;
-    if (!stale) return;
-    let brokenPath = `${this._lockPath}.broken.${this._selfPid}.${this._now()}.${crypto.randomBytes(4).toString('hex')}`;
-    try {
-      fs.renameSync(this._lockPath, brokenPath); // atomic: only one racer succeeds
-      fs.unlinkSync(brokenPath);
-    } catch { /* another racer broke it first */ }
-  }
-
-  _releaseLock() {
-    try { fs.unlinkSync(this._lockPath); } catch { /* already released/broken */ }
   }
 
   /**

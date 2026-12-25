@@ -205,4 +205,77 @@ describe('SlotLedger (WS-LEDGER)', () => {
     assert.equal(g1 + g2, limit, `expected exactly ${limit} grants, got ${g1}+${g2}`);
     assert.equal(await new SlotLedger({ dir }).activeCount({ groupKey: 'g' }), limit);
   });
+
+  describe('a lock without a readable holder', () => {
+    let lockPath;
+    let quick = () => new SlotLedger({ dir, lockTimeoutMs: 150, spinMs: 5 });
+    let request = { admissionId: 'a', groupKey: 'g', limit: 1 };
+
+    beforeEach(() => {
+      lockPath = path.join(dir, 'slots.lock');
+    });
+
+    function writeLock(content, ageMs) {
+      fs.writeFileSync(lockPath, content);
+      let writtenAt = new Date(Date.now() - ageMs);
+      fs.utimesSync(lockPath, writtenAt, writtenAt);
+    }
+
+    for (let [name, content] of [['empty', ''], ['cut off', '{"pid":12']]) {
+      it(`is broken once it is old: ${name}`, async () => {
+        writeLock(content, 11_000);
+        assert.equal((await quick().acquire(request)).granted, true);
+        writeLock(content, 11_000);
+        assert.equal(quick().releaseSync(request).released, true);
+        assert.deepEqual(fs.readdirSync(dir), ['slots.json']);
+      });
+
+      it(`is left alone while it is fresh: ${name}`, async () => {
+        writeLock(content, 8_000);
+        await assert.rejects(() => quick().acquire(request), LedgerLockTimeoutError);
+        assert.equal(fs.readFileSync(lockPath, 'utf8'), content);
+      });
+    }
+
+    it('never appears when a process is killed while it takes the lock', async () => {
+      for (let step of ['writeSync,writeFileSync', 'linkSync', 'rmSync']) {
+        let script = `
+          import fs from 'node:fs';
+          import { SlotLedger } from ${JSON.stringify(MODULE_PATH)};
+          let ledger = new SlotLedger({ dir: ${JSON.stringify(dir)} });
+          for (let name of ${JSON.stringify(step.split(','))}) fs[name] = () => process.kill(process.pid, 'SIGKILL');
+          ledger.sweepSync();
+        `;
+        let child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: 'inherit' });
+        let signal = await new Promise((resolve) => child.on('exit', (_code, by) => resolve(by)));
+        assert.equal(signal, 'SIGKILL', step);
+        assert.equal((await quick().acquire({ ...request, admissionId: step, limit: 9 })).granted, true, step);
+      }
+    });
+
+    it('lets several processes that find it old in one at a time', async () => {
+      writeLock('', 11_000);
+      let rounds = 15;
+      let script = `
+        import fs from 'node:fs';
+        import { SlotLedger } from ${JSON.stringify(MODULE_PATH)};
+        let ledger = new SlotLedger({ dir: ${JSON.stringify(dir)}, lockTimeoutMs: 30000, spinMs: 1 });
+        let inside = ${JSON.stringify(path.join(dir, 'inside'))};
+        for (let i = 0; i < ${rounds}; i++) {
+          await ledger.transaction((data) => {
+            fs.writeFileSync(inside, '', { flag: 'wx' });
+            data.rounds = (data.rounds ?? 0) + 1;
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2);
+            fs.unlinkSync(inside);
+          });
+        }
+      `;
+      let codes = await Promise.all(Array.from({ length: 4 }, () => new Promise((resolve) => {
+        spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: 'inherit' }).on('exit', resolve);
+      })));
+      assert.deepEqual(codes, [0, 0, 0, 0]);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'slots.json'), 'utf8')).rounds, 4 * rounds);
+      assert.deepEqual(fs.readdirSync(dir), ['slots.json']);
+    });
+  });
 });

@@ -15,6 +15,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { takeLockFile } from './lock-file.js';
+
 const SECRET_KEY = /(secret|token|password|passphrase|api[-_]?key|credential|auth|cookie|private)/i;
 const BACKUP_ID = /^[A-Za-z0-9._-]+\.bak$/;
 const HISTORY_FILE = 'history.jsonl';
@@ -43,7 +45,7 @@ export function revisionOf(bytes) {
 }
 
 /**
- * Minimal exclusive lock (O_EXCL file with the holder PID); a lock of a dead holder, or one
+ * Minimal exclusive lock (a lockfile with the holder PID); a lock of a dead holder, or one
  * that stays unreadable, is broken. Callers with their own lock helper pass it as `withLock` instead.
  * @template T
  * @param {string} lockPath
@@ -53,30 +55,20 @@ export function revisionOf(bytes) {
  */
 export function withExclusiveLock(lockPath, fn, timeoutMs = 5000) {
   let deadline = Date.now() + timeoutMs;
-  for (;;) {
-    try {
-      let fd = fs.openSync(lockPath, 'wx', 0o600);
-      fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
-      fs.closeSync(fd);
-      break;
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      let holder = null;
-      let writtenAt = fs.statSync(lockPath, { throwIfNoEntry: false })?.mtimeMs ?? Infinity;
-      try {
-        holder = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-      } catch {
-        // being written or released
-      }
-      if (holder ? !pidAlive(holder.pid) : Date.now() - writtenAt > UNREADABLE_LOCK_MS) fs.rmSync(lockPath, { force: true });
-      if (Date.now() > deadline) throw new SafeFileError('lock-timeout', `Timed out waiting for ${lockPath}.`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-    }
+  let tryLock = () => takeLockFile(lockPath, {
+    pid: process.pid,
+    at: Date.now(),
+  }, (holder, ageMs) => holder ? !pidAlive(holder.pid) : ageMs > UNREADABLE_LOCK_MS);
+  let release = tryLock();
+  while (!release) {
+    if (Date.now() > deadline) throw new SafeFileError('lock-timeout', `Timed out waiting for ${lockPath}.`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    release = tryLock();
   }
   try {
     return fn();
   } finally {
-    fs.rmSync(lockPath, { force: true });
+    release();
   }
 }
 
