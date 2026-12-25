@@ -26,9 +26,10 @@ const LINK_REFUSED = new Set([
   'EOPNOTSUPP',
   'EPERM',
 ]);
-// A holder that blocks this long is looked up in the process table, then after twice the time, at most every 10 s.
+// A holder that blocks this long is looked up in the process table, then after twice the time, at most every 0.5 s:
+// a waiter that gives up after 5 s still notices a holder that was killed late in its wait.
 const LOOKUP_AFTER_MS = 200;
-const LOOKUP_MAX_MS = 10_000;
+const LOOKUP_MAX_MS = 500;
 
 /**
  * The live-looking holders found by earlier attempts, by lock path and holder.
@@ -254,7 +255,8 @@ function withEndedHolders(lockPath, isStale) {
     found.set(id, blocker);
     if (now >= blocker.lookupAt) {
       blocker.ended = isDefunct(holder.pid);
-      blocker.lookupAt = now + Math.min(now - blocker.since, LOOKUP_MAX_MS);
+      let done = performance.now();
+      blocker.lookupAt = done + Math.min(done - blocker.since, LOOKUP_MAX_MS);
     }
     return blocker.ended;
   }

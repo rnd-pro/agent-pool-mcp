@@ -58,6 +58,8 @@ function runPs(command, args, timeout = 5000) {
   return execFileSync(command, args, {
     encoding: 'utf8',
     timeout,
+    // A `ps` that hangs can also ignore SIGTERM, and this call blocks the caller until it has ended.
+    killSignal: 'SIGKILL',
     maxBuffer: 16 * 1024 * 1024,
     stdio: ['ignore', 'pipe', 'ignore'],
     env: {
@@ -149,15 +151,18 @@ export function processExists(pid) {
 
 /**
  * Has this process ended while its parent has not collected it yet? Its PID still exists then, for as long as
- * the parent is busy. `ps` names such a process `<defunct>` on macOS and Linux.
+ * the parent is busy. Read from the process state, not from the name, which a running process can choose.
  * @param {number} pid
  * @returns {boolean} false also when the state cannot be read
  */
 export function isDefunct(pid) {
-  let identity = readProcessIdentity(pid, {
-    run: (command, args) => runPs(command, args, 1000),
-  });
-  return Boolean(identity?.name.endsWith('<defunct>'));
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    let [, shown, state] = /^\s*(\d+)\s+(\S)/.exec(runPs('ps', ['-o', 'pid=,stat=', '-p', String(pid)], 1000)) ?? [];
+    return Number(shown) === pid && state === 'Z';
+  } catch {
+    return false;
+  }
 }
 
 /**
