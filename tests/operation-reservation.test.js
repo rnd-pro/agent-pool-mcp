@@ -185,7 +185,7 @@ describe('a run without a reservation', () => {
         lease,
         run: async () => { started = true; },
       });
-      assert.deepEqual([refused.stop, started], ['lease_lost', false]);
+      assert.deepEqual([refused.stop, refused.started, started], ['lease_lost', false, false]);
 
       lease = await admit(operations);
       let stopped = await runUnderLease({
@@ -198,7 +198,21 @@ describe('a run without a reservation', () => {
           });
         },
       });
-      assert.equal(stopped.stop, 'lease_lost');
+      assert.deepEqual([stopped.stop, stopped.started], ['lease_lost', true]);
+    });
+
+    it('releases the lease when the start cannot be recorded', async () => {
+      let operations = make();
+      let lease = await admit(operations);
+      operations.markRunning = async () => { throw new Error('ledger busy'); };
+      await assert.rejects(runUnderLease({
+        operations,
+        lease,
+        timeoutMs: 5000,
+        recheckMs: 50,
+        run: async () => assert.fail('must not run'),
+      }), /ledger busy/);
+      assert.deepEqual(operations.read().operations, {});
     });
   });
 

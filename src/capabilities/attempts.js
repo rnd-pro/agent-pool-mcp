@@ -121,17 +121,19 @@ export async function inlineAttempt(context, adapter, record, { operations, dir,
       error: 'The operation lease was lost before the grant.',
     };
   }
-  countDispatch(record, resource.id, dir);
   let run = await runUnderLease({
     operations,
     lease: admitted.lease,
     timeoutMs: resource.limits.timeoutS * 1000,
     abort: request.signal,
     recheckMs,
-    run: signal => adapter.run({
-      ...context,
-      signal,
-    }),
+    run: (signal) => {
+      countDispatch(record, resource.id, dir);
+      return adapter.run({
+        ...context,
+        signal,
+      });
+    },
   });
   let base = {
     leaseId: admitted.lease.leaseId,
@@ -143,7 +145,9 @@ export async function inlineAttempt(context, adapter, record, { operations, dir,
     return {
       ...base,
       status: 'failed',
-      error: 'The operation lease was lost; nothing runs without a reservation.',
+      error: run.started
+        ? 'The operation lease was lost while the adapter ran, so it was stopped; it may have had an effect.'
+        : 'The operation lease was lost before the adapter started; nothing ran.',
     };
   }
   if (run.stop) {

@@ -179,7 +179,7 @@ export async function admitInline({ operations, resource, key, labels, abort, re
  * @param {AbortSignal} [options.abort]
  * @param {number} [options.recheckMs]
  * @param {(signal: AbortSignal) => Promise<T>} options.run
- * @returns {Promise<{value?: T, error?: Error, stop: 'cancelled'|'timeout'|'lease_lost'|null, execMs: number}>}
+ * @returns {Promise<{started: boolean, value?: T, error?: Error, stop: 'cancelled'|'timeout'|'lease_lost'|null, execMs: number}>}
  */
 export async function runUnderLease({ operations, lease, timeoutMs, abort, recheckMs = 1000, run }) {
   let controller = new AbortController();
@@ -197,10 +197,15 @@ export async function runUnderLease({ operations, lease, timeoutMs, abort, reche
   let running = await operations.markRunning(lease.leaseId, null, startedAt, {
     holder,
     heldUntil: startedAt + timeoutMs,
+  }).catch(async (error) => {
+    abort?.removeEventListener('abort', onAbort);
+    await operations.release(lease.leaseId, { exitReason: 'failed' }, holder).catch(() => null);
+    throw error;
   });
   if (!running) {
     abort?.removeEventListener('abort', onAbort);
     return {
+      started: false,
       stop: 'lease_lost',
       execMs: 0,
     };
@@ -235,6 +240,7 @@ export async function runUnderLease({ operations, lease, timeoutMs, abort, reche
   }, holder);
   return {
     ...outcome,
+    started: true,
     stop: stopped,
     execMs: exitedAt - startedAt,
   };
