@@ -185,6 +185,92 @@ describe('admission of concurrent suites across projects', () => {
     assert.deepEqual(leases(), []);
   });
 
+  for (let [how, leave] of Object.entries({
+    ends: async ({ outer, leaveFile }) => {
+      fs.writeFileSync(leaveFile, '');
+      assert.equal(await outer.done, 0);
+    },
+    'loses its wrapper and ends': async ({ outer, leaveFile, lease }) => {
+      process.kill(outer.pid, 'SIGKILL');
+      await outer.done;
+      await waitFor(() => leases().find(item => item.leaseId === lease.leaseId)?.state === 'orphaned');
+      fs.writeFileSync(leaveFile, '');
+    },
+    'is killed with its wrapper': async ({ outer, lease }) => {
+      process.kill(outer.pid, 'SIGKILL');
+      process.kill(lease.process.rootPid, 'SIGKILL');
+      await outer.done;
+    },
+  })) {
+    it(`a browser run that ${how} leaves its reservation to the one it started, until that ends`, async () => {
+      let inner = project('inner', { workers: 1 });
+      let next = project('next', { workers: 1 });
+      let leaveFile = path.join(inner.cwd, 'leave');
+      let suite = [process.execPath, '--test', 'test/a.test.js'];
+      let command = [process.execPath, CLI, 'op', 'run', '--profile', 'browser', '--project', 'nested', '--', ...suite];
+      let outer = start(inner, 'browser', [process.execPath, '-e', `
+        const { spawn } = require('node:child_process');
+        const fs = require('node:fs');
+        const [program, ...args] = ${JSON.stringify(command)};
+        spawn(program, args, { detached: true, stdio: 'ignore' }).unref();
+        setInterval(() => {
+          if (fs.existsSync(${JSON.stringify(leaveFile)}) || !fs.existsSync(${JSON.stringify(dir)})) process.exit();
+        }, 30);
+      `]);
+      let nested = () => leaseOf({ name: 'nested' });
+      await waitFor(() => inner.running() && nested()?.process);
+      started.push(nested().holder.pid, nested().process.rootPid);
+      let lease = leaseOf(inner);
+      started.push(lease.process.rootPid);
+      let { cpu, exclusive } = lease.vector;
+      let second = start(next, 'browser', suite);
+      assert.equal((await waiting(next)).reason, 'exclusive_held');
+
+      await leave({
+        outer,
+        leaveFile,
+        lease,
+      });
+      await waitFor(() => !leaseOf(inner));
+      // Several decisions of the waiting browser run pass.
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      assert.deepEqual([next.running(), leaseOf(next).state, leaseOf(next).wait?.reason], [false, 'waiting', 'exclusive_held']);
+      assert.deepEqual([nested().vector.cpu, nested().vector.exclusive, coresHeld()], [cpu, exclusive, cpu]);
+
+      inner.finish();
+      await waitFor(next.running);
+      next.finish();
+      assert.equal(await second.done, 0);
+      assert.deepEqual(leases(), []);
+      assert.deepEqual(operations.history().map(entry => entry.project).sort(), ['inner', 'nested', 'next']);
+    });
+  }
+
+  it('two operations that each wait for more beside them end instead of blocking each other', async () => {
+    fs.writeFileSync(env.PORTAL_CONFIG_PATH, JSON.stringify({ agentPortal: { hostResources: { heartbeatMs: 500, rampMs: 0, agingMs: 3000 } } }));
+    let go = path.join(dir, 'go');
+    let command = [process.execPath, CLI, 'op', 'run', '--profile', 'heavy-test', '--cpu', '6', '--nested', '--', process.execPath, '-e', ''];
+    let runs = ['one', 'two'].map(name => start(project(name, { workers: 1 }), 'heavy-test', [process.execPath, '-e', `
+      const { spawnSync } = require('node:child_process');
+      const fs = require('node:fs');
+      const [program, ...args] = ${JSON.stringify(command)};
+      const timer = setInterval(() => {
+        if (!fs.existsSync(${JSON.stringify(dir)})) process.exit(9);
+        if (!fs.existsSync(${JSON.stringify(go)})) return;
+        clearInterval(timer);
+        const { status, stderr } = spawnSync(program, args, { encoding: 'utf8', timeout: 15000 });
+        fs.writeFileSync('told', String(stderr));
+        process.exit(status ?? 8);
+      }, 30);
+    `]));
+    await waitFor(() => leases().filter(lease => lease.process).length === 2);
+    started.push(...leases().map(lease => lease.process.rootPid));
+    fs.writeFileSync(go, '');
+    assert.deepEqual(await Promise.all(runs.map(run => run.done)), [2, 2]);
+    for (let name of ['one', 'two']) assert.match(fs.readFileSync(path.join(dir, name, 'told'), 'utf8'), /no capacity beside it for 3 s/);
+    assert.deepEqual(leases(), []);
+  });
+
   it('other load of the host counts against a new suite', async () => {
     env.AGENT_POOL_INJECTED_SIGNALS = JSON.stringify({ ...HOST, load1m: 8 });
     let suite = project('busy', { workers: 4 });

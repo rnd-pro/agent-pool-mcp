@@ -302,6 +302,14 @@ async function waitForGrant(request, { operations, heartbeatMs, queueNoticeMs, r
         },
       };
     }
+    // Two parents that each wait for a nested operation could hold each other's capacity for good.
+    let beside = operations.read().operations[lease.waitsBeside?.leaseId];
+    let { agingMs } = operations.policy();
+    if (beside && Date.now() - lease.waitsBeside.since >= agingMs) {
+      await operations.release(leaseId, { exitReason: 'cancelled_waiting' }, holder);
+      throw Object.assign(new Error(`This runs inside operation ${beside.leaseId} (${beside.profile}), and the host had no capacity beside it for ${Math.round(agingMs / 1000)} s`
+        + `${lease.wait ? ` (${lease.wait.detail})` : ''}. It was not started, so that the outer operation can go on.`), { code: 'nested_lease' });
+    }
     let reason = lease.wait ? `${lease.wait.reason}:${lease.wait.dimension ?? ''}` : null;
     if (reason && reason !== lastReason) {
       lastReason = reason;

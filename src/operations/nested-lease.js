@@ -3,7 +3,8 @@
  * uses that reservation and never waits for the parent, which waits for it. The parent is proven by the ledger and
  * the process table: the requester is a live member of the tree a lease records. No environment value is trusted.
  *
- * Operations of one parent share its reservation; the parent states how much runs at once.
+ * Operations of one parent share its reservation. Nothing limits how many run at once: that is up to the parent.
+ * The reservation outlives the parent while one of them still runs (passReservationOn).
  *
  * @module agent-pool/operations/nested-lease
  */
@@ -41,10 +42,12 @@ function processesAbove(pid, table) {
  */
 export function parentLease(operations, holder, { table, host }) {
   let above = processesAbove(holder.pid, table);
-  let leases = Object.values(operations).filter(lease => ACTIVE_STATES.includes(lease.state) && lease.host === host && !lease.within);
-  let parent = leases.find(lease => lease.process
+  let leases = Object.values(operations).filter(lease => ACTIVE_STATES.includes(lease.state) && lease.host === host);
+  let around = leases.filter(lease => lease.process
     && (treeMembers(lease.process, table).some(row => row.pid === holder.pid)
       || (lease.process.descendants ?? []).some(identity => above.has(identity.pid) && identityState(identity, table) === 'alive')));
+  // An operation inside a nested one uses the reservation that one uses.
+  let parent = around.find(lease => !lease.within) ?? operations[around[0]?.within];
   return {
     parent: parent ?? null,
     starting: !parent && leases.some(lease => lease.state === 'granted' && !lease.heldUntil
@@ -96,7 +99,8 @@ export function nestedDecision(parent, { vector, nested }, equal, { signals, pol
       refusal: null,
     };
   }
-  return refuse(`${missing}. Reserve it for the outer operation, or run this one on its own`);
+  return refuse(`${missing}. Reserve it for the outer operation, ${fitsBeside
+    ? 'ask for it beside the outer one with --nested, ' : ''}or run this one on its own`);
 }
 
 /**
@@ -121,4 +125,22 @@ export function leaseWithin(parent, now) {
     grantedAt: now,
     wait: null,
   };
+}
+
+/**
+ * Keep the reservation of an operation that ended while operations inside it still run: one of them holds it from now
+ * on, and the others use it there. The last one that ends gives it back.
+ *
+ * @param {Record<string, object>} operations changed in place; `ended` is no longer in it
+ * @param {object} ended
+ */
+export function passReservationOn(operations, ended) {
+  let [heir, ...others] = Object.values(operations)
+    .filter(lease => lease.within === ended.leaseId && ACTIVE_STATES.includes(lease.state));
+  if (!heir) return;
+  heir.vector = ended.vector;
+  heir.lane = ended.lane;
+  heir.inheritedFrom = ended.leaseId;
+  delete heir.within;
+  for (let lease of others) lease.within = heir.leaseId;
 }

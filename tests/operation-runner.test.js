@@ -410,6 +410,36 @@ ${waits}
     assert.equal(fixtureProcesses().filter(row => row.pgid === pids[0]).length, 0);
   });
 
+  it('a stopped operation leaves no descendant in its own group that ignores SIGTERM', async () => {
+    let ops = makeOperations(dir);
+    let controller = new AbortController();
+    let run = runOperation({
+      argv: [NODE, '-e', `
+        const { spawn } = require('node:child_process');
+        spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setTimeout(() => {}, 30000)', '${TAG}'], { stdio: 'ignore', detached: true });
+        setTimeout(() => {}, 30000);
+      `, TAG],
+      profile: 'heavy-test',
+      stdio: 'ignore',
+      sampleMs: 100,
+      cleanupGraceMs: 500,
+      abort: controller.signal,
+      operations: ops,
+      onEvent: (event) => {
+        if (event.type === 'started') started.push(event.pid);
+      },
+    });
+    let lease = await waitFor(() => Object.values(ops.read().operations).find(item => item.process?.descendants?.length));
+    let descendant = lease.process.descendants[0].pid;
+    started.push(descendant);
+    // The handler needs a moment to exist.
+    await new Promise(resolve => setTimeout(resolve, 500));
+    controller.abort();
+    let { cleanup } = await run;
+    assert.deepEqual([cleanup.forced, cleanup.remaining], [true, 0]);
+    assert.equal(aliveByPid(descendant), false);
+  });
+
   it('stops the tree at the execution timeout, counted from the process start', async () => {
     let ops = makeOperations(dir);
     let result = await runOperation({

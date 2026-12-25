@@ -11,7 +11,7 @@ import path from 'node:path';
 
 import { checkoutCommit } from './checkout-commit.js';
 import { WAKE_FILE } from './operation-ledger.js';
-import { identityOf, signalOwnedTree, treeMembers, treeUsage } from './process-identity.js';
+import { identityOf, ownedProcessCount, signalOwnedTree, treeMembers, treeUsage } from './process-identity.js';
 import { serviceDecision } from './shared-services.js';
 
 /** Exit status when the command never started (cancelled while waiting). */
@@ -379,7 +379,9 @@ export async function execute(context) {
   await operations.markCleanup(leaseId, exitedAt);
 
   // Cleanup clock: whatever of the owned tree outlived the root.
-  let cleanup = await cleanupTree(tree, readTable, cleanupGraceMs, stopRequested ? stopRequested.at : exitedAt);
+  let cleanup = await cleanupTree(tree, readTable, cleanupGraceMs, stopRequested ? stopRequested.at : exitedAt, {
+    stopped: Boolean(stopRequested),
+  });
   let cleanedAt = Date.now();
   // A run that changed its checkout, or was stopped, proves nothing about the commit.
   let commit = start.commit && !stopRequested && (await readCommit(context)).commit === start.commit ? start.commit : null;
@@ -432,10 +434,12 @@ export async function execute(context) {
  * @param {() => import('./process-identity.js').ProcessTable} readTable
  * @param {number} graceMs
  * @param {number} since
+ * @param {{stopped?: boolean}} [options] `stopped`: the operation was told to stop, so recorded descendants that left
+ *   its group end too. After a normal exit they may go on: an operation inside this one has a lease of its own.
  * @returns {Promise<{remainingAtExit: number, signalled: boolean, forced: boolean, remaining: number}>}
  */
-export async function cleanupTree(tree, readTable, graceMs, since) {
-  let members = () => treeMembers(tree, readTable()).length;
+export async function cleanupTree(tree, readTable, graceMs, since, { stopped = false } = {}) {
+  let members = () => (stopped ? ownedProcessCount(tree, readTable()) : treeMembers(tree, readTable()).length);
   let remainingAtExit = members();
   let result = {
     remainingAtExit,
@@ -472,8 +476,8 @@ export async function stopOrphanedTree(lease, readTable, graceMs = 5000) {
   let tree = lease?.process;
   if (lease?.state !== 'orphaned' || !tree) return { stopped: false };
   let table = readTable();
-  if (!treeMembers(tree, table).length) return { stopped: false };
-  let cleanup = await cleanupTree(tree, readTable, graceMs, Date.now());
+  if (!ownedProcessCount(tree, table)) return { stopped: false };
+  let cleanup = await cleanupTree(tree, readTable, graceMs, Date.now(), { stopped: true });
   return {
     stopped: true,
     cleanup,

@@ -23,7 +23,7 @@ import path from 'node:path';
 import { continueCapacityWait, endCapacityWait, guardRecord, signalReadings } from '../runner/capacity-wait.js';
 import { getSlotLedger } from '../runner/slot-ledger.js';
 import { hostSignalReader } from './host-signals.js';
-import { leaseWithin, nestedDecision, parentLease } from './nested-lease.js';
+import { leaseWithin, nestedDecision, parentLease, passReservationOn } from './nested-lease.js';
 import { planGrants } from './lease-scheduler.js';
 import { readHostResourcesPolicy } from './profiles.js';
 import { processExists, readProcessTable } from './process-identity.js';
@@ -245,6 +245,11 @@ export class OperationLedger {
       if (starting) return { starting };
       let inside = parent ? nestedDecision(parent, request, existing, { signals, policy, now }) : null;
       if (inside?.refusal) return { refusal: inside.refusal };
+      // It waits beside its parent, which may wait for it: the runner limits this wait.
+      let waitsBeside = inside && !inside.reuse ? {
+        leaseId: parent.leaseId,
+        since: now,
+      } : null;
       if (existing && !(existing.state === 'waiting' && existing.holderLost)) {
         if (!isSameHolder(existing.holder, request.holder)) {
           existing.duplicates = (existing.duplicates ?? 0) + 1;
@@ -267,6 +272,7 @@ export class OperationLedger {
         existing.holderLost = null;
         existing.heartbeatAt = now;
         existing.updatedAt = now;
+        existing.waitsBeside = waitsBeside;
         if (inside?.reuse) Object.assign(existing, leaseWithin(parent, now));
         return {
           leaseId: existing.leaseId,
@@ -292,6 +298,7 @@ export class OperationLedger {
         command: sanitizeLabel(request.command),
         priority: Number.isFinite(request.priority) ? request.priority : 1,
         nested: Boolean(request.nested),
+        waitsBeside,
         host: this.host,
         holder: request.holder,
         holderLost: null,
@@ -408,6 +415,7 @@ export class OperationLedger {
       let lease = operations[leaseId];
       if (!lease || (holder && !isSameHolder(lease.holder, holder))) return null;
       delete operations[leaseId];
+      passReservationOn(operations, lease);
       let entry = historyEntry(lease, result, now);
       history.push(entry);
       return entry;

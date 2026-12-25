@@ -140,7 +140,7 @@ export function historyEntry(lease, result, now) {
     label: lease.label,
     command: lease.command,
     priority: lease.priority,
-    within: lease.within ?? null,
+    within: lease.within ?? lease.inheritedFrom ?? null,
     host: lease.host,
     ports: lease.ports ?? [],
     share: lease.share ?? null,

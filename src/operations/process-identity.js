@@ -246,6 +246,21 @@ export function treeMembers(tree, table) {
 }
 
 /**
+ * What `signalOwnedTree` reaches: the live members, and the recorded descendants in groups of their own that still run
+ * after the root ended.
+ * @param {{rootPid: number, pgid: number, startedAt: number, name: string, descendants?: ProcessIdentity[]}} tree
+ * @param {ProcessTable} table
+ * @returns {number}
+ */
+export function ownedProcessCount(tree, table) {
+  let pids = new Set(treeMembers(tree, table).map(row => row.pid));
+  for (let identity of tree.descendants ?? []) {
+    if (identityState(identity, table) === 'alive') pids.add(identity.pid);
+  }
+  return pids.size;
+}
+
+/**
  * Usage of a tree at one sample: summed RSS, CPU percent and CPU seconds of its live members.
  * @param {ProcessRow[]} members
  * @returns {{processes: number, rssMb: number, cpuPct: number, cpuSeconds: number}}

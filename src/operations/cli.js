@@ -38,7 +38,8 @@ const USAGE = `Usage:
     --project <name>        --task <id>   --agent <id>   --run <id>   --label <text>
     --priority <p>          low, normal, high, critical or a number (default normal)
     --nested                an operation of a running parent (ranks above new work); inside the parent's own process
-                            tree it uses the parent's lease, and this asks for more beside it when that is too small
+                            tree it uses the parent's lease, and this asks for more beside it when that is too small;
+                            that wait ends with exit 2 after the aging limit (5 minutes by default)
     --key <key>             idempotency key: a repeat waits for or returns the same operation
     --retryable             the caller may retry this command; refused without a stable --key
     --parallel <n>          internal parallelism (counts as n cores); without it, what the command says
