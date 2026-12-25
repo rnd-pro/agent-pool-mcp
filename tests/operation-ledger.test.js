@@ -250,6 +250,61 @@ describe('operation leases in the slot ledger', () => {
     assert.equal(leases.length, 1);
   });
 
+  it('a waiter that reports again after missed heartbeats keeps its place past the adoption window and is granted', async () => {
+    let ops = ctx.make();
+    let blocker = await ops.request(request(ctx.policy, ctx.spawnProcess(1200), 'browser'));
+    let holder = { ...ctx.spawnProcess(1201), token: 'first' };
+    let { lease: { leaseId, requestedAt } } = await ops.request(request(ctx.policy, holder, 'browser', { key: 'late' }));
+    ctx.clock.now += 1000;
+    let later = { ...ctx.spawnProcess(1202), token: 'later' };
+    let next = await ops.request(request(ctx.policy, later, 'browser'));
+    let step = async (ms) => {
+      ctx.clock.now += ms;
+      await ops.heartbeat(blocker.lease.leaseId);
+      await ops.heartbeat(next.lease.leaseId, { holder: later });
+    };
+    for (let i = 0; i < 4; i++) await step(ctx.policy.heartbeatMs);
+    assert.equal(ops.read().operations[leaseId].holderLost.reason, 'heartbeat expired');
+    let back = await ops.heartbeat(leaseId, { holder });
+    assert.equal(back.holderLost, null);
+    assert.equal(back.requestedAt, requestedAt);
+    // An equal request finds a waiter with a holder: it joins and takes nothing over.
+    let equal = await ops.request(request(ctx.policy, ctx.spawnProcess(1203), 'browser', { key: 'late' }));
+    assert.equal(equal.duplicate.active.leaseId, leaseId);
+    for (let waited = 0; waited <= ADOPTION_WINDOW_MS; waited += ctx.policy.heartbeatMs) {
+      await step(ctx.policy.heartbeatMs);
+      assert.equal((await ops.heartbeat(leaseId, { holder }))?.state, 'waiting');
+    }
+    await ops.release(blocker.lease.leaseId, { exitReason: 'success', exitCode: 0 });
+    assert.equal((await ops.heartbeat(leaseId, { holder })).state, 'granted');
+    assert.equal(ops.read().operations[next.lease.leaseId].state, 'waiting', 'the later request stays behind it');
+  });
+
+  it('a waiter that reports again after another request adopted its lease does not take it back', async () => {
+    let ops = ctx.make();
+    let blocker = await ops.request(request(ctx.policy, ctx.spawnProcess(1300), 'browser'));
+    let first = { ...ctx.spawnProcess(1301), token: 'first' };
+    let { lease: { leaseId } } = await ops.request(request(ctx.policy, first, 'browser', { key: 'taken' }));
+    for (let i = 0; i < 4; i++) {
+      ctx.clock.now += ctx.policy.heartbeatMs;
+      await ops.heartbeat(blocker.lease.leaseId);
+    }
+    let second = { ...ctx.spawnProcess(1302), token: 'second' };
+    assert.equal((await ops.request(request(ctx.policy, second, 'browser', { key: 'taken' }))).adopted, true);
+    ctx.clock.now += 1000;
+    let before = ops.read().operations[leaseId];
+    assert.equal(await ops.heartbeat(leaseId, { holder: first }), null);
+    assert.deepEqual(ops.read().operations[leaseId], {
+      ...before,
+      wait: ops.read().operations[leaseId].wait,
+      capacityWait: ops.read().operations[leaseId].capacityWait,
+    });
+    assert.equal((await ops.heartbeat(leaseId, { holder: second })).holder.token, 'second');
+    await ops.release(blocker.lease.leaseId, { exitReason: 'success', exitCode: 0 });
+    assert.equal(await ops.heartbeat(leaseId, { holder: first }), null);
+    assert.equal((await ops.heartbeat(leaseId, { holder: second })).state, 'granted');
+  });
+
   it('drops an unadopted waiter after the adoption window', async () => {
     let ops = ctx.make();
     await ops.request(request(ctx.policy, ctx.spawnProcess(1100), 'browser'));
