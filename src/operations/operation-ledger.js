@@ -38,6 +38,11 @@ export const WAKE_FILE = 'operations.wake';
 export const DEDUPE_WINDOW_MS = 10 * 60_000;
 const CACHE_MS = 2000;
 
+/** One request of one process: the token tells two requests of a process apart. */
+function isSameHolder(a, b) {
+  return a?.pid === b?.pid && a?.startedAt === b?.startedAt && a?.token === b?.token;
+}
+
 /**
  * Leases and history of one ledger directory, with the host signals and policy every decision uses.
  */
@@ -231,9 +236,7 @@ export class OperationLedger {
       }
       let existing = Object.values(operations).find(lease => lease.keyHash === hash);
       if (existing && !(existing.state === 'waiting' && existing.holderLost)) {
-        let sameHolder = existing.holder?.pid === request.holder.pid && existing.holder?.startedAt === request.holder.startedAt
-          && existing.holder?.token === request.holder.token;
-        if (!sameHolder) {
+        if (!isSameHolder(existing.holder, request.holder)) {
           existing.duplicates = (existing.duplicates ?? 0) + 1;
           return {
             lease: null,
@@ -310,17 +313,19 @@ export class OperationLedger {
   }
 
   /**
-   * Heartbeat and re-decide; returns the lease as it is now (null when it is gone).
+   * Heartbeat and re-decide; returns the lease as it is now (null when it is gone). A waiter names itself as
+   * `holder`: it keeps its place after missed heartbeats, and gets null when another request adopted the lease.
    * @param {string} leaseId
-   * @param {{usage?: object, descendants?: object[]}} [update]
+   * @param {{usage?: object, descendants?: object[], holder?: object}} [update]
    * @returns {Promise<object|null>}
    */
   async heartbeat(leaseId, update = {}) {
     let { value } = await this.transact((operations, { now }) => {
       let lease = operations[leaseId];
-      if (!lease) return null;
+      if (!lease || (update.holder && !isSameHolder(lease.holder, update.holder))) return null;
       lease.heartbeatAt = now;
       lease.updatedAt = now;
+      if (update.holder) lease.holderLost = null;
       // A holder that missed heartbeats but is alive takes its tree back.
       if (lease.state === 'orphaned' && lease.process) {
         lease.state = lease.exitedAt ? 'cleanup' : 'running';

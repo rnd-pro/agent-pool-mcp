@@ -234,7 +234,11 @@ async function runLeased(options) {
     }
     await waitForWake(operations.dir, heartbeatMs, abort);
     operations.invalidate();
-    lease = await operations.heartbeat(leaseId);
+    lease = await operations.heartbeat(leaseId, { holder });
+    // An equal request adopted the lease while this process could not report: it runs the operation.
+    if (!lease && (operations.read().operations[leaseId] || operations.history().some(entry => entry.leaseId === leaseId && entry.startedAt))) {
+      return waitForDuplicate({ active: { leaseId, state: 'adopted by an equal request' } }, operations, { onEvent, recheckMs, abort });
+    }
   }
   if (!lease) {
     return {
@@ -316,6 +320,8 @@ async function waitForDuplicate(duplicate, operations, { onEvent, recheckMs, abo
   while (!finished) {
     if (abort?.aborted) return emptyResult(leaseId, 'cancelled_waiting');
     await waitForWake(operations.dir, recheckMs, abort);
+    // Nobody else may look at the lease of a holder that was killed.
+    await operations.reconcile();
     finished = operations.history().find(entry => entry.leaseId === leaseId) ?? null;
     if (!finished && !operations.read().operations[leaseId]) {
       finished = operations.history().find(entry => entry.leaseId === leaseId) ?? null;

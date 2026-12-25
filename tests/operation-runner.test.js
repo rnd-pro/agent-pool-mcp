@@ -482,6 +482,38 @@ ${waits}
     assert.equal(manualResult.exitReason, 'cancelled');
   });
 
+  it('an operation adopted while its first caller could not report runs once, and both callers get its result', async () => {
+    let operations = makeOperations(dir, { heartbeatMs: 5000 });
+    let marker = path.join(dir, 'runs');
+    let stopBlocker = new AbortController();
+    let run = (argv, options) => runOperation({
+      argv,
+      profile: 'browser',
+      operations: makeOperations(dir, { heartbeatMs: 5000 }),
+      stdio: 'ignore',
+      sampleMs: 100,
+      ...options,
+    });
+    let blocker = run(sleeper(60_000), { abort: stopBlocker.signal });
+    let states = () => Object.values(operations.read().operations).map(lease => lease.state);
+    await waitFor(() => states().includes('running'));
+    let equal = () => run([NODE, '-e', `require('node:fs').appendFileSync(${JSON.stringify(marker)}, 'x'); process.exitCode = 4;`, TAG], { key: 'adopted' });
+    let first = equal();
+    await waitFor(() => states().includes('waiting'));
+    await operations.transact((leases, { now }) => {
+      Object.values(leases).find(lease => lease.state === 'waiting').holderLost = { at: now, reason: 'heartbeat expired' };
+    });
+    let second = equal();
+    await waitFor(() => Object.values(operations.read().operations).some(lease => lease.state === 'waiting' && !lease.holderLost));
+    stopBlocker.abort();
+    let results = await Promise.all([first, second, blocker]);
+    assert.equal(fs.readFileSync(marker, 'utf8'), 'x');
+    assert.deepEqual(results.slice(0, 2).map(({ exitCode, duplicate, adopted }) => ({ exitCode, duplicate, adopted })), [
+      { exitCode: 4, duplicate: true, adopted: false },
+      { exitCode: 4, duplicate: false, adopted: true },
+    ]);
+  });
+
   it('a second request with the same explicit key waits for the first and does not run again', async () => {
     let ops = makeOperations(dir);
     let counter = path.join(dir, 'count');

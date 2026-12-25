@@ -138,6 +138,37 @@ describe('agent-pool op as separate processes', () => {
     assert.equal(lines.length, 2);
   });
 
+  it('ends the wait for an equal operation whose holder and processes were killed', async () => {
+    let run = ['run', '--task', 'equal', '--key', 'equal-killed', '--', NODE, '-e', 'setTimeout(() => {}, 60000)', TAG];
+    let holder = wrapper(run);
+    let running = await waitFor(() => leaseOf(lease => lease.taskId === 'equal' && lease.state === 'running'));
+    started.push(running.process.rootPid);
+    let log = path.join(dir, 'equal.log');
+    let equal = wrapper(run, { log });
+    await waitFor(() => fs.readFileSync(log, 'utf8').includes('not running it again'));
+    process.kill(holder.pid, 'SIGKILL');
+    process.kill(running.process.rootPid, 'SIGKILL');
+    let outcome = await Promise.race([equal.done, new Promise(resolve => setTimeout(resolve, 20_000, 'still waiting').unref())]);
+    assert.equal(outcome.code, 1);
+  });
+
+  for (let signal of ['SIGTERM', 'SIGINT']) {
+    it(`stops its operation on ${signal} and says so in its exit status, also while it waits`, async () => {
+      let task = `stopped-${signal}`;
+      let holder = wrapper(['run', '--profile', 'browser', '--task', task, '--', NODE, '-e', 'setTimeout(() => {}, 60000)', TAG]);
+      let running = await waitFor(() => leaseOf(lease => lease.taskId === task && lease.state === 'running'));
+      started.push(running.process.rootPid);
+      let waiter = wrapper(['run', '--profile', 'browser', '--task', `${task}-waiter`, '--', NODE, '-e', '', TAG]);
+      await waitFor(() => leaseOf(lease => lease.taskId === `${task}-waiter` && lease.wait?.reason === 'exclusive_held'));
+      process.kill(waiter.pid, signal);
+      assert.equal((await waiter.done).code, 75);
+      process.kill(holder.pid, signal);
+      assert.equal((await holder.done).code, 130);
+      assert.equal(alive(running.process.rootPid), false);
+      assert.equal(operations.history().find(entry => entry.taskId === task).exitReason, 'cancelled');
+    });
+  }
+
   it('prints the status with explicit missing signals', async () => {
     let child = spawn(NODE, [CLI, 'op', 'status', '--json'], { env, stdio: ['ignore', 'pipe', 'ignore'] });
     started.push(child.pid);

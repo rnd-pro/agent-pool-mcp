@@ -99,16 +99,17 @@ export async function admitInline({ operations, resource, key, labels, abort, re
       slot.key,
     ],
   });
+  let holder = {
+    ...identity,
+    token: crypto.randomUUID(),
+  };
   let requested = await operations.request({
     key,
     explicitKey: false,
     profile: resource.operationProfile,
     vector,
     light,
-    holder: {
-      ...identity,
-      token: crypto.randomUUID(),
-    },
+    holder,
     project: labels.project ?? null,
     taskId: labels.taskId ?? null,
     runId: labels.runId ?? null,
@@ -145,7 +146,7 @@ export async function admitInline({ operations, resource, key, labels, abort, re
     }
     await waitForWake(operations.dir, heartbeatMs, abort);
     operations.invalidate();
-    lease = await operations.heartbeat(lease.leaseId);
+    lease = await operations.heartbeat(lease.leaseId, { holder });
   }
   if (!lease) {
     return {

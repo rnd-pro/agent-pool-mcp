@@ -25,7 +25,6 @@ import { priorityOrdinal } from '../runner/priority.js';
 import { OperationLedger } from './operation-ledger.js';
 import { runOperation } from './operation-runner.js';
 import { stopOrphanedTree } from './operation-execution.js';
-import { hostResourcesSnapshot } from './snapshot.js';
 import { attachOperation, EXIT_NO_SERVICE } from './shared-services.js';
 import { readProcessTable } from './process-identity.js';
 
@@ -242,9 +241,11 @@ function formatSignal(signal) {
 
 /**
  * @param {Record<string, string|boolean>} flags
- * @returns {number}
+ * @returns {Promise<number>}
  */
-function printStatus(flags) {
+async function printStatus(flags) {
+  // Not at the top: it loads the process manager, whose signal handlers end this process before `op run` stops its tree.
+  let { hostResourcesSnapshot } = await import('./snapshot.js');
   let snapshot = hostResourcesSnapshot({
     operations: ledgerFrom(flags),
     historyLimit: numberFlag(flags, 'history') ?? 10,
@@ -332,7 +333,7 @@ export async function runOpCli(args) {
   try {
     let { flags, positional, command } = parseOpArgs(rest);
     if (subcommand === 'run') return await runCommand(flags, command);
-    if (subcommand === 'status') return printStatus(flags);
+    if (subcommand === 'status') return await printStatus(flags);
     if (subcommand === 'cancel') return await cancelCommand(flags, positional);
     if (subcommand === 'attach') return await attachCommand(flags, positional, command);
     process.stderr.write(`${USAGE}\n`);
