@@ -5,6 +5,8 @@
  *
  * - `startIsolatedRun` turns this process into an isolated run (a test preload, a demo or a review script):
  *   it changes `process.env` and installs the in-process write and Keychain guards, which children inherit.
+ *   A worker thread that loads the same preload uses the run of its process and registers none of its own: it can
+ *   be terminated at any point, also as the holder of the registry lock, which then waits for the whole process.
  * - `prepareIsolatedChild` builds the environment of one child (an `op run` command) without changing this
  *   process; the caller releases it when the child's tree has ended.
  *
@@ -13,10 +15,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isMainThread } from 'node:worker_threads';
 
 import { writeKeychainShim } from './keychain-guard.js';
 import { ISOLATION_ENV, assertDestination, canonicalPath, isolatedChildEnv } from './path-guard.js';
-import { TestEnvironmentRegistry } from './test-env-registry.js';
+import { ROOT_MARKER, TestEnvironmentRegistry } from './test-env-registry.js';
 import { installWriteGuard } from './write-guard.js';
 
 /**
@@ -67,6 +70,22 @@ async function createIsolationRoot({ owner, prefix, runId, profiles, clearEnv, p
   };
 }
 
+/** The run this thread's process already is in; the thread got its environment and needs only the guards. */
+function joinIsolatedRun(profiles, env) {
+  installWriteGuard({
+    profiles,
+    env,
+  });
+  let root = /** @type {string} */ (env[ISOLATION_ENV.root]);
+  return {
+    root,
+    home: /** @type {string} */ (env.HOME),
+    runId: /** @type {string} */ (env[ISOLATION_ENV.runId]),
+    id: JSON.parse(fs.readFileSync(path.join(root, ROOT_MARKER), 'utf8')).id,
+    registry: new TestEnvironmentRegistry({ profiles }),
+  };
+}
+
 /**
  * @param {object} options
  * @param {string} options.owner suite or tool name recorded in the registry
@@ -78,6 +97,7 @@ async function createIsolationRoot({ owner, prefix, runId, profiles, clearEnv, p
  * @returns {Promise<{root: string, home: string, runId: string, id: string, registry: TestEnvironmentRegistry}>}
  */
 export async function startIsolatedRun({ owner, profiles, prefix = 'isolated-run', clearEnv = [], productEnv = () => ({}), env = process.env }) {
+  if (!isMainThread && env[ISOLATION_ENV.root]) return joinIsolatedRun(profiles, env);
   let runId = env[ISOLATION_ENV.runId] || `${owner}-${process.pid}-${Date.now().toString(36)}`;
   let created = await createIsolationRoot({
     owner,
