@@ -8,7 +8,8 @@
  *   goes back, so it cannot appear behind the back of its holder.
  * - Whoever created the lock looks for live ones aside before it counts as the holder. A lock can only be created
  *   after the earlier one left its place, so the later of two processes always finds the earlier one.
- * - A holder releases by voiding the content through its open file, which works wherever the file is.
+ * - A holder releases by moving its lock aside and deleting it there, or where a breaker has put it. When that
+ *   fails, it voids the content through its open file, which works wherever the file is.
  * A lock without a token was taken by an earlier version, which releases by path only: it is not kept aside.
  *
  * @module agent-pool/isolation/lock-file
@@ -22,7 +23,8 @@ const LINK_REFUSED = new Set([
   'EOPNOTSUPP',
   'EPERM',
 ]);
-// Names no holder, which makes the lock stale at once for every version.
+// Names no holder, which makes the lock stale at once for every version. Only for a file that cannot be deleted:
+// earlier versions remove a stale lock by its path, and with it the one that has just taken its place.
 const RELEASED = '{}';
 
 /**
@@ -167,6 +169,7 @@ function placeLock(lockPath, content) {
   } finally {
     removeFile(own);
   }
+  // Without links the lock is visible before its content: a late breaker can remove it in that moment.
   try {
     return writeNewFile(lockPath, content);
   } catch (error) {
@@ -175,19 +178,43 @@ function placeLock(lockPath, content) {
   }
 }
 
+/** @returns {boolean} whether the lock with this token was found and deleted */
+function deleteOwnLock(lockPath, token) {
+  let deleteOwn = (file) => {
+    if (readLock(file)?.holder?.token !== token) return false;
+    fs.rmSync(file);
+    return true;
+  };
+  if (readLock(lockPath)?.holder?.token === token) {
+    let moved = privatePath(lockPath, 'broken');
+    try {
+      fs.renameSync(lockPath, moved);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    if (deleteOwn(moved)) return true;
+    // A breaker moved it first. What was moved here instead is the lock of a successor, valid where it is now.
+  }
+  return privateFiles(lockPath).some(({ file, aside }) => aside && deleteOwn(file));
+}
+
 function releaseLock(lockPath, fd, token, size) {
+  let deleted = false;
+  try {
+    deleted = deleteOwnLock(lockPath, token);
+  } catch {
+    // Released by its content below.
+  }
   try {
     // One write of the same length: a reader sees the holder or none, never a part.
-    fs.writeSync(fd, RELEASED.padEnd(size), 0);
+    if (!deleted) fs.writeSync(fd, RELEASED.padEnd(size), 0);
   } catch {
-    // The token still finds the lock below.
+    // Nothing is left to try: the lock ends with this process or its age.
   }
   try {
     fs.closeSync(fd);
-    let isReleased = holder => holder !== undefined && (!holder?.pid || holder.token === token);
-    if (!removeStaleLock(lockPath, isReleased)) settleAll(lockPath, isReleased);
   } catch {
-    // The next one to take the lock removes the file.
+    // The descriptor is gone either way.
   }
 }
 

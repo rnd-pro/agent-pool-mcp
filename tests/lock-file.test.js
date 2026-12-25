@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -213,6 +214,66 @@ describe('lock file', () => {
     assert.deepEqual(files(), ['other.lock.new.dead', 'slots.lock.new.live', 'slots.lock.new.writing']);
   });
 
+  it('a lock aside whose file cannot be deleted is released by its content', () => {
+    for (let wasAside of [false, true]) {
+      let release = take(1);
+      if (wasAside) displace();
+      let remove = mock.method(fs, 'rmSync', () => {
+        throw Object.assign(new Error('refused'), {
+          code: 'EACCES',
+        });
+      });
+      release();
+      remove.mock.restore();
+      assert.equal(files().length, 1);
+      let next = take(2);
+      assert.ok(next);
+      next();
+      assert.deepEqual(files(), []);
+    }
+  });
+
+  it('a release finds its lock when a breaker moves it a moment earlier', () => {
+    let release = take(1);
+    beforeFirstMove((move) => {
+      displace();
+      move();
+    });
+    release();
+    assert.deepEqual(files(), []);
+  });
+
+  it('a release that moves the lock of a successor aside leaves it valid', () => {
+    let release = take(1);
+    let releaseNext;
+    beforeFirstMove((move) => {
+      displace();
+      alive.delete(1);
+      releaseNext = take(2);
+      alive.add(1);
+      move();
+    });
+    release();
+    assert.ok(releaseNext);
+    assert.equal(take(3), null);
+    assert.deepEqual(lockFile.readLockHolders(lockPath).map(holder => holder.pid), [2]);
+    releaseNext();
+    assert.deepEqual(files(), []);
+  });
+
+  it('a holder killed between moving and deleting its lock keeps nobody out', () => {
+    let release = take(1);
+    let remove = mock.method(fs, 'rmSync', () => {});
+    let write = mock.method(fs, 'writeSync', () => 0);
+    release();
+    remove.mock.restore();
+    write.mock.restore();
+    assert.equal(files().length, 1);
+    alive.delete(1);
+    take(2)();
+    assert.deepEqual(files(), []);
+  });
+
   for (let code of ['ENOTSUP', 'EPERM']) {
     it(`is created in place where links are refused: ${code}`, () => {
       mock.method(fs, 'linkSync', () => {
@@ -252,6 +313,108 @@ describe('lock file', () => {
       code: 'EACCES',
     });
     list.mock.restore();
+    assert.deepEqual(files(), []);
+  });
+});
+
+describe('together with an earlier version', () => {
+  // How earlier versions wait for a lock, judge it and release it: by path only, a lock without a holder is stale at once.
+  let earlier = `
+    import fs from 'node:fs';
+    let lockPath = process.argv[1];
+    export function earlierIsStale(content) {
+      let holder;
+      try {
+        holder = JSON.parse(content);
+      } catch {
+        return false;
+      }
+      if (!Number.isInteger(holder?.pid)) return true;
+      try {
+        process.kill(holder.pid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    }
+    export function runEarlier(fn) {
+      for (;;) {
+        try {
+          let fd = fs.openSync(lockPath, 'wx');
+          fs.writeSync(fd, JSON.stringify({ pid: process.pid }));
+          fs.closeSync(fd);
+          break;
+        } catch {
+          try {
+            if (earlierIsStale(fs.readFileSync(lockPath, 'utf8'))) fs.renameSync(lockPath, lockPath + '.broken.' + process.pid);
+          } catch {}
+        }
+      }
+      try {
+        fn();
+      } finally {
+        try { fs.unlinkSync(lockPath); } catch {}
+      }
+    }
+  `;
+
+  it('a release never shows a waiting process a lock without a holder', () => {
+    let isStale = holder => !holder?.pid;
+    let release = lockFile.takeLockFile(lockPath, {
+      pid: process.pid,
+    }, isStale);
+    let opened = [];
+    let look = () => {
+      try {
+        opened.push(open(lockPath, 'r'));
+      } catch (error) {
+        assert.equal(error.code, 'ENOENT');
+      }
+    };
+    let open = fs.openSync;
+    let read = fs.readFileSync;
+    let seen = [];
+    let readAll = () => seen.push(...opened.map(fd => read(fd, 'utf8')).filter(Boolean));
+    for (let name of ['openSync', 'renameSync', 'rmSync', 'unlinkSync', 'writeSync', 'closeSync']) {
+      let real = fs[name];
+      mock.method(fs, name, (...args) => {
+        look();
+        return real(...args);
+      });
+    }
+    release();
+    mock.restoreAll();
+    readAll();
+    opened.forEach(fd => fs.closeSync(fd));
+    assert.ok(seen.length > 1);
+    assert.deepEqual([...new Set(seen.map(content => JSON.parse(content).pid))], [process.pid]);
+    assert.deepEqual(files(), []);
+  });
+
+  it('lets old and new processes in one at a time', async () => {
+    let rounds = 300;
+    let inside = path.join(dir, 'inside');
+    let body = `
+      for (let i = 0; i < ${rounds}; i++) {
+        run(() => {
+          fs.writeFileSync(${JSON.stringify(inside)}, '', { flag: 'wx' });
+          fs.unlinkSync(${JSON.stringify(inside)});
+        });
+      }
+    `;
+    let scripts = [
+      `${earlier}\nlet run = runEarlier;\n${body}`,
+      `import fs from 'node:fs';
+      import { withExclusiveLock } from ${JSON.stringify(new URL('../src/isolation/safe-json-file.js', import.meta.url).href)};
+      let run = fn => withExclusiveLock(${JSON.stringify(lockPath)}, fn, 20000);
+      ${body}`,
+    ];
+    let codes = await Promise.all([...scripts, ...scripts].map(script => new Promise((resolve) => {
+      spawn(process.execPath, ['--input-type=module', '-e', script, lockPath], {
+        stdio: 'inherit',
+      }).on('exit', resolve);
+    })));
+    assert.deepEqual(codes, [0, 0, 0, 0]);
     assert.deepEqual(files(), []);
   });
 });
