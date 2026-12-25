@@ -54,10 +54,10 @@ function parseCpuTime(text) {
 const COLUMNS = 'pid=,ppid=,pgid=,lstart=,rss=,pcpu=,time=,comm=';
 
 // `lstart` is local time in the words of the locale: fix both for the parser.
-function runPs(command, args) {
+function runPs(command, args, timeout = 5000) {
   return execFileSync(command, args, {
     encoding: 'utf8',
-    timeout: 5000,
+    timeout,
     maxBuffer: 16 * 1024 * 1024,
     stdio: ['ignore', 'pipe', 'ignore'],
     env: {
@@ -145,6 +145,19 @@ export function processExists(pid) {
   } catch (error) {
     return error.code === 'EPERM';
   }
+}
+
+/**
+ * Has this process ended while its parent has not collected it yet? Its PID still exists then, for as long as
+ * the parent is busy. `ps` names such a process `<defunct>` on macOS and Linux.
+ * @param {number} pid
+ * @returns {boolean} false also when the state cannot be read
+ */
+export function isDefunct(pid) {
+  let identity = readProcessIdentity(pid, {
+    run: (command, args) => runPs(command, args, 1000),
+  });
+  return Boolean(identity?.name.endsWith('<defunct>'));
 }
 
 /**

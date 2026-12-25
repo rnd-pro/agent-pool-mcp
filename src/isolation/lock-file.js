@@ -16,13 +16,26 @@
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+
+import { isDefunct } from '../operations/process-identity.js';
 
 const LINK_REFUSED = new Set([
   'ENOTSUP',
   'EOPNOTSUPP',
   'EPERM',
 ]);
+// A holder that blocks this long is looked up in the process table, then after twice the time, at most every 10 s.
+const LOOKUP_AFTER_MS = 200;
+const LOOKUP_MAX_MS = 10_000;
+
+/**
+ * The live-looking holders found by earlier attempts, by lock path and holder.
+ * @type {Map<string, Map<string, {since: number, lookupAt: number, ended: boolean}>>}
+ */
+let blockers = new Map();
+
 // Names no holder, which makes the lock stale at once for every version. Only for a file that cannot be deleted:
 // earlier versions remove a stale lock by its path, and with it the one that has just taken its place.
 const RELEASED = '{}';
@@ -219,13 +232,60 @@ function releaseLock(lockPath, fd, token, size) {
 }
 
 /**
+ * `isStale`, and also true for a holder that was killed but not collected by its parent: its PID still exists, and
+ * the parent may itself be waiting for this lock.
+ * @param {string} lockPath
+ * @param {IsStaleLock} isStale
+ * @returns {{isStale: IsStaleLock, finish: () => void}} `finish` keeps the holders found by this attempt for the next one
+ */
+function withEndedHolders(lockPath, isStale) {
+  let earlier = blockers.get(lockPath);
+  let found = new Map();
+
+  function hasEnded(holder) {
+    if (!holder?.pid || holder.pid === process.pid || (holder.host && holder.host !== os.hostname())) return false;
+    let id = `${holder.pid} ${holder.token ?? holder.acquiredAt ?? holder.at}`;
+    let now = performance.now();
+    let blocker = found.get(id) ?? earlier?.get(id) ?? {
+      since: now,
+      lookupAt: now + LOOKUP_AFTER_MS,
+      ended: false,
+    };
+    found.set(id, blocker);
+    if (now >= blocker.lookupAt) {
+      blocker.ended = isDefunct(holder.pid);
+      blocker.lookupAt = now + Math.min(now - blocker.since, LOOKUP_MAX_MS);
+    }
+    return blocker.ended;
+  }
+
+  return {
+    isStale: (holder, ageMs) => isStale(holder, ageMs) || hasEnded(holder),
+    finish: () => {
+      if (found.size) blockers.set(lockPath, found);
+      else blockers.delete(lockPath);
+    },
+  };
+}
+
+/**
  * Take the lock without waiting; a stale one is broken first. An exception never leaves the lock taken.
  * @param {string} lockPath
  * @param {{pid: number} & Record<string, any>} holder recorded in the lock, with a `token` of its own
- * @param {IsStaleLock} isStale must hold for a holder without `pid`
+ * @param {IsStaleLock} isStale must hold for a holder without `pid`; a holder killed but not yet collected by its
+ *   parent is found here
  * @returns {(() => void) | null} release function, or null when another holder has the lock
  */
 export function takeLockFile(lockPath, holder, isStale) {
+  let judge = withEndedHolders(lockPath, isStale);
+  try {
+    return tryLock(lockPath, holder, judge.isStale);
+  } finally {
+    judge.finish();
+  }
+}
+
+function tryLock(lockPath, holder, isStale) {
   let token = crypto.randomBytes(8).toString('hex');
   let content = JSON.stringify({
     ...holder,

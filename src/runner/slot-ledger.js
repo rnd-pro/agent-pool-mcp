@@ -403,6 +403,7 @@ export class SlotLedger {
   // Durable write: tmp + fsync + atomic rename, so the dedup map is on stable
   // storage before redeem() returns (persisted-before-spawn-ack).
   _writeLedger(ledger) {
+    this._removeLeftFiles();
     let existedBefore = fs.existsSync(this._ledgerPath);
     let tmpPath = `${this._ledgerPath}.tmp.${this._selfPid}.${this._now()}`;
     let fd = fs.openSync(tmpPath, 'w');
@@ -414,6 +415,15 @@ export class SlotLedger {
     }
     fs.renameSync(tmpPath, this._ledgerPath);
     if (!existedBefore) this._fsyncDir(this._dir);
+  }
+
+  // Temporary files of writers that were killed before the rename. The caller holds the lock.
+  _removeLeftFiles() {
+    let prefix = `${path.basename(this._ledgerPath)}.tmp.`;
+    for (let name of fs.readdirSync(this._dir)) {
+      if (!name.startsWith(prefix) || this._isAlive(parseInt(name.slice(prefix.length), 10), this._host)) continue;
+      try { fs.rmSync(path.join(this._dir, name), { force: true }); } catch { /* the next write tries again */ }
+    }
   }
 
   _fsyncDir(dir) {
