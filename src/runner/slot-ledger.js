@@ -24,7 +24,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { breakStaleLockFile, createLockFile } from '../isolation/lock-file.js';
+import { takeLockFile } from '../isolation/lock-file.js';
 import { readStateJson } from '../isolation/state-file.js';
 import { getPortalStatePath } from '../runtime/paths.js';
 
@@ -432,20 +432,20 @@ export class SlotLedger {
   // shorter than lockMaxHoldMs), then release.
   async _withLock(fn) {
     if (!fs.existsSync(this._dir)) fs.mkdirSync(this._dir, { recursive: true });
-    await this._acquireLock();
+    let release = await this._acquireLock();
     try {
       let ledger = this._readLedger();
       return fn(ledger);
     } finally {
-      this._releaseLock();
+      release();
     }
   }
 
   async _acquireLock() {
     let deadline = this._now() + this._lockTimeoutMs;
     for (;;) {
-      if (this._tryWriteLock()) return;
-      this._maybeBreakStaleLock();
+      let release = this._tryLock();
+      if (release) return release;
       if (this._now() >= deadline) {
         throw new LedgerLockTimeoutError(`SlotLedger: lock acquire timed out after ${this._lockTimeoutMs}ms`);
       }
@@ -453,12 +453,18 @@ export class SlotLedger {
     }
   }
 
-  // Single attempt to create the lock; true on success, false when it exists.
-  _tryWriteLock() {
-    return createLockFile(this._lockPath, {
+  // Single attempt; the release function, or null while another process holds the lock.
+  // A lock without readable content has only its file age, held to the same limit as a holder.
+  _tryLock() {
+    return takeLockFile(this._lockPath, {
       pid: this._selfPid,
       host: this._host,
       acquiredAt: this._now(),
+    }, (holder, ageMs) => {
+      if (holder === undefined) return ageMs > this._lockMaxHoldMs;
+      if (!Number.isInteger(holder?.pid)) return true;
+      if (holder.host === this._host && !this._isAlive(holder.pid, holder.host)) return true;
+      return this._now() - (holder.acquiredAt || 0) > this._lockMaxHoldMs;
     });
   }
 
@@ -467,37 +473,23 @@ export class SlotLedger {
   _withLockSync(fn) {
     if (!fs.existsSync(this._dir)) fs.mkdirSync(this._dir, { recursive: true });
     let deadline = this._now() + this._lockTimeoutMs;
-    for (;;) {
-      if (this._tryWriteLock()) break;
-      this._maybeBreakStaleLock();
+    let release = this._tryLock();
+    while (!release) {
       if (this._now() >= deadline) {
         throw new LedgerLockTimeoutError(`SlotLedger: lock acquire timed out after ${this._lockTimeoutMs}ms`);
       }
       this._sleepSync(this._spinMs);
+      release = this._tryLock();
     }
     try {
       return fn(this._readLedger());
     } finally {
-      this._releaseLock();
+      release();
     }
   }
 
   _sleepSync(ms) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  }
-
-  // A lock without readable content has only its file age, held to the same limit as a holder.
-  _maybeBreakStaleLock() {
-    breakStaleLockFile(this._lockPath, (holder, ageMs) => {
-      if (holder === undefined) return ageMs > this._lockMaxHoldMs;
-      if (!Number.isInteger(holder?.pid)) return true;
-      if (holder.host === this._host && !this._isAlive(holder.pid, holder.host)) return true;
-      return this._now() - (holder.acquiredAt || 0) > this._lockMaxHoldMs;
-    });
-  }
-
-  _releaseLock() {
-    try { fs.unlinkSync(this._lockPath); } catch { /* already released/broken */ }
   }
 
   /**

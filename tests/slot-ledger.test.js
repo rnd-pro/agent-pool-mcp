@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, it, mock } from 'node:test';
+import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -277,28 +277,5 @@ describe('SlotLedger (WS-LEDGER)', () => {
       assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'slots.json'), 'utf8')).rounds, 4 * rounds);
       assert.deepEqual(fs.readdirSync(dir), ['slots.json']);
     });
-  });
-
-  it('gives a lock back that another process took while a stale one was being broken', async () => {
-    let lockPath = path.join(dir, 'slots.lock');
-    let holder = (pid) => JSON.stringify({ pid, host: os.hostname(), acquiredAt: Date.now() });
-    let taken = holder(process.pid);
-    fs.writeFileSync(lockPath, holder(DEAD_PID));
-    let rename = fs.renameSync;
-    let raced = mock.method(fs, 'renameSync', (from, to) => {
-      if (raced.mock.callCount() === 0) {
-        fs.unlinkSync(lockPath);
-        fs.writeFileSync(lockPath, taken);
-      }
-      rename(from, to);
-    });
-    try {
-      let ledger = new SlotLedger({ dir, lockTimeoutMs: 120, spinMs: 5 });
-      await assert.rejects(() => ledger.acquire({ admissionId: 'a', groupKey: 'g', limit: 1 }), LedgerLockTimeoutError);
-    } finally {
-      raced.mock.restore();
-    }
-    assert.equal(fs.readFileSync(lockPath, 'utf8'), taken);
-    assert.deepEqual(fs.readdirSync(dir), ['slots.lock']);
   });
 });

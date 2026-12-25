@@ -1,29 +1,76 @@
 /**
- * The two steps of an exclusive lockfile, product-neutral (Node.js built-ins only): create it, and break one
- * its holder left behind. Waiting and the rules for a stale holder stay with the caller. Local filesystems only.
+ * An exclusive lockfile, product-neutral (Node.js built-ins only). Waiting and the rules for a stale holder stay
+ * with the caller. Local filesystems only.
+ *
+ * A path cannot be removed on the condition that it still is the file one has read: a breaker, or a holder that
+ * releases, can move a lock that another process took in between. So nobody removes the lock itself:
+ * - It is renamed aside first and judged there. A live one stays aside and is as valid as in its place: it never
+ *   goes back, so it cannot appear behind the back of its holder.
+ * - Whoever created the lock looks for live ones aside before it counts as the holder. A lock can only be created
+ *   after the earlier one left its place, so the later of two processes always finds the earlier one.
+ * - A holder releases by voiding the content through its open file, which works wherever the file is.
+ * A lock without a token was taken by an earlier version, which releases by path only: it is not kept aside.
  *
  * @module agent-pool/isolation/lock-file
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
+
+const LINK_REFUSED = new Set([
+  'ENOTSUP',
+  'EOPNOTSUPP',
+  'EPERM',
+]);
+// Names no holder, which makes the lock stale at once for every version.
+const RELEASED = '{}';
+
+/**
+ * @callback IsStaleLock
+ * @param {any} holder undefined when the content is unreadable
+ * @param {number} ageMs age of the file
+ * @returns {boolean}
+ */
 
 function privatePath(lockPath, purpose) {
   return `${lockPath}.${purpose}.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
 }
 
+/** The files `privatePath` named for this lock, by any process. */
+function privateFiles(lockPath) {
+  let dir = path.dirname(lockPath);
+  let prefixes = ['new', 'broken'].map(purpose => `${path.basename(lockPath)}.${purpose}.`);
+  return fs.readdirSync(dir).filter(name => prefixes.some(prefix => name.startsWith(prefix))).map(name => ({
+    file: path.join(dir, name),
+    aside: name.startsWith(prefixes[1]),
+  }));
+}
+
+function removeFile(file) {
+  try {
+    fs.rmSync(file, {
+      force: true,
+    });
+  } catch {
+    // It names no live holder, so it is only a left-over file.
+  }
+}
+
 /** Holder and age come from one open file, so they never mix two locks. */
-function readLock(lockPath) {
+function readLock(file) {
   let fd;
   try {
-    fd = fs.openSync(lockPath, 'r');
-  } catch {
-    return null;
+    fd = fs.openSync(file, 'r');
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
   }
   try {
     let ageMs = Date.now() - fs.fstatSync(fd).mtimeMs;
+    let content = fs.readFileSync(fd, 'utf8');
     let holder;
     try {
-      holder = JSON.parse(fs.readFileSync(fd, 'utf8'));
+      holder = JSON.parse(content);
     } catch {
       // Left empty or cut off by a writer that did not finish.
     }
@@ -37,55 +84,159 @@ function readLock(lockPath) {
 }
 
 /**
- * Create the lock without waiting. It is linked into place with its content, so a process killed at any point
- * never leaves a lock that names no holder.
- * @param {string} lockPath
- * @param {object} holder
- * @returns {boolean} false when the lock exists
+ * Judge a lock that is aside and remove it unless its holder is live.
+ * @returns {Record<string, any> | null} the live holder
  */
-export function createLockFile(lockPath, holder) {
-  if (fs.existsSync(lockPath)) return false;
-  let own = privatePath(lockPath, 'new');
+function settleAside(file, isStale) {
+  let found;
   try {
-    fs.writeFileSync(own, JSON.stringify(holder), {
-      mode: 0o600,
-    });
-    fs.linkSync(own, lockPath);
-    return true;
+    found = readLock(file);
+  } catch {
+    return {}; // Cannot be judged now: somebody unknown may hold it.
+  }
+  if (!found) return null;
+  if (found.holder?.token && !isStale(found.holder, found.ageMs)) return found.holder;
+  removeFile(file);
+  return null;
+}
+
+/** Remove what ended processes left of this lock. @returns {Record<string, any>[]} the live holders aside */
+function settleAll(lockPath, isStale) {
+  let holders = [];
+  for (let { file, aside } of privateFiles(lockPath)) {
+    if (aside) {
+      let holder = settleAside(file, isStale);
+      if (holder) holders.push(holder);
+    } else {
+      removeUnfinished(file, isStale);
+    }
+  }
+  return holders;
+}
+
+function removeUnfinished(file, isStale) {
+  try {
+    let found = readLock(file);
+    if (found && isStale(found.holder, found.ageMs)) removeFile(file);
+  } catch {
+    // Not a lock yet, so it keeps nobody out.
+  }
+}
+
+/** @returns {boolean} whether the place of the lock was cleared */
+function removeStaleLock(lockPath, isStale) {
+  let aside = privatePath(lockPath, 'broken');
+  try {
+    let found = readLock(lockPath);
+    if (!found || !isStale(found.holder, found.ageMs)) return false;
+    fs.renameSync(lockPath, aside);
+  } catch {
+    return false; // Another process was first, or the file is not accessible now.
+  }
+  settleAside(aside, isStale);
+  return true;
+}
+
+function writeNewFile(file, content) {
+  let fd = fs.openSync(file, 'wx', 0o600);
+  try {
+    fs.writeFileSync(fd, content);
+    return fd;
   } catch (error) {
-    if (error.code !== 'EEXIST') throw error;
-    return false;
+    fs.closeSync(fd);
+    throw error;
+  }
+}
+
+/** @returns {number | null} the open lock, or null when the path is taken */
+function placeLock(lockPath, content) {
+  if (fs.existsSync(lockPath)) return null;
+  let own = privatePath(lockPath, 'new');
+  let fd;
+  try {
+    fd = writeNewFile(own, content);
+    // A link shows the lock only with its content.
+    fs.linkSync(own, lockPath);
+    return fd;
+  } catch (error) {
+    if (fd === undefined) throw error;
+    fs.closeSync(fd);
+    // ENOENT: the own file was taken for a left-over one.
+    if (error.code === 'EEXIST' || error.code === 'ENOENT') return null;
+    if (!LINK_REFUSED.has(error.code)) throw error;
   } finally {
-    fs.rmSync(own, {
-      force: true,
-    });
+    removeFile(own);
+  }
+  try {
+    return writeNewFile(lockPath, content);
+  } catch (error) {
+    if (error.code === 'EEXIST') return null;
+    throw error;
+  }
+}
+
+function releaseLock(lockPath, fd, token, size) {
+  try {
+    // One write of the same length: a reader sees the holder or none, never a part.
+    fs.writeSync(fd, RELEASED.padEnd(size), 0);
+  } catch {
+    // The token still finds the lock below.
+  }
+  try {
+    fs.closeSync(fd);
+    let isReleased = holder => holder !== undefined && (!holder?.pid || holder.token === token);
+    if (!removeStaleLock(lockPath, isReleased)) settleAll(lockPath, isReleased);
+  } catch {
+    // The next one to take the lock removes the file.
   }
 }
 
 /**
- * Remove the lock when `isStale` says so.
+ * Take the lock without waiting; a stale one is broken first. An exception never leaves the lock taken.
  * @param {string} lockPath
- * @param {(holder: any, ageMs: number) => boolean} isStale `holder` is undefined when the content is unreadable;
- *   `ageMs` is the age of the file
- * @returns {void}
+ * @param {{pid: number} & Record<string, any>} holder recorded in the lock, with a `token` of its own
+ * @param {IsStaleLock} isStale must hold for a holder without `pid`
+ * @returns {(() => void) | null} release function, or null when another holder has the lock
  */
-export function breakStaleLockFile(lockPath, isStale) {
-  let found = readLock(lockPath);
-  if (!found || !isStale(found.holder, found.ageMs)) return;
-  let aside = privatePath(lockPath, 'broken');
-  try {
-    fs.renameSync(lockPath, aside);
-  } catch {
-    return; // Another process broke or released it first.
-  }
-  // Since it was read, the stale lock can have been replaced: a live one goes back.
-  let moved = readLock(aside);
-  try {
-    if (moved && !isStale(moved.holder, moved.ageMs)) fs.linkSync(aside, lockPath);
-  } catch {
-    // A third process took the lock in between.
-  }
-  fs.rmSync(aside, {
-    force: true,
+export function takeLockFile(lockPath, holder, isStale) {
+  let token = crypto.randomBytes(8).toString('hex');
+  let content = JSON.stringify({
+    ...holder,
+    token,
   });
+  let fd = placeLock(lockPath, content);
+  if (fd === null) {
+    if (removeStaleLock(lockPath, isStale)) fd = placeLock(lockPath, content);
+    if (fd === null) return null;
+  }
+  let held = true;
+  function release() {
+    if (!held) return;
+    held = false;
+    releaseLock(lockPath, fd, token, Buffer.byteLength(content));
+  }
+  try {
+    if (settleAll(lockPath, isStale).every(other => other.token === token)) return release;
+  } catch (error) {
+    release();
+    throw error;
+  }
+  release();
+  return null;
+}
+
+/**
+ * The holder records of a lock: the one in its place, then those moved aside while they were held.
+ * @param {string} lockPath
+ * @returns {Record<string, any>[]}
+ */
+export function readLockHolders(lockPath) {
+  try {
+    return [
+      lockPath,
+      ...privateFiles(lockPath).filter(({ aside }) => aside).map(({ file }) => file),
+    ].map(file => readLock(file)?.holder).filter(holder => holder?.pid);
+  } catch {
+    return [];
+  }
 }

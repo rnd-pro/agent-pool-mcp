@@ -15,7 +15,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { breakStaleLockFile, createLockFile } from './lock-file.js';
+import { takeLockFile } from './lock-file.js';
 
 const SECRET_KEY = /(secret|token|password|passphrase|api[-_]?key|credential|auth|cookie|private)/i;
 const BACKUP_ID = /^[A-Za-z0-9._-]+\.bak$/;
@@ -55,18 +55,20 @@ export function revisionOf(bytes) {
  */
 export function withExclusiveLock(lockPath, fn, timeoutMs = 5000) {
   let deadline = Date.now() + timeoutMs;
-  while (!createLockFile(lockPath, {
+  let tryLock = () => takeLockFile(lockPath, {
     pid: process.pid,
     at: Date.now(),
-  })) {
-    breakStaleLockFile(lockPath, (holder, ageMs) => holder ? !pidAlive(holder.pid) : ageMs > UNREADABLE_LOCK_MS);
+  }, (holder, ageMs) => holder ? !pidAlive(holder.pid) : ageMs > UNREADABLE_LOCK_MS);
+  let release = tryLock();
+  while (!release) {
     if (Date.now() > deadline) throw new SafeFileError('lock-timeout', `Timed out waiting for ${lockPath}.`);
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    release = tryLock();
   }
   try {
     return fn();
   } finally {
-    fs.rmSync(lockPath, { force: true });
+    release();
   }
 }
 
