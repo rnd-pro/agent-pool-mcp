@@ -23,6 +23,9 @@ const BOARD_READ_OR_DELEGATE_ACTIONS = new Set([
   'recovery',
   'list_events',
   'decompose',
+  // Records which files a card may change; the board decides who may ask for it.
+  'claim_files',
+  'copies',
 ]);
 const CHILD_ITEM_KEYS = ['childItems', 'child_items', 'children', 'items', 'subtasks'];
 const MODEL_APPROVAL_KEYS = ['modelAuthorization', 'model_authorization'];

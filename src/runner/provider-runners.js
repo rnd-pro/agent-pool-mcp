@@ -8,13 +8,13 @@
 import { runAntigravityStreaming } from './antigravity-runner.js';
 import { runOpencodeStreaming } from './opencode-runner.js';
 import { runCodexStreaming } from './codex-runner.js';
-import { runClaudeStreaming } from './claude-runner.js';
+import { runClaudeConversation } from './claude-conversation.js';
 import { runKimiStreaming } from './kimi-runner.js';
 
 const RUNNERS = {
   opencode: runOpencodeStreaming,
   codex: runCodexStreaming,
-  claude: runClaudeStreaming,
+  claude: runClaudeConversation,
   kimi: runKimiStreaming,
   antigravity: runAntigravityStreaming,
 };

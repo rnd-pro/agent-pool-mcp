@@ -7,6 +7,7 @@
  * @module agent-pool/runner/read-only-shell
  */
 
+import { gitCalls, gitSubcommandIndex } from './git-calls.js';
 import { isProjectGraphCliRead } from './project-graph-reads.js';
 import { findWrites, gitArgumentsRead, nodeTestReadOnly, relativeInsideRepository, writesThroughArguments } from './read-only-arguments.js';
 import { sedReadOnly } from './sed-script.js';
@@ -48,7 +49,7 @@ const READ_ONLY_COMMANDS = new Set([
   'which',
 ]);
 
-const READ_ONLY_GIT = new Set([
+export const READ_ONLY_GIT = new Set([
   'blame',
   'branch',
   'cat-file',
@@ -125,22 +126,6 @@ const EXPANSION_SAFE_COMMANDS = new Set([
 
 const BOARD_CLI_SCRIPT = /(^|\/)mcp-agent-portal\.js$/;
 const FAIL_AT_BASE_SCRIPT = /^(packages\/agent-pool-mcp\/)?scripts\/fail-at-base\.js$/;
-
-/**
- * @param {string[]} words the words after `git`
- * @returns {number} the index of the subcommand in the words, or -1
- */
-function gitSubcommandIndex(words) {
-  for (let index = 0; index < words.length; index++) {
-    let word = words[index];
-    if (word === '-C' || word === '-c') {
-      index += 1;
-      continue;
-    }
-    if (!word.startsWith('-')) return index;
-  }
-  return -1;
-}
 
 /**
  * @param {string[]} words the words after `git`
@@ -364,19 +349,17 @@ export function isWrappedCheckCommand(command, wrapper) {
 /**
  * The git subcommand of a shell command that writes history (commit, push, merge, rebase, tag, ...), or null.
  * Matches every `git` word, so a write chained or piped after another command is found too; a subcommand that
- * holds a parameter expansion is treated as a write, since its value is unknown here.
+ * holds a parameter expansion or that the call itself defines is treated as a write, since its value is unknown here.
  *
  * @param {string} command
  * @returns {string|null}
  */
 export function gitHistoryWrite(command) {
-  let words = String(command ?? '').split(/[\s;&|()<>`'"]+/).filter(Boolean);
-  for (let index = 0; index < words.length; index++) {
-    if (words[index] !== 'git') continue;
-    let subcommand = gitSubcommand(words.slice(index + 1));
-    if (GIT_HISTORY_WRITES.has(subcommand) || subcommand?.includes('$')) return subcommand;
-  }
-  return null;
+  // A search can name any command as its text.
+  if (isReadOnlyCommand(command)) return null;
+  let write = gitCalls(command).find(({ subcommand, definesAlias }) => subcommand
+    && (GIT_HISTORY_WRITES.has(subcommand) || subcommand.includes('$') || definesAlias));
+  return write?.subcommand ?? null;
 }
 
 // Reads that touch no file: they use no consultation resource.
