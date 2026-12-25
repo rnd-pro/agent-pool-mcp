@@ -63,7 +63,16 @@ export function gitCalls(command) {
   let calls = [];
   // The shell drops a backslash, and with it a line break after it.
   let text = String(command ?? '').replace(/\\(?:\r?\n)?/g, '');
-  for (let part of text.split(/[;&|()<>`\n]+/)) {
+  // A substituted command is judged by itself, and its place in the outer call keeps an unknown word.
+  let texts = [];
+  for (let outer = null; outer !== text;) {
+    outer = text;
+    text = outer.replace(/\$\(([^()]*)\)|`([^`]*)`/g, (_, inner, quoted) => {
+      texts.push(inner ?? quoted);
+      return '$_';
+    });
+  }
+  for (let part of [text, ...texts].flatMap(item => item.split(/[;&|()<>`\n]+/))) {
     let words = part.split(/[\s'"]+/).filter(Boolean);
     words.forEach((word, index) => {
       if (word.split('/').at(-1) === 'git') calls.push(gitCallOf(words.slice(index + 1)));

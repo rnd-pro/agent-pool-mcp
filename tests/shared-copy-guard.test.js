@@ -65,6 +65,7 @@ describe('run guard in a shared copy', () => {
     'git --git-dir .git stash', 'git --work-tree . reset --hard', 'git --git-dir .git commit -m x', 'git stage .', 'git -c alias.u=stash u',
     'git u', '\\git stash', 'git \\\n stash', 'git fetch . main:shared', 'git diff --output=src/b.js', 'env GIT_PAGER=cat git u',
     'sh -c "git stash"', 'sh -c "git -c alias.u=stash u"', 'cd src; time git stage .', 'git branch other',
+    'git -C "$(git rev-parse --show-toplevel)" stash', 'echo `git stash`',
     'npm cit', 'npm audit fix', 'yarn --frozen-lockfile', 'uv add x', 'uv sync', 'poetry add x', 'pipenv install', 'cargo add x', 'gem install x',
     'bundle', 'composer require x', 'go get x', 'corepack enable',
   ];
@@ -75,7 +76,7 @@ describe('run guard in a shared copy', () => {
   // The audit has its own, narrower list of commands.
   let allowedToExecute = [
     'git --git-dir .git status', 'git --version', 'git ls-tree HEAD', 'echo "the git index is old"', 'npm audit', 'yarn --version', 'go test ./...',
-    'cargo test', 'uv run pytest', 'git fetch origin main',
+    'git -C "$(git rev-parse --show-toplevel)" status', 'cargo test', 'uv run pytest', 'git fetch origin main',
   ];
 
   for (let provider of Object.keys(SHELLS)) {
