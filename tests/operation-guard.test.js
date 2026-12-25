@@ -156,6 +156,9 @@ describe('operation guard', () => {
       ['npx', 'vitest', '--poolOptions.threads.maxThreads=4'],
       ['npx', 'playwright', 'test', '-j', '4'],
       ['pytest', '-n4'],
+      ['pytest', '-xn', '4'],
+      ['make', '-kj4'],
+      ['npx', 'jest', '-bw4'],
     ]) assert.deepEqual(workers(...argv), [4, 0], argv.join(' '));
     for (let argv of [
       ['pytest', '-n', 'auto'],

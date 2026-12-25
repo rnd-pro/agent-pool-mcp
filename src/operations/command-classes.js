@@ -45,14 +45,17 @@ const SUBCOMMANDS = {
 };
 const NODE_VALUE_OPTION = /^(--import|--require|-r|--loader|--experimental-loader|--conditions|-C|--test-concurrency|--test-isolation|--experimental-test-isolation|--test-timeout|--test-reporter|--test-reporter-destination|--test-name-pattern|--test-skip-pattern|--test-shard|--env-file)$/;
 const WORKER_OPTION = /^--(?:test-concurrency|max-?workers|workers|jobs|numprocesses|poolOptions\.\w+\.max(?:Threads|Forks))(?:=(.*))?$/i;
-/** The short form of that option; the same letter means something else to other tools (`vitest -w` watches). */
+/**
+ * The short form of that option, also after other flags in one word (`make -kj8`); the same letter means something else
+ * to other tools (`vitest -w` watches).
+ */
 const SHORT_WORKER_OPTION = {
-  jest: /^-w=?(\d.*)?$/,
-  pytest: /^-n=?(\d.*|auto|logical)?$/,
+  jest: /^-[befou]*w=?(\d.*)?$/,
+  pytest: /^-[hlqsvx]*n=?(\d.*|auto|logical)?$/,
   playwright: /^-j=?(\d.*)?$/,
-  mocha: /^-j=?(\d.*)?$/,
-  make: /^-j=?(\d.*)?$/,
-  cargo: /^-j=?(\d.*)?$/,
+  mocha: /^-[bcp]*j=?(\d.*)?$/,
+  make: /^-[BbdeikmnpqrSstvw]*j=?(\d.*)?$/,
+  cargo: /^-[qrv]*j=?(\d.*)?$/,
 };
 const ONE_WORKER_OPTION = /^--(?:run-?in-?band|no-file-?parallelism|file-?parallelism=false|poolOptions\.\w+\.single(?:Thread|Fork)|(?:experimental-)?test-isolation=none)(?:=true)?$/i;
 /** `-i` of Jest, also together with its other flags (`-bi`). */
