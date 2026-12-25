@@ -321,7 +321,31 @@ describe('operation admission with injected metrics', () => {
     assert.equal(assumedCpuShare(policyWith({ budgetPercent: 50 }), 14), 3);
   });
 
-  it('an aged request for the whole lane passes a small operation that lasts, not a large or a recent one', () => {
+  it('an aged request waits for work, however long it runs', () => {
+    let policy = policyWith();
+    let now = policy.agingMs * 2;
+    let whole = lease(policy, 'heavy-test', { overrides: { parallel: 10 }, requestedAt: now - policy.agingMs });
+    let grantsBeside = (profile, cpu, values = {}, more = []) => planGrants([{
+      ...lease(policy, profile, { overrides: { cpu } }),
+      state: 'running',
+      lane: 'main',
+      startedAt: now - policy.agingMs,
+      ...values,
+    }, ...more, whole], injectedSignals(AMPLE), policy, now).grants.length;
+    assert.equal(grantsBeside('heavy-test', 4), 0);
+    assert.equal(grantsBeside('light-test', 1), 0);
+    assert.equal(grantsBeside('dev-server', 4), 1);
+    assert.equal(grantsBeside('dev-server', 4, { inheritedFrom: 'op-ended' }), 0, 'a reservation taken over covers work');
+    let inside = {
+      ...lease(policy, 'heavy-test', { overrides: { cpu: 0 } }),
+      state: 'running',
+      startedAt: 0,
+      within: 'op-service',
+    };
+    assert.equal(grantsBeside('dev-server', 4, { leaseId: 'op-service' }, [inside]), 0, 'work runs inside the service');
+  });
+
+  it('an aged request for the whole lane passes a small service that lasts, not a large or a recent one', () => {
     let policy = policyWith();
     let now = policy.agingMs * 2;
     let granted = (cpu, startedAt, values = {}) => {

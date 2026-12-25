@@ -167,9 +167,9 @@ function needOf(lease, capacity, headroom) {
 
 /**
  * The need of a waiter past the aging limit while the load is below the CPU count and the main lane is empty, or holds
- * only operations that ran longer than that limit with less than half of its cores (a service, a slow small test):
- * neither they nor external load can keep it waiting for good, so it takes the free cores it finds. Memory, disk,
- * GPU and exclusive keys still have to fit.
+ * only services that ran longer than that limit with less than half of its cores: they do not end by themselves, so
+ * neither they nor external load can keep it waiting for good, and it takes the free cores it finds. Work that ends
+ * keeps the budget strict. Memory, disk, GPU and exclusive keys still have to fit.
  * @param {ReturnType<typeof needOf>} need
  * @param {{cpu: number}} free
  * @param {ReturnType<typeof computeCapacity>} capacity
@@ -179,13 +179,22 @@ function needOf(lease, capacity, headroom) {
  */
 function relaxCpuNeed(need, free, capacity, activeLeases, { waitedMs, now, agingMs }) {
   let main = activeLeases.filter(lease => lease.lane !== 'light' && lease.vector?.cpu > 0);
-  let lasting = main.every(lease => now - activeSince(lease) >= agingMs)
+  let lasting = main.every(lease => isService(lease, activeLeases) && now - activeSince(lease) >= agingMs)
     && sumVectors(main).cpu < capacity.budget.cpu / 2;
   if (waitedMs < agingMs || (main.length && !lasting) || capacity.loadRatio === null || capacity.loadRatio >= 1) return need;
   return {
     ...need,
     cpu: Math.min(need.cpu, Math.max(0, free.cpu)),
   };
+}
+
+/**
+ * @param {object} lease
+ * @param {object[]} activeLeases
+ * @returns {boolean} a dev server whose reservation no other operation uses
+ */
+function isService(lease, activeLeases) {
+  return lease.profile === 'dev-server' && !lease.inheritedFrom && !activeLeases.some(other => other.within === lease.leaseId);
 }
 
 function blockerOf(lease) {
