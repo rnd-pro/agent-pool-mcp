@@ -23,7 +23,7 @@ import path from 'node:path';
 import { continueCapacityWait, endCapacityWait, guardRecord, signalReadings } from '../runner/capacity-wait.js';
 import { getSlotLedger } from '../runner/slot-ledger.js';
 import { hostSignalReader } from './host-signals.js';
-import { leaseWithin, nestedDecision, parentLease, passReservationOn } from './nested-lease.js';
+import { leaseWithin, nestedDecision, parentLease, settleReservation } from './nested-lease.js';
 import { planGrants } from './lease-scheduler.js';
 import { readHostResourcesPolicy } from './profiles.js';
 import { processExists, readProcessTable } from './process-identity.js';
@@ -240,14 +240,15 @@ export class OperationLedger {
         };
       }
       let existing = Object.values(operations).find(lease => lease.keyHash === hash);
-      let { parent, starting } = request.insideParent
-        ? parentLease(operations, request.holder, { table, host: this.host }) : { parent: null, starting: false };
+      let { parent, starting, around } = request.insideParent
+        ? parentLease(operations, request.holder, { table, host: this.host }) : { parent: null, starting: false, around: [] };
       if (starting) return { starting };
-      let inside = parent ? nestedDecision(parent, request, existing, { signals, policy, now }) : null;
+      let inside = parent ? nestedDecision(parent, request, existing, { signals, policy, now, around }) : null;
       if (inside?.refusal) return { refusal: inside.refusal };
       // It waits beside its parent, which may wait for it: the runner limits this wait.
       let waitsBeside = inside && !inside.reuse ? {
         leaseId: parent.leaseId,
+        profile: parent.profile,
         since: now,
       } : null;
       if (existing && !(existing.state === 'waiting' && existing.holderLost)) {
@@ -273,7 +274,7 @@ export class OperationLedger {
         existing.heartbeatAt = now;
         existing.updatedAt = now;
         existing.waitsBeside = waitsBeside;
-        if (inside?.reuse) Object.assign(existing, leaseWithin(parent, now));
+        if (inside?.reuse) Object.assign(existing, leaseWithin(parent, request.vector, now));
         return {
           leaseId: existing.leaseId,
           duplicate: null,
@@ -315,7 +316,7 @@ export class OperationLedger {
         waitReasons: [],
         cancelRequestedAt: null,
         isolation: request.isolation ?? null,
-        ...(inside?.reuse ? leaseWithin(parent, now) : {}),
+        ...(inside?.reuse ? leaseWithin(parent, request.vector, now) : {}),
       };
       return {
         leaseId,
@@ -336,7 +337,7 @@ export class OperationLedger {
    * Heartbeat and re-decide; returns the lease as it is now (null when it is gone). A waiter names itself as
    * `holder`: it keeps its place after missed heartbeats, and gets null when another request adopted the lease.
    * @param {string} leaseId
-   * @param {{usage?: object, descendants?: object[], holder?: object}} [update]
+   * @param {{usage?: object, descendants?: object[], groupMembers?: object[], holder?: object}} [update]
    * @returns {Promise<object|null>}
    */
   async heartbeat(leaseId, update = {}) {
@@ -353,6 +354,7 @@ export class OperationLedger {
       }
       if (update.usage) lease.usage = update.usage;
       if (update.descendants && lease.process) lease.process.descendants = update.descendants;
+      if (update.groupMembers && lease.process) lease.process.groupMembers = update.groupMembers;
       return true;
     });
     // Read after the step: its grants are applied after `fn`.
@@ -415,7 +417,7 @@ export class OperationLedger {
       let lease = operations[leaseId];
       if (!lease || (holder && !isSameHolder(lease.holder, holder))) return null;
       delete operations[leaseId];
-      passReservationOn(operations, lease);
+      settleReservation(operations, lease);
       let entry = historyEntry(lease, result, now);
       history.push(entry);
       return entry;

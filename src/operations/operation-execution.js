@@ -11,8 +11,9 @@ import path from 'node:path';
 
 import { checkoutCommit } from './checkout-commit.js';
 import { WAKE_FILE } from './operation-ledger.js';
-import { identityOf, ownedProcessCount, signalOwnedTree, treeMembers, treeUsage } from './process-identity.js';
+import { groupMembers, identityOf, signalOwnedTree, treeMembers, treeUsage } from './process-identity.js';
 import { serviceDecision } from './shared-services.js';
+import { cleanupTree } from './tree-cleanup.js';
 
 /** Exit status when the command never started (cancelled while waiting). */
 export const EXIT_NOT_STARTED = 75;
@@ -223,9 +224,19 @@ export async function execute(context) {
   // Run time is measured from the spawn to the exit event, not from the ledger writes around them (each
   // reads the process table first, which takes tens of milliseconds on a loaded host).
   let spawnedAt = Date.now();
+  let tableAtExit = null;
   let exited = new Promise((resolve) => {
     child.once('error', error => resolve({ code: null, signal: null, error, at: Date.now() }));
-    child.once('exit', (code, signal) => resolve({ code, signal, error: null, at: Date.now() }));
+    child.once('exit', (code, signal) => {
+      let at = Date.now();
+      // The PID was just given back: whoever is in the group now belongs to the operation.
+      try {
+        tableAtExit = readTable();
+      } catch {
+        // without it only the members seen while the root ran prove the group
+      }
+      resolve({ code, signal, error: null, at });
+    });
   });
   if (!Number.isInteger(child.pid)) {
     let outcome = await exited;
@@ -249,6 +260,10 @@ export async function execute(context) {
     name: identity.name,
     identity,
     descendants: [],
+    groupMembers: [],
+  };
+  let recordGroupAtExit = () => {
+    if (tableAtExit) tree.groupMembers = groupMembers(tree, tableAtExit);
   };
   let refused = null;
   let running = await operations.markRunning(leaseId, tree, spawnedAt, { holder }).catch((error) => {
@@ -261,6 +276,7 @@ export async function execute(context) {
       type: 'lease_lost',
       leaseId,
     });
+    recordGroupAtExit();
     let cleanup = await cleanupTree(tree, readTable, cleanupGraceMs, Date.now());
     if (!cleanup.remaining) await exited;
     if (refused) {
@@ -316,6 +332,7 @@ export async function execute(context) {
       if (row.pid !== tree.rootPid && row.pgid !== tree.pgid) descendants.set(row.pid, identityOf(row));
     }
     tree.descendants = [...descendants.values()];
+    if (!tableAtExit) tree.groupMembers = groupMembers(tree, table);
     return table;
   };
 
@@ -352,6 +369,7 @@ export async function execute(context) {
         let lease = await operations.heartbeat(leaseId, {
           usage: { ...usage },
           descendants: tree.descendants,
+          groupMembers: tree.groupMembers,
         }).catch(() => undefined);
         if (lease?.share) {
           let decision = serviceDecision(lease, service, Date.now());
@@ -375,6 +393,7 @@ export async function execute(context) {
   clearTimeout(timeoutTimer);
   abort?.removeEventListener('abort', onAbort);
   await sampler;
+  recordGroupAtExit();
   let exitedAt = outcome.at;
   await operations.markCleanup(leaseId, exitedAt);
 
@@ -425,61 +444,4 @@ export async function execute(context) {
     exitCode,
   });
   return resultOf(entry, exitCode, { adopted });
-}
-
-/**
- * Stop what is left of an owned tree: wait for it to end by itself until the grace from `since` passes,
- * SIGTERM it, then SIGKILL what still runs after a second short grace.
- * @param {object} tree
- * @param {() => import('./process-identity.js').ProcessTable} readTable
- * @param {number} graceMs
- * @param {number} since
- * @param {{stopped?: boolean}} [options] `stopped`: the operation was told to stop, so recorded descendants that left
- *   its group end too. After a normal exit they may go on: an operation inside this one has a lease of its own.
- * @returns {Promise<{remainingAtExit: number, signalled: boolean, forced: boolean, remaining: number}>}
- */
-export async function cleanupTree(tree, readTable, graceMs, since, { stopped = false } = {}) {
-  let members = () => (stopped ? ownedProcessCount(tree, readTable()) : treeMembers(tree, readTable()).length);
-  let remainingAtExit = members();
-  let result = {
-    remainingAtExit,
-    signalled: false,
-    forced: false,
-    remaining: remainingAtExit,
-  };
-  if (!remainingAtExit) return result;
-  let table = readTable();
-  let sent = signalOwnedTree(tree, 'SIGTERM', table);
-  result.signalled = sent.group || sent.descendants.length > 0;
-  let deadline = Math.max(Date.now() + 200, since + graceMs);
-  while (Date.now() < deadline) {
-    result.remaining = members();
-    if (!result.remaining) return result;
-    await delay(100);
-  }
-  let sentKill = signalOwnedTree(tree, 'SIGKILL', readTable());
-  result.forced = sentKill.group || sentKill.descendants.length > 0;
-  await delay(100);
-  result.remaining = members();
-  return result;
-}
-
-/**
- * Stop the tree of an orphaned lease (its holder is gone) for an explicit cancel: only while the recorded
- * root or group is still the same process tree (start identity), never by PID alone.
- * @param {object} lease the lease as stored
- * @param {() => import('./process-identity.js').ProcessTable} readTable
- * @param {number} [graceMs]
- * @returns {Promise<{stopped: boolean, cleanup?: object}>}
- */
-export async function stopOrphanedTree(lease, readTable, graceMs = 5000) {
-  let tree = lease?.process;
-  if (lease?.state !== 'orphaned' || !tree) return { stopped: false };
-  let table = readTable();
-  if (!ownedProcessCount(tree, table)) return { stopped: false };
-  let cleanup = await cleanupTree(tree, readTable, graceMs, Date.now(), { stopped: true });
-  return {
-    stopped: true,
-    cleanup,
-  };
 }

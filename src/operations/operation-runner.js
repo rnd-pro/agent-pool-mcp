@@ -29,7 +29,8 @@ import { resolveVector } from './profiles.js';
 import { readProcessTable } from './process-identity.js';
 import { EXIT_NOT_STARTED, emptyResult, execute, identityFor, resultOf, waitForWake } from './operation-execution.js';
 
-export { EXIT_CANCELLED, EXIT_NOT_STARTED, EXIT_TIMEOUT, cleanupTree } from './operation-execution.js';
+export { EXIT_CANCELLED, EXIT_NOT_STARTED, EXIT_TIMEOUT } from './operation-execution.js';
+export { cleanupTree } from './tree-cleanup.js';
 export { EXIT_REFUSED } from './isolation-admission.js';
 
 const DEFAULT_RECHECK_MS = 5000;
@@ -303,12 +304,12 @@ async function waitForGrant(request, { operations, heartbeatMs, queueNoticeMs, r
       };
     }
     // Two parents that each wait for a nested operation could hold each other's capacity for good.
-    let beside = operations.read().operations[lease.waitsBeside?.leaseId];
+    let beside = lease.waitsBeside;
     let { agingMs } = operations.policy();
-    if (beside && Date.now() - lease.waitsBeside.since >= agingMs) {
+    if (beside && Date.now() - beside.since >= agingMs) {
       await operations.release(leaseId, { exitReason: 'cancelled_waiting' }, holder);
-      throw Object.assign(new Error(`This runs inside operation ${beside.leaseId} (${beside.profile}), and the host had no capacity beside it for ${Math.round(agingMs / 1000)} s`
-        + `${lease.wait ? ` (${lease.wait.detail})` : ''}. It was not started, so that the outer operation can go on.`), { code: 'nested_lease' });
+      throw Object.assign(new Error(`This was started inside operation ${beside.leaseId} (${beside.profile}), and the host had no capacity beside it for ${Math.round(agingMs / 1000)} s`
+        + `${lease.wait ? ` (${lease.wait.detail})` : ''}. It did not run, so that nothing waits for it for good.`), { code: 'nested_lease' });
     }
     let reason = lease.wait ? `${lease.wait.reason}:${lease.wait.dimension ?? ''}` : null;
     if (reason && reason !== lastReason) {

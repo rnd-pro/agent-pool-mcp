@@ -246,6 +246,35 @@ describe('admission of concurrent suites across projects', () => {
     });
   }
 
+  it('the wait of a nested operation is limited also when the outer one ended first', async () => {
+    fs.writeFileSync(env.PORTAL_CONFIG_PATH, JSON.stringify({ agentPortal: { hostResources: { heartbeatMs: 500, rampMs: 0, agingMs: 3000 } } }));
+    let other = project('other', { workers: 6 });
+    let outer = project('outer', { workers: 1 });
+    let blocker = start(other, 'heavy-test');
+    await waitFor(other.running);
+    let command = [CLI, 'op', 'run', '--profile', 'heavy-test', '--project', 'nested', '--cpu', '6', '--nested', '--', process.execPath, '-e', ''];
+    let code = path.join(dir, 'code');
+    let run = start(outer, 'light-test', [process.execPath, '-e', `
+      const { spawn } = require('node:child_process');
+      const fs = require('node:fs');
+      const relay = 'const { spawnSync } = require("node:child_process"); const { status } = spawnSync(process.execPath, JSON.parse(process.argv[1]), { stdio: "ignore", timeout: 12000 }); require("node:fs").writeFileSync(process.argv[2], String(status));';
+      const child = spawn(process.execPath, ['-e', relay, ${JSON.stringify(JSON.stringify(command))}, ${JSON.stringify(code)}], { detached: true, stdio: 'ignore' });
+      child.unref();
+      const timer = setInterval(() => {
+        if (fs.existsSync('leave') || !fs.existsSync(${JSON.stringify(dir)})) process.exit();
+      }, 30);
+    `]);
+    await waiting({ name: 'nested' });
+    fs.writeFileSync(path.join(outer.cwd, 'leave'), '');
+    assert.equal(await run.done, 0);
+    assert.equal(leaseOf({ name: 'nested' }).state, 'waiting');
+    await waitFor(() => fs.existsSync(code) && fs.readFileSync(code, 'utf8'));
+    assert.equal(fs.readFileSync(code, 'utf8'), '2');
+    assert.equal(leaseOf({ name: 'nested' }), undefined);
+    other.finish();
+    assert.equal(await blocker.done, 0);
+  });
+
   it('two operations that each wait for more beside them end instead of blocking each other', async () => {
     fs.writeFileSync(env.PORTAL_CONFIG_PATH, JSON.stringify({ agentPortal: { hostResources: { heartbeatMs: 500, rampMs: 0, agingMs: 3000 } } }));
     let go = path.join(dir, 'go');

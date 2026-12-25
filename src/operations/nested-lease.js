@@ -4,7 +4,7 @@
  * the process table: the requester is a live member of the tree a lease records. No environment value is trusted.
  *
  * Operations of one parent share its reservation. Nothing limits how many run at once: that is up to the parent.
- * The reservation outlives the parent while one of them still runs (passReservationOn).
+ * What they asked for stays reserved when the parent ends before them (settleReservation).
  *
  * @module agent-pool/operations/nested-lease
  */
@@ -37,8 +37,9 @@ function processesAbove(pid, table) {
  * @param {Record<string, object>} operations
  * @param {{pid: number}} holder the requester
  * @param {{table: import('./process-identity.js').ProcessTable, host: string}} context
- * @returns {{parent: object|null, starting: boolean}} `starting`: a process above it was granted a lease whose tree is
- *   not recorded yet, so the parent is not known for another moment
+ * @returns {{parent: object|null, starting: boolean, around: object[]}} `parent`: the holder of the reservation of the
+ *   nearest operation `around` it; `starting`: a process above it was granted a lease whose tree is not recorded yet, so
+ *   the parent is not known for another moment
  */
 export function parentLease(operations, holder, { table, host }) {
   let above = processesAbove(holder.pid, table);
@@ -46,11 +47,12 @@ export function parentLease(operations, holder, { table, host }) {
   let around = leases.filter(lease => lease.process
     && (treeMembers(lease.process, table).some(row => row.pid === holder.pid)
       || (lease.process.descendants ?? []).some(identity => above.has(identity.pid) && identityState(identity, table) === 'alive')));
-  // An operation inside a nested one uses the reservation that one uses.
-  let parent = around.find(lease => !lease.within) ?? operations[around[0]?.within];
+  // An operation starts after every operation around it.
+  let nearest = around.reduce((last, lease) => (last && last.startedAt > lease.startedAt ? last : lease), null);
   return {
-    parent: parent ?? null,
-    starting: !parent && leases.some(lease => lease.state === 'granted' && !lease.heldUntil
+    parent: operations[nearest?.within] ?? nearest,
+    around,
+    starting: leases.some(lease => lease.state === 'granted' && !lease.heldUntil
       && above.has(lease.holder.pid) && identityState(lease.holder, table) === 'alive'),
   };
 }
@@ -73,15 +75,15 @@ function missingFrom(parent, vector) {
  * @param {object} parent
  * @param {{vector: import('./profiles.js').ResourceVector, nested?: boolean}} request `nested` asks for capacity beside the parent
  * @param {object|undefined} equal the active lease with the same key
- * @param {{signals: import('./host-signals.js').HostSignals, policy: import('./profiles.js').HostResourcesPolicy, now: number}} context
+ * @param {{signals: import('./host-signals.js').HostSignals, policy: import('./profiles.js').HostResourcesPolicy, now: number, around?: object[]}} context
  * @returns {{reuse: boolean, refusal: string|null}} without either it queues for its own lease
  */
-export function nestedDecision(parent, { vector, nested }, equal, { signals, policy, now }) {
+export function nestedDecision(parent, { vector, nested }, equal, { signals, policy, now, around = [] }) {
   let refuse = reason => ({
     reuse: false,
     refusal: `This runs inside operation ${parent.leaseId} (${parent.profile}) and would wait for it: ${reason}.`,
   });
-  if (equal?.leaseId === parent.leaseId) return refuse('both have the same key');
+  if (equal && [parent, ...around].includes(equal)) return refuse('both have the same key');
   if (equal?.state === 'waiting' && !equal.holderLost) return refuse('an equal operation is still in the queue');
   let missing = missingFrom(parent, vector);
   if (!missing) {
@@ -107,12 +109,14 @@ export function nestedDecision(parent, { vector, nested }, equal, { signals, pol
  * The fields of a lease that uses the reservation of its parent: it adds nothing to the host's reservations.
  *
  * @param {object} parent
+ * @param {import('./profiles.js').ResourceVector} asked
  * @param {number} now
  * @returns {object}
  */
-export function leaseWithin(parent, now) {
+export function leaseWithin(parent, asked, now) {
   return {
     within: parent.leaseId,
+    asked,
     vector: {
       cpu: 0,
       ramMb: 0,
@@ -128,19 +132,42 @@ export function leaseWithin(parent, now) {
 }
 
 /**
- * Keep the reservation of an operation that ended while operations inside it still run: one of them holds it from now
- * on, and the others use it there. The last one that ends gives it back.
+ * Settle the reservation that `ended` held or used. When its holder ended before the operations inside it, one of them
+ * holds it from now on and the others use it there. Then it covers only what those that still run asked for, together
+ * and never more than before; the last one that ends gives it back.
  *
  * @param {Record<string, object>} operations changed in place; `ended` is no longer in it
  * @param {object} ended
  */
-export function passReservationOn(operations, ended) {
-  let [heir, ...others] = Object.values(operations)
-    .filter(lease => lease.within === ended.leaseId && ACTIVE_STATES.includes(lease.state));
-  if (!heir) return;
-  heir.vector = ended.vector;
-  heir.lane = ended.lane;
-  heir.inheritedFrom = ended.leaseId;
-  delete heir.within;
-  for (let lease of others) lease.within = heir.leaseId;
+export function settleReservation(operations, ended) {
+  let inside = id => Object.values(operations).filter(lease => lease.within === id && ACTIVE_STATES.includes(lease.state));
+  let holder = operations[ended.within];
+  if (!ended.within) {
+    let others;
+    [holder, ...others] = inside(ended.leaseId);
+    if (!holder) return;
+    holder.vector = ended.vector;
+    holder.lane = ended.lane;
+    holder.inheritedFrom = ended.leaseId;
+    delete holder.within;
+    for (let lease of others) lease.within = holder.leaseId;
+  }
+  // A parent that still runs keeps all it reserved.
+  if (holder?.inheritedFrom) holder.vector = neededOf(holder.vector, [holder, ...inside(holder.leaseId)]);
+}
+
+/**
+ * @param {import('./profiles.js').ResourceVector} held
+ * @param {object[]} users the operations that share it
+ * @returns {import('./profiles.js').ResourceVector}
+ */
+function neededOf(held, users) {
+  let asked = users.map(lease => lease.asked);
+  if (asked.includes(undefined)) return held;
+  return {
+    ...held,
+    ...Object.fromEntries(Object.keys(DIMENSIONS)
+      .map(name => [name, Math.min(held[name] ?? 0, asked.reduce((sum, vector) => sum + (vector[name] ?? 0), 0))])),
+    exclusive: held.exclusive.filter(key => asked.some(vector => vector.exclusive.includes(key))),
+  };
 }

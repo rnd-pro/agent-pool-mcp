@@ -13,10 +13,10 @@ import { SlotLedger } from '../src/runner/slot-ledger.js';
 import { checkoutCommit, commandHash, commandRunOn } from '../src/operations/checkout-commit.js';
 import { injectedSignals } from '../src/operations/host-signals.js';
 import { OperationLedger } from '../src/operations/operation-ledger.js';
-import { EXIT_NOT_STARTED, EXIT_TIMEOUT, EXIT_CANCELLED, runOperation } from '../src/operations/operation-runner.js';
+import { EXIT_NOT_STARTED, EXIT_TIMEOUT, EXIT_CANCELLED, cleanupTree, runOperation } from '../src/operations/operation-runner.js';
 import { attachOperation } from '../src/operations/shared-services.js';
 import { resolveHostResourcesPolicy, resolveVector } from '../src/operations/profiles.js';
-import { identityOf, readProcessTable } from '../src/operations/process-identity.js';
+import { identityOf, readProcessIdentity, readProcessTable } from '../src/operations/process-identity.js';
 
 const TAG = 'op-runner-fixture';
 const NODE = process.execPath;
@@ -72,6 +72,43 @@ async function waitFor(check, timeoutMs = 10_000) {
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   throw new Error('condition not met in time');
+}
+
+/**
+ * Processes of nobody's operation in the group `pgid`, and a recorded descendant in its own group.
+ * @param {'reused'|'gone'} root what became of the root's PID: another leader has it, or only a member of its group is left
+ */
+async function strangerGroup(root, started) {
+  let sleep = 'setTimeout(() => {}, 60000)';
+  let leader = spawn(process.execPath, ['-e', root === 'reused' ? sleep : `
+    const child = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(sleep)}], { stdio: 'ignore' });
+    child.once('spawn', () => process.stdout.write(String(child.pid), () => process.exit()));
+  `], { stdio: ['ignore', 'pipe', 'ignore'], detached: true });
+  let stranger = leader.pid;
+  if (root === 'gone') {
+    stranger = Number(await new Promise(resolve => leader.stdout.once('data', resolve)));
+    if (leader.exitCode === null) await new Promise(resolve => leader.once('exit', resolve));
+  }
+  let descendant = spawn(process.execPath, ['-e', sleep], { stdio: 'ignore', detached: true });
+  started.push(stranger, descendant.pid);
+  let startedAt = root === 'reused' ? Date.now() - 60_000 : Date.now() - 2000;
+  return {
+    stranger,
+    descendant: descendant.pid,
+    tree: {
+      rootPid: leader.pid,
+      pgid: leader.pid,
+      startedAt,
+      name: 'npm',
+      identity: {
+        pid: leader.pid,
+        startedAt,
+        name: 'npm',
+      },
+      descendants: [readProcessIdentity(descendant.pid)],
+      groupMembers: [],
+    },
+  };
 }
 
 describe('op run with controlled child processes', () => {
@@ -438,6 +475,34 @@ ${waits}
     let { cleanup } = await run;
     assert.deepEqual([cleanup.forced, cleanup.remaining], [true, 0]);
     assert.equal(aliveByPid(descendant), false);
+  });
+
+  for (let root of ['reused', 'gone']) {
+    it(`the cleanup after a stop signals no group that may be a stranger's (root PID ${root})`, async () => {
+      let { stranger, descendant, tree } = await strangerGroup(root, started);
+      let cleanup = await cleanupTree(tree, () => readProcessTable(), 300, Date.now(), { stopped: true });
+      assert.equal(cleanup.signalled, true);
+      await waitFor(() => !aliveByPid(descendant));
+      assert.equal(aliveByPid(stranger), true);
+      if (root === 'reused') return;
+      // The same group once it is proven by a member that was recorded while the root ran.
+      tree.groupMembers = [readProcessIdentity(stranger)];
+      assert.equal((await cleanupTree(tree, () => readProcessTable(), 300, Date.now(), { stopped: true })).remaining, 0);
+      assert.equal(aliveByPid(stranger), false);
+    });
+  }
+
+  it('cleans up a tree whose root ended before the first sample', async () => {
+    let result = await runOperation({
+      argv: treeRoot({ rootMs: 0 }),
+      profile: 'light-test',
+      stdio: 'ignore',
+      sampleMs: 60_000,
+      cleanupGraceMs: 300,
+      operations: makeOperations(dir),
+    });
+    assert.ok(result.cleanup.remainingAtExit >= 1);
+    assert.deepEqual([result.cleanup.signalled, result.cleanup.remaining], [true, 0]);
   });
 
   it('stops the tree at the execution timeout, counted from the process start', async () => {

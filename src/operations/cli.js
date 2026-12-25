@@ -26,7 +26,7 @@ import { commandWorkers, limitWorkers } from './command-classes.js';
 import { OperationLedger } from './operation-ledger.js';
 import { runOperation } from './operation-runner.js';
 import { assumedCpuShare } from './profiles.js';
-import { stopOrphanedTree } from './operation-execution.js';
+import { stopOrphanedTree } from './tree-cleanup.js';
 import { attachOperation, EXIT_NO_SERVICE } from './shared-services.js';
 import { readProcessTable } from './process-identity.js';
 
@@ -356,6 +356,10 @@ async function cancelCommand(flags, positional) {
   }
   if (result.state === 'orphaned') {
     let stop = await stopOrphanedTree(result.lease, () => readProcessTable());
+    if (stop.cleanup?.remaining) {
+      say(`${stop.cleanup.remaining} process(es) under the group of ${id} still run; a group that is not proven to belong to the operation gets no signal`);
+      return 1;
+    }
     say(stop.stopped ? `stopped the orphaned tree of ${id}` : `the tree of ${id} has already ended`);
     return 0;
   }

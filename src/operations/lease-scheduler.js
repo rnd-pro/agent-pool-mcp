@@ -194,7 +194,7 @@ function relaxCpuNeed(need, free, capacity, activeLeases, { waitedMs, now, aging
  * @returns {boolean} a dev server whose reservation no other operation uses
  */
 function isService(lease, activeLeases) {
-  return lease.profile === 'dev-server' && !lease.inheritedFrom && !activeLeases.some(other => other.within === lease.leaseId);
+  return lease.profile === 'dev-server' && !activeLeases.some(other => other.within === lease.leaseId);
 }
 
 function blockerOf(lease) {

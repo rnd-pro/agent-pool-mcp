@@ -335,7 +335,7 @@ describe('operation admission with injected metrics', () => {
     assert.equal(grantsBeside('heavy-test', 4), 0);
     assert.equal(grantsBeside('light-test', 1), 0);
     assert.equal(grantsBeside('dev-server', 4), 1);
-    assert.equal(grantsBeside('dev-server', 4, { inheritedFrom: 'op-ended' }), 0, 'a reservation taken over covers work');
+    assert.equal(grantsBeside('dev-server', 4, { inheritedFrom: 'op-ended' }), 1, 'a service left behind holds only its own cores');
     let inside = {
       ...lease(policy, 'heavy-test', { overrides: { cpu: 0 } }),
       state: 'running',

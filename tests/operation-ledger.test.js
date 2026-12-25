@@ -261,6 +261,70 @@ describe('operation leases in the slot ledger', () => {
       }
     });
 
+    // An operation in a group of its own below `parentPid`; its holder is `pid`.
+    let nest = async (parentPid, pid, root, profile, extra = {}) => {
+      let holder = ctx.spawnProcess(pid);
+      ctx.processes.get(pid).ppid = parentPid;
+      let { lease } = await ops.request({
+        ...request(ctx.policy, holder, profile, extra),
+        insideParent: true,
+        ...extra,
+      });
+      if (lease.state !== 'granted') return lease;
+      let identity = ctx.spawnProcess(root);
+      ctx.processes.get(root).ppid = pid;
+      await ops.markRunning(lease.leaseId, {
+        rootPid: root,
+        pgid: root,
+        startedAt: identity.startedAt,
+        name: 'node',
+        identity,
+      });
+      return ops.get(lease.leaseId);
+    };
+
+    it('uses the reservation of the nearest operation around it', async () => {
+      await outerLease('browser');
+      await startTree();
+      let middle = await nest(601, 610, 611, 'heavy-test', { nested: true, vector: { ...outer.vector, cpu: 6, exclusive: [] } });
+      assert.equal(middle.vector.cpu, 6);
+      let inner = await nest(611, 620, 621, 'heavy-test', { vector: { ...outer.vector, cpu: 6, exclusive: [] } });
+      assert.deepEqual([inner.state, inner.within], ['running', middle.leaseId]);
+      await assert.rejects(nest(621, 630, 631, 'browser'), /shared is not reserved/, 'the outermost reservation is not the nearest');
+      await assert.rejects(nest(621, 630, 631, 'light-test', { key: 'outer' }), /same key/);
+    });
+
+    it('that is left behind keeps what it asked for, not all that its parent held', async () => {
+      let whole = { ...request(ctx.policy, ctx.spawnProcess(600), 'heavy-test'), vector: { cpu: 10, ramMb: 6000, gpu: 0, diskMb: 0, exclusive: ['browser:shared'] } };
+      ({ lease: outer } = await ops.request(whole));
+      await startTree();
+      let vector = { cpu: 1, ramMb: 500, gpu: 0, diskMb: 0, exclusive: [] };
+      let service = await nest(601, 610, 611, 'dev-server', { vector });
+      let job = await nest(601, 620, 621, 'heavy-test', { vector: { ...vector, cpu: 4 } });
+      let { lease: build } = await ops.request(request(ctx.policy, ctx.spawnProcess(700), 'build'));
+      ctx.clock.now += 100;
+      let { lease: late } = await ops.request({ ...request(ctx.policy, ctx.spawnProcess(701), 'heavy-test'), vector: { ...vector, cpu: 4 } });
+      assert.deepEqual([build.state, late.state], ['waiting', 'waiting']);
+
+      ctx.processes.delete(601);
+      await ops.release(outer.leaseId, { exitReason: 'success', exitCode: 0 });
+      assert.deepEqual((await ops.get(service.leaseId)).vector, { ...vector, cpu: 5, ramMb: 1000 });
+      assert.deepEqual([(await ops.get(build.leaseId)).state, (await ops.get(late.leaseId)).state], ['granted', 'waiting']);
+      await ops.release(job.leaseId, { exitReason: 'success', exitCode: 0 });
+      assert.deepEqual((await ops.get(service.leaseId)).vector, vector);
+      assert.equal((await ops.get(late.leaseId)).state, 'granted');
+    });
+
+    it('that are left behind never hold more together than their parent held', async () => {
+      await outerLease('heavy-test');
+      await startTree();
+      let first = await nest(601, 610, 611, 'heavy-test');
+      await nest(601, 620, 621, 'heavy-test');
+      ctx.processes.delete(601);
+      await ops.release(outer.leaseId, { exitReason: 'success', exitCode: 0 });
+      assert.deepEqual((await ops.get(first.leaseId)).vector, outer.vector);
+    });
+
     it('names --nested in a refusal only where the host has room for both', async () => {
       await outerLease('dev-server');
       await startTree();
