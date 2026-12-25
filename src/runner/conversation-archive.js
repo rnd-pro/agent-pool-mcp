@@ -1,8 +1,6 @@
 /**
- * Saved conversations of the claude CLI, packed one by one: `<session>.tar.zst` with the conversation file and its
- * side folder, and `<session>.json` with the project folder, the sizes and the checksums. The host packs them, and the
- * pool unpacks one before it resumes it. An archive is replaced only by one that continues it; otherwise it stays as
- * `<session>.<time packed>.tar.zst`.
+ * Saved conversations of the claude CLI, packed one by one with their side folder. The host packs them, and the pool
+ * unpacks one before it resumes it. An archive goes only when a later one continues every file of it.
  *
  * @module agent-pool/runner/conversation-archive
  */
@@ -16,16 +14,15 @@ import { setTimeout as delay } from 'node:timers/promises';
 import zlib from 'node:zlib';
 
 import {
-  areUnchanged, findConversation, hasRoomFor, ignoreMissing, isOwnName, listLeftovers, moveAside, putBack, readFiles,
-  removeAside, SESSION_ID, syncFile, takeLock,
+  areUnchanged, beginsWith, findConversation, hasRoomFor, ignoreMissing, keepBeside, listLeftovers, moveAside, placeFile,
+  putBack, readFiles, readStart, removeAside, SESSION_ID, startOf, syncFile, takeLock,
 } from './conversation-files.js';
+import { currentArchive, dropArchive, listArchives, publishArchive } from './conversation-records.js';
 import { readTar, writeTar } from './tar-stream.js';
 
 export { conversationFolders, hasRoomFor, listConversations, listLeftovers } from './conversation-files.js';
+export { conversationTotals } from './conversation-records.js';
 
-const ARCHIVE = '.tar.zst';
-const MANIFEST = '.json';
-const MANIFEST_NAME = /^([0-9a-f-]{36})(?:\.\d+)?\.json$/i;
 const PIECE_BYTES = 1024 * 1024;
 const COMPRESSION_LEVEL = 6;
 // Screenshots are repeated within a conversation, often many megabytes apart. 27 is the most a decoder accepts by
@@ -40,27 +37,12 @@ const LOCK_POLL_MS = 100;
 /** @typedef {import('./conversation-files.js').Conversation} Conversation */
 /** @typedef {import('./conversation-files.js').SavedFile} SavedFile */
 
-/**
- * @typedef {object} Manifest
- * @property {string} sessionId
- * @property {string} project
- * @property {number} packedAt
- * @property {number} bytes
- * @property {number} packedBytes
- * @property {{name: string, size: number, mtimeMs: number, mode?: number, sha256: string}[]} files
- */
+/** @typedef {import('./conversation-records.js').Manifest} Manifest */
+/** @typedef {import('./conversation-records.js').Archive} Archive */
 
 /** @returns {boolean} whether this Node.js version has the compression */
 export function canPackConversations() {
   return typeof zlib.createZstdCompress === 'function';
-}
-
-function archivePath(folders, sessionId, stamp = '') {
-  return path.join(folders.archive, `${sessionId}${stamp}${ARCHIVE}`);
-}
-
-function manifestPath(folders, sessionId, stamp = '') {
-  return path.join(folders.archive, `${sessionId}${stamp}${MANIFEST}`);
 }
 
 async function readThrough(content) {
@@ -93,14 +75,6 @@ class StartHash {
   }
 }
 
-// Not further than the size that was read: another process may still be writing.
-function readStart(file, size) {
-  return size ? createReadStream(file, {
-    end: size - 1,
-    highWaterMark: PIECE_BYTES,
-  }) : Readable.from([]);
-}
-
 async function readArchive(archive, onFile) {
   let decoder = zlib.createZstdDecompress();
   let feeding = pipeline(createReadStream(archive, { highWaterMark: PIECE_BYTES }), decoder);
@@ -118,24 +92,30 @@ async function readArchive(archive, onFile) {
  * @param {string} folder
  * @param {SavedFile[]} files
  * @param {string} target
- * @param {Manifest|null} earlier the archive that is there already
- * @returns {Promise<{files: Manifest['files'], continues: boolean}>} `continues`: each file of the earlier archive is
- *   the beginning of the one of its name
+ * @param {Archive[]} earlier
+ * @returns {Promise<{files: Manifest['files'], lost: Map<Archive, Set<string>>}>} `lost`: the files of each earlier
+ *   archive that are not the beginning of the one of their name
  */
 async function writeArchive(folder, files, target, earlier) {
   let { constants } = zlib;
   let packed = [];
-  let missing = new Map(earlier?.files.map(file => [file.name, file]));
+  let lost = new Map(earlier.map(archive => [archive, new Set(archive.manifest.files.map(file => file.name))]));
   let read = async function* (file) {
     let { name, size, mtimeMs, mode } = file;
     let hash = crypto.createHash('sha256');
-    let old = missing.get(name);
-    let start = old ? new StartHash(old.size) : null;
+    let starts = earlier.flatMap((archive) => {
+      let old = archive.manifest.files.find(item => item.name === name);
+      return old ? [{
+        archive,
+        sha256: old.sha256,
+        start: new StartHash(old.size),
+      }] : [];
+    });
     for await (let piece of hashed(readStart(path.join(folder, name), size), hash)) {
-      start?.update(piece);
+      for (let { start } of starts) start.update(piece);
       yield piece;
     }
-    if (start?.matches(old.sha256)) missing.delete(name);
+    for (let { archive, sha256, start } of starts) if (start.matches(sha256)) lost.get(archive).delete(name);
     packed.push({
       name,
       size,
@@ -159,7 +139,7 @@ async function writeArchive(folder, files, target, earlier) {
   await syncFile(target);
   return {
     files: packed,
-    continues: missing.size === 0,
+    lost,
   };
 }
 
@@ -183,37 +163,6 @@ async function checkArchive(archive, files, store = (_name, content) => readThro
   if (expected.size) throw new Error(`The archive has no "${[...expected.keys()][0]}"`);
 }
 
-/** @returns {Promise<Manifest|null>} */
-async function readManifest(file, sessionId) {
-  let content = await fs.readFile(file, 'utf8').catch(ignoreMissing);
-  if (content === null) return null;
-  let manifest = JSON.parse(content);
-  if (manifest?.sessionId !== sessionId || path.basename(manifest.project) !== manifest.project || /^\.*$/.test(manifest.project)
-    || !Array.isArray(manifest.files) || !manifest.files.every(file => isOwnName(file.name, sessionId))) {
-    throw new Error('The record of the archive is not valid');
-  }
-  return manifest;
-}
-
-// The record gets its second name first: after an interruption here the archive in its place still has one.
-async function keepEarlier(folders, sessionId, earlier) {
-  let stamp = `.${earlier?.packedAt ?? Date.now()}`;
-  if (earlier) await fs.link(manifestPath(folders, sessionId), manifestPath(folders, sessionId, stamp)).catch((error) => {
-    if (error.code !== 'EEXIST') throw error;
-  });
-  await fs.rename(archivePath(folders, sessionId), archivePath(folders, sessionId, stamp));
-}
-
-async function writeManifest(folders, manifest) {
-  let record = manifestPath(folders, manifest.sessionId);
-  await fs.rm(`${record}.part`, { force: true });
-  await fs.writeFile(`${record}.part`, JSON.stringify(manifest), { mode: 0o600 });
-  await syncFile(`${record}.part`);
-  await fs.rename(`${record}.part`, record);
-  // The names are on the disk before the original goes. Not every system can sync a folder.
-  await syncFile(folders.archive, 'r').catch(() => {});
-}
-
 /**
  * @typedef {object} PackResult
  * @property {boolean} packed
@@ -221,6 +170,10 @@ async function writeManifest(folders, manifest) {
  * @property {number} [bytes]
  * @property {number} [packedBytes]
  */
+
+function replaced(kept) {
+  return `it was written again while it was out of its place; the other files are in "${kept}" of its project folder`;
+}
 
 /**
  * Packs one conversation and removes the original. The original goes only after the archive was unpacked and compared,
@@ -245,36 +198,47 @@ export async function packConversation(folders, { sessionId, project, mtimeMs },
   });
   if (!release) return kept('in_use');
   let folder = path.join(folders.projects, project);
-  let archive = archivePath(folders, sessionId);
-  let partial = `${archive}.part`;
+  let main = `${sessionId}.jsonl`;
+  let partial = path.join(folders.archive, `${sessionId}.tar.zst.part`);
   try {
-    await putBack(folder, sessionId);
+    let left = await putBack(folder, sessionId);
+    if (left) throw new Error(replaced(left));
     await fs.rm(partial, { force: true });
     let before = await readFiles(folder, sessionId);
     if (before[0].mtimeMs > mtimeMs + 1) return kept('changed');
     let bytes = before.reduce((sum, file) => sum + file.size, 0);
     if (!await hasRoomFor(folders.archive, bytes, freeBytes)) return kept('no_space');
-    let earlier = existsSync(archive) ? await readManifest(manifestPath(folders, sessionId), sessionId) : null;
-    let { files, continues } = await writeArchive(folder, before, partial, earlier);
+    let archives = await listArchives(folders.archive, sessionId);
+    // Left by a packer that was stopped before its archive had a name.
+    for (let archive of archives) if (!archive.isThere) await dropArchive(archive);
+    let usable = archives.filter(({ problem }) => !problem);
+    let current = currentArchive(archives);
+    let start = await startOf(path.join(folder, main), before[0].size);
+    let isFragment = Boolean(current) && !await beginsWith(path.join(folder, main), current.manifest.start);
+    let { files, lost } = await writeArchive(folder, before, partial, usable);
     await checkArchive(partial, files);
     if (!await areUnchanged(folder, sessionId, before, 'state')) return kept('changed');
     let packedBytes = (await fs.stat(partial)).size;
-    if (existsSync(archive) && !(earlier && continues)) await keepEarlier(folders, sessionId, earlier);
-    await fs.rename(partial, archive);
-    await writeManifest(folders, {
+    await publishArchive(folders.archive, partial, {
       sessionId,
       project,
       packedAt: Date.now(),
       bytes,
       packedBytes,
+      start,
+      isFragment,
+      isDiverged: archives.some(archive => archive.isThere
+        && (archive.problem || (!archive.manifest.isFragment && lost.get(archive).has(main)))),
       files,
-    });
+    }, archives);
+    for (let archive of usable) if (!lost.get(archive).size) await dropArchive(archive);
     if (!await mayRemove()) return kept('refused');
     if (!await areUnchanged(folder, sessionId, before, 'state')) return kept('changed');
     let aside = await moveAside(folder, sessionId);
-    if (!await areUnchanged(aside, sessionId, before, 'content')) {
+    let isWrittenAgain = [main, sessionId].some(name => existsSync(path.join(folder, name)));
+    if (isWrittenAgain || !await areUnchanged(aside, sessionId, before, 'content')) {
       let beside = await putBack(folder, sessionId);
-      if (beside) throw new Error(`it was written again while it was packed; the files before that are in "${beside}" of its project folder`);
+      if (beside) throw new Error(replaced(beside));
       return kept('changed');
     }
     await removeAside(folder, sessionId);
@@ -294,14 +258,20 @@ export async function packConversation(folders, { sessionId, project, mtimeMs },
  * copies go. What another process holds now is left alone.
  *
  * @param {Folders} folders
+ * @returns {Promise<{sessionId: string, error: string}[]>} the sessions of which files had to make way
  */
 export async function clearLeftovers(folders) {
+  let conflicts = [];
   for (let { sessionId, kind, dir, name } of await listLeftovers(folders)) {
     let release = existsSync(folders.archive) ? takeLock(folders, sessionId) : null;
     if (!release) continue;
     try {
-      if (kind === 'aside') await putBack(dir, sessionId);
-      else await fs.rm(path.join(dir, name), {
+      let kept = kind === 'aside' ? await putBack(dir, sessionId) : null;
+      if (kept) conflicts.push({
+        sessionId,
+        error: replaced(kept),
+      });
+      if (kind !== 'aside') await fs.rm(path.join(dir, name), {
         recursive: true,
         force: true,
       });
@@ -309,6 +279,7 @@ export async function clearLeftovers(folders) {
       release();
     }
   }
+  return conflicts;
 }
 
 async function waitForLock(folders, sessionId, waitMs) {
@@ -321,18 +292,26 @@ async function waitForLock(folders, sessionId, waitMs) {
   }
 }
 
-// A name appears only with its whole content, the conversation file last: until then the session counts as missing.
-async function unpackConversation(folders, manifest) {
+/**
+ * A name appears only with its whole content, the conversation file last: until then the session counts as missing.
+ *
+ * @param {Folders} folders
+ * @param {Archive} archive
+ * @param {string|null} fragmentIn the project folder with a fragment that has to make way
+ * @returns {Promise<string[]>} the folders with what had to make way
+ */
+async function unpackConversation(folders, { file: archive, manifest }, fragmentIn) {
   let { sessionId, project, files } = manifest;
   let folder = path.join(folders.projects, project);
   let temporary = path.join(folder, `.${sessionId}.restore`);
   let main = `${sessionId}.jsonl`;
+  let kept = [];
   await fs.rm(temporary, {
     recursive: true,
     force: true,
   });
   try {
-    await checkArchive(archivePath(folders, sessionId), files, async (name, content) => {
+    await checkArchive(archive, files, async (name, content) => {
       let target = path.join(temporary, name);
       await fs.mkdir(path.dirname(target), {
         recursive: true,
@@ -344,19 +323,25 @@ async function unpackConversation(folders, manifest) {
       }));
       await syncFile(target);
     });
-    for (let { name, mode, mtimeMs } of [...files].sort((a, b) => Number(a.name === main) - Number(b.name === main))) {
+    for (let file of [...files].sort((a, b) => Number(a.name === main) - Number(b.name === main))) {
+      let { name, mode, mtimeMs } = file;
       let source = path.join(temporary, name);
       let target = path.join(folder, name);
       await fs.chmod(source, (mode ?? 0) | 0o600);
       // The conversation file keeps the time of now: with its old one a packer could take it before the run has begun.
       if (name !== main) await fs.utimes(source, mtimeMs / 1000, mtimeMs / 1000);
+      else if (fragmentIn) kept.push(await keepBeside(fragmentIn, sessionId, [main]));
       await fs.mkdir(path.dirname(target), {
         recursive: true,
         mode: 0o700,
       });
-      // One that is there was left by an interrupted removal and is the same.
-      if (!existsSync(target)) await fs.rename(source, target);
+      while (!await placeFile(source, target)) {
+        // From an interrupted restore, or written on since.
+        if (await beginsWith(target, file)) break;
+        kept.push(await keepBeside(folder, sessionId, [name]));
+      }
     }
+    return kept;
   } finally {
     await fs.rm(temporary, {
       recursive: true,
@@ -365,29 +350,19 @@ async function unpackConversation(folders, manifest) {
   }
 }
 
-async function continuesArchive(folder, { files }) {
-  for (let { name, size, sha256 } of files) {
-    let start = new StartHash(size);
-    let file = path.join(folder, name);
-    let stat = await fs.stat(file).catch(ignoreMissing);
-    if (!stat || stat.size < size) return false;
-    for await (let piece of readStart(file, size)) start.update(piece);
-    if (!start.matches(sha256)) return false;
-  }
-  return true;
-}
-
 /**
  * Makes sure that a packed conversation can be resumed. One that is in its place gets a new time, which makes a
- * packer that is just working on it keep it. The archive always stays.
+ * packer that is just working on it keep it. A fragment in its place, written after it was packed, makes way for the
+ * packed one. The archive always stays.
  *
  * @param {Folders} folders
  * @param {string} sessionId
  * @param {number} [waitMs]
- * @returns {Promise<'present'|'diverged'|'absent'|'restored'>} `diverged`: a conversation is in its place that does not
- *   continue the packed one. Rejects when there was an archive and it cannot be used
+ * @param {(notice: string) => void} [say] told what the run may lack
+ * @returns {Promise<'present'|'diverged'|'absent'|'restored'>} `diverged`: a conversation is in its place that lacks
+ *   turns of the packed one. Rejects when there was an archive and it cannot be used
  */
-export async function restoreConversation(folders, sessionId, waitMs = LOCK_WAIT_MS) {
+export async function restoreConversation(folders, sessionId, waitMs = LOCK_WAIT_MS, say = () => {}) {
   if (!SESSION_ID.test(sessionId) || !existsSync(folders.archive)) return 'absent';
   let touch = async () => {
     let folder = await findConversation(folders.projects, sessionId);
@@ -399,18 +374,27 @@ export async function restoreConversation(folders, sessionId, waitMs = LOCK_WAIT
   let release = await waitForLock(folders, sessionId, waitMs);
   try {
     for (let { sessionId: left, kind, dir } of await listLeftovers(folders)) {
-      if (left === sessionId && kind === 'aside') await putBack(dir, sessionId);
+      let kept = left === sessionId && kind === 'aside' ? await putBack(dir, sessionId) : null;
+      if (kept) say(replaced(kept));
     }
     let folder = await touch();
-    let hasArchive = existsSync(archivePath(folders, sessionId));
-    if (folder && !hasArchive) return 'present';
-    let manifest = await readManifest(manifestPath(folders, sessionId), sessionId);
-    if (folder) return !manifest || await continuesArchive(folder, manifest) ? 'present' : 'diverged';
-    if (!hasArchive && !manifest) return 'absent';
-    if (!hasArchive) throw new Error('its archive file is missing, only the record of it is left');
-    if (!manifest) throw new Error('its archive has no record');
+    let archives = await listArchives(folders.archive, sessionId);
+    let current = currentArchive(archives);
+    let unusable = archives.findLast(archive => archive.problem && (archive.isThere || !folder)
+      && archive.stamp > (current?.stamp ?? 0));
+    if (!current) {
+      if (!folder && unusable) throw new Error(unusable.problem);
+      if (unusable) say(`it is used as it is in its place, without a comparison with the packed one: ${unusable.problem}`);
+      return folder ? 'present' : 'absent';
+    }
+    if (unusable) say(`a later archive of it cannot be used: ${unusable.problem}`);
+    let main = folder && path.join(folder, `${sessionId}.jsonl`);
+    if (main && await beginsWith(main, current.manifest.start)) {
+      return await beginsWith(main, current.manifest.files.find(file => file.name === `${sessionId}.jsonl`)) ? 'present' : 'diverged';
+    }
     if (!canPackConversations()) throw new Error('this Node.js version cannot open the archive');
-    await unpackConversation(folders, manifest);
+    let kept = await unpackConversation(folders, current, folder);
+    if (kept.length) say(`what was written after it was packed is not part of this run; it is in "${kept.join('", "')}" of its project folder`);
     return 'restored';
   } finally {
     release();
@@ -420,42 +404,11 @@ export async function restoreConversation(folders, sessionId, waitMs = LOCK_WAIT
 /**
  * @param {Folders} folders
  * @param {string} sessionId
- * @returns {Promise<string[]>} the archives of the session that the last one does not continue
+ * @returns {Promise<string[]>} the archives with turns that the one a run goes on with lacks
  */
 export async function earlierArchives(folders, sessionId) {
-  return (await fs.readdir(folders.archive).catch(ignoreMissing) ?? [])
-    .filter(name => name.startsWith(`${sessionId}.`) && name.endsWith(ARCHIVE) && name !== sessionId + ARCHIVE);
-}
-
-/** @type {Map<string, {mtimeMs: number, totals: {count: number, bytes: number, packedBytes: number}}>} */
-let knownTotals = new Map();
-
-/**
- * How many conversations are packed, and their size before and after. Read again only when the archive changed.
- *
- * @param {string} archive
- * @returns {Promise<{count: number, bytes: number, packedBytes: number}>}
- */
-export async function conversationTotals(archive) {
-  let mtimeMs = (await fs.stat(archive).catch(ignoreMissing))?.mtimeMs ?? null;
-  let known = knownTotals.get(archive);
-  if (known && known.mtimeMs === mtimeMs) return known.totals;
-  let totals = {
-    count: 0,
-    bytes: 0,
-    packedBytes: 0,
-  };
-  for (let name of mtimeMs === null ? [] : await fs.readdir(archive)) {
-    let [, sessionId] = MANIFEST_NAME.exec(name) ?? [];
-    let manifest = sessionId ? await readManifest(path.join(archive, name), sessionId).catch(() => null) : null;
-    if (!manifest) continue;
-    totals.count += 1;
-    totals.bytes += manifest.bytes;
-    totals.packedBytes += manifest.packedBytes;
-  }
-  knownTotals.set(archive, {
-    mtimeMs,
-    totals,
-  });
-  return totals;
+  let archives = await listArchives(folders.archive, sessionId);
+  let current = currentArchive(archives);
+  return archives.filter(archive => archive !== current && archive.isThere
+    && (current?.manifest.isDiverged || archive.manifest?.isFragment)).map(({ file }) => path.basename(file));
 }

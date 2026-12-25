@@ -4,10 +4,12 @@
  *
  * @module agent-pool/runner/conversation-files
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 
 import { takeLockFile } from '../isolation/lock-file.js';
 import { processExists, readProcessIdentity, START_TOLERANCE_MS } from '../operations/process-identity.js';
@@ -16,10 +18,15 @@ import { profileEnv } from './installation-profile.js';
 
 export const SESSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const LEFTOVER = /^\.([0-9a-f-]{36})\.(restore|aside)$/i;
-const PARTIAL = /^([0-9a-f-]{36})\.(?:tar\.zst|json)\.part$/i;
+const PARTIAL = /^([0-9a-f-]{36})(?:\.\d+)?\.(?:tar\.zst|json)\.part$/i;
 const UNREADABLE_LOCK_MS = 10_000;
+// For a holder whose start time is not known. No session is held nearly as long.
+const UNPROVEN_LOCK_MS = 60 * 60_000;
 const IDENTITY_CACHE_MS = 1_000;
 const RESERVE_BYTES = 512 * 1024 * 1024;
+const PIECE_BYTES = 1024 * 1024;
+const START_BYTES = 4096;
+const LINK_REFUSED = new Set(['ENOTSUP', 'EOPNOTSUPP', 'EPERM']);
 
 /**
  * @typedef {object} Folders
@@ -136,31 +143,36 @@ export async function findConversation(projects, sessionId) {
 }
 
 let ownIdentity;
-/** @type {Map<string, {at: number, reused: boolean}>} */
+/** @type {Map<number, {at: number, startedAt: number|null}>} */
 let judged = new Map();
 
-// The PID of an ended process can belong to another one by now: only the start time tells.
-function isReused({ pid, startedAt }) {
-  if (!Number.isFinite(startedAt)) return false;
-  let key = `${pid} ${startedAt}`;
-  let known = judged.get(key);
+function startOfProcess(pid) {
+  let known = judged.get(pid);
   if (!known || performance.now() - known.at > IDENTITY_CACHE_MS) {
-    let now = readProcessIdentity(pid);
+    let startedAt = readProcessIdentity(pid)?.startedAt ?? null;
     judged.clear();
     known = {
       at: performance.now(),
-      reused: Boolean(now) && Math.abs(now.startedAt - startedAt) > START_TOLERANCE_MS,
+      startedAt,
     };
-    judged.set(key, known);
+    judged.set(pid, known);
   }
-  return known.reused;
+  return known.startedAt;
+}
+
+// The PID of an ended process can belong to another one by now: only the start time tells. A holder that could not read
+// its own is older than its lock.
+function isReused({ pid, startedAt, acquiredAt }, ageMs) {
+  let now = startOfProcess(pid);
+  if (Number.isFinite(startedAt)) return now !== null && Math.abs(now - startedAt) > START_TOLERANCE_MS;
+  return ageMs > UNPROVEN_LOCK_MS || (now !== null && now - acquiredAt > START_TOLERANCE_MS);
 }
 
 function isStaleLock(holder, ageMs) {
   if (holder === undefined) return ageMs > UNREADABLE_LOCK_MS;
   if (!Number.isInteger(holder?.pid)) return true;
   if (holder.host !== os.hostname()) return false;
-  return !processExists(holder.pid) || isReused(holder);
+  return !processExists(holder.pid) || isReused(holder, ageMs);
 }
 
 /**
@@ -284,31 +296,128 @@ export async function removeAside(folder, sessionId) {
 }
 
 /**
- * Brings a session that is aside back to its place. When something new is in that place, neither is touched: the older
- * files stay beside it under a name of their own.
+ * Moves files of a session into a new folder `<session>.kept-<time>` beside it. Nothing removes that folder.
  *
  * @param {string} folder
  * @param {string} sessionId
- * @returns {Promise<string|null>} the name the older files have now, or null when they are back or were not aside
+ * @param {string[]} names files or folders
+ * @returns {Promise<string>} the name of the new folder
+ */
+export async function keepBeside(folder, sessionId, names) {
+  let time = Date.now();
+  while (existsSync(path.join(folder, `${sessionId}.kept-${time}`))) time += 1;
+  let kept = `${sessionId}.kept-${time}`;
+  for (let name of names) {
+    await fs.mkdir(path.dirname(path.join(folder, kept, name)), {
+      recursive: true,
+      mode: 0o700,
+    });
+    await fs.rename(path.join(folder, name), path.join(folder, kept, name)).catch(ignoreMissing);
+  }
+  return kept;
+}
+
+/**
+ * Moves a file to a place that must be free. A plain rename would replace what appeared there a moment ago.
+ *
+ * @param {string} source
+ * @param {string} target
+ * @returns {Promise<boolean>} false when something is in that place
+ */
+export async function placeFile(source, target) {
+  try {
+    await fs.link(source, target);
+  } catch (error) {
+    if (error.code === 'EEXIST') return false;
+    if (!LINK_REFUSED.has(error.code)) throw error;
+    if (existsSync(target)) return false;
+    await fs.rename(source, target);
+    return true;
+  }
+  await fs.unlink(source);
+  return true;
+}
+
+/**
+ * Brings a session that is aside back to its place. Something new can be there by now: a writer that opens the file by
+ * its path leaves only its last lines. Such a fragment makes way; a whole conversation stays, and the older files make
+ * way. What makes way is kept beside it.
+ *
+ * @param {string} folder
+ * @param {string} sessionId
+ * @returns {Promise<string|null>} the name of the folder with what had to make way
  */
 export async function putBack(folder, sessionId) {
   let aside = asideFolder(folder, sessionId);
-  if (!existsSync(aside)) return null;
   let main = `${sessionId}.jsonl`;
-  if (!existsSync(path.join(aside, main))) {
+  let old = await fs.lstat(path.join(aside, main)).catch(ignoreMissing);
+  let present = await fs.lstat(path.join(folder, main)).catch(ignoreMissing);
+  // Without its conversation file the removal had begun, or it had just come back.
+  if (!old || (present && present.ino === old.ino && present.dev === old.dev)) {
     await removeAside(folder, sessionId);
     return null;
   }
-  let hasSide = existsSync(path.join(aside, sessionId));
-  if (existsSync(path.join(folder, main)) || (hasSide && existsSync(path.join(folder, sessionId)))) {
-    let kept = `${sessionId}.kept-${Date.now()}`;
+  if (present && await beginsWith(path.join(folder, main), await startOf(path.join(aside, main), old.size))) {
+    let kept = await keepBeside(folder, sessionId, []);
     await fs.rename(aside, path.join(folder, kept));
     return kept;
   }
+  let hasSide = existsSync(path.join(aside, sessionId));
+  let inTheWay = [];
+  if (present) inTheWay.push(main);
+  if (hasSide && existsSync(path.join(folder, sessionId))) inTheWay.push(sessionId);
+  let kept = inTheWay.length ? await keepBeside(folder, sessionId, inTheWay) : null;
   if (hasSide) await fs.rename(path.join(aside, sessionId), path.join(folder, sessionId));
-  await fs.rename(path.join(aside, main), path.join(folder, main));
+  if (!await placeFile(path.join(aside, main), path.join(folder, main))) {
+    return [kept, await putBack(folder, sessionId)].filter(Boolean).join(', ') || null;
+  }
   await fs.rmdir(aside);
-  return null;
+  return kept;
+}
+
+/**
+ * The first bytes of a file, not further than the size that was read: another process may still be writing.
+ *
+ * @param {string} file
+ * @param {number} size
+ * @returns {AsyncIterable<Buffer>}
+ */
+export function readStart(file, size) {
+  return size ? createReadStream(file, {
+    end: size - 1,
+    highWaterMark: PIECE_BYTES,
+  }) : Readable.from([]);
+}
+
+async function hashStart(file, size) {
+  let hash = crypto.createHash('sha256');
+  for await (let piece of readStart(file, size)) hash.update(piece);
+  return hash.digest('hex');
+}
+
+/**
+ * What tells a conversation from a fragment of it: a fragment does not begin like the whole.
+ *
+ * @param {string} file
+ * @param {number} fileSize
+ * @returns {Promise<{size: number, sha256: string}>}
+ */
+export async function startOf(file, fileSize) {
+  let size = Math.min(fileSize, START_BYTES);
+  return {
+    size,
+    sha256: await hashStart(file, size),
+  };
+}
+
+/**
+ * @param {string} file
+ * @param {{size: number, sha256: string}} start
+ * @returns {Promise<boolean>} whether the file begins with these bytes
+ */
+export async function beginsWith(file, { size, sha256 }) {
+  let stat = await fs.stat(file).catch(ignoreMissing);
+  return Boolean(stat) && stat.size >= size && await hashStart(file, size) === sha256;
 }
 
 /**

@@ -21,14 +21,14 @@ export async function runClaudeConversation(options) {
   };
   try {
     let folders = conversationFolders();
-    let state = await restoreConversation(folders, sessionId);
+    let state = await restoreConversation(folders, sessionId, undefined, notice => say(`Claude session ${sessionId}: ${notice}.`));
     if (state === 'restored') say(`Claude session ${sessionId} was unpacked from the conversation archive.`);
     if (state === 'diverged' || (await earlierArchives(folders, sessionId)).length) {
-      say(`The saved conversation of Claude session ${sessionId} does not continue the one that was packed before, so earlier turns can be missing in this run. Both are kept.`);
+      say(`The saved conversation of Claude session ${sessionId} lacks turns that are in another archive or were packed before, so they can be missing in this run. Both are kept.`);
     }
   } catch (error) {
     console.error(`[agent-pool] Packed session ${sessionId} was not restored: ${error.message}`);
-    say(`The packed conversation of Claude session ${sessionId} could not be restored: ${error.message}. Without it the run starts a fresh session.`);
+    say(`The packed conversation of Claude session ${sessionId} could not be restored: ${error.message}. The run goes on with what is in its place, or starts a fresh session.`);
   }
   // Unpacking takes time, and the task can be stopped meanwhile.
   let task = taskId ? getTask(taskId) : null;

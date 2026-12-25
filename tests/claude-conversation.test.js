@@ -95,19 +95,33 @@ console.log(JSON.stringify(resumed && !found
   });
 
   it('says why and starts a fresh session when the archive is damaged', async () => {
-    fs.writeFileSync(getPortalStatePath('conversation-archive', `${SESSION}.tar.zst`), 'damaged');
+    let dir = getPortalStatePath('conversation-archive');
+    for (let name of fs.readdirSync(dir)) if (name.endsWith('.tar.zst')) fs.writeFileSync(path.join(dir, name), 'damaged');
     let result = await run();
     assert.equal(result.response, 'fresh');
     assert.deepEqual(started().map(launch => launch.resumed), [true, false]);
     assert.match(notices[0], /could not be restored/);
   });
 
-  it('says that earlier turns can be missing when a new conversation is in its place', async () => {
+  it('goes on with the packed one when a fragment is in its place, and says so', async () => {
     fs.writeFileSync(transcript, '{"turn":"new"}\n');
     let result = await run();
     assert.equal(result.response, 'resumed');
-    assert.equal(fs.readFileSync(transcript, 'utf8'), '{"turn":"new"}\n');
-    assert.match(notices.join('\n'), /does not continue the one that was packed/);
+    assert.equal(fs.readFileSync(transcript, 'utf8'), '{"turn":1}\n');
+    assert.match(notices.join('\n'), /not part of this run/);
+  });
+
+  it('says that turns can be missing when the end of the conversation was replaced', async () => {
+    let head = `{"turn":1,"text":"${'x'.repeat(5_000)}"}\n`;
+    fs.writeFileSync(transcript, `${head}{"turn":2}\n`);
+    let { conversationFolders, listConversations, packConversation } = await import('../src/runner/conversation-archive.js');
+    fs.rmSync(getPortalStatePath('conversation-archive'), { recursive: true });
+    let [conversation] = await listConversations(conversationFolders().projects);
+    await packConversation(conversationFolders(), conversation);
+    fs.writeFileSync(transcript, `${head}{"turn":"new"}\n`);
+    assert.equal((await run()).response, 'resumed');
+    assert.match(fs.readFileSync(transcript, 'utf8'), /"new"/);
+    assert.match(notices.join('\n'), /lacks turns/);
   });
 
   it('starts nothing for a task that was stopped while its conversation was unpacked', async () => {
