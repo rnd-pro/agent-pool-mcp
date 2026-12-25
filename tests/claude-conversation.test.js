@@ -102,6 +102,14 @@ console.log(JSON.stringify(resumed && !found
     assert.match(notices[0], /could not be restored/);
   });
 
+  it('says that earlier turns can be missing when a new conversation is in its place', async () => {
+    fs.writeFileSync(transcript, '{"turn":"new"}\n');
+    let result = await run();
+    assert.equal(result.response, 'resumed');
+    assert.equal(fs.readFileSync(transcript, 'utf8'), '{"turn":"new"}\n');
+    assert.match(notices.join('\n'), /does not continue the one that was packed/);
+  });
+
   it('starts nothing for a task that was stopped while its conversation was unpacked', async () => {
     let running = run();
     failTask(TASK, 'stopped');

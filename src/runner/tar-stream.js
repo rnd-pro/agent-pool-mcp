@@ -19,6 +19,7 @@ const TYPE_LONG_NAME = 'L';
  * @property {string} name
  * @property {number} size
  * @property {number} mtimeMs
+ * @property {number} [mode]
  */
 
 /**
@@ -29,12 +30,12 @@ function padding(size) {
   return Buffer.alloc((BLOCK - (size % BLOCK)) % BLOCK);
 }
 
-function header({ name, size, mtimeMs }, type) {
+function header({ name, size, mtimeMs, mode = 0o600 }, type) {
   if (size >= SIZE_LIMIT) throw new Error(`"${name}" is too large for the archive`);
   let block = Buffer.alloc(BLOCK);
   let octal = (value, start, length) => block.write(`${Math.floor(value).toString(8).padStart(length - 1, '0')}\0`, start, 'latin1');
   block.write(name, 0, NAME_BYTES, 'utf8');
-  octal(0o600, 100, 8);
+  octal(mode, 100, 8);
   octal(0, 108, 8);
   octal(0, 116, 8);
   octal(size, 124, 12);

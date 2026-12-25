@@ -1,6 +1,6 @@
 import { getTask, pushTaskEvent } from '../tools/results.js';
 import { runClaudeStreaming } from './claude-runner.js';
-import { conversationFolders, restoreConversation } from './conversation-archive.js';
+import { conversationFolders, earlierArchives, restoreConversation } from './conversation-archive.js';
 
 /**
  * Runs one Claude Code turn. A conversation that was packed is unpacked first. When that fails, the turn starts all
@@ -20,8 +20,11 @@ export async function runClaudeConversation(options) {
     });
   };
   try {
-    if (await restoreConversation(conversationFolders(), sessionId) === 'restored') {
-      say(`Claude session ${sessionId} was unpacked from the conversation archive.`);
+    let folders = conversationFolders();
+    let state = await restoreConversation(folders, sessionId);
+    if (state === 'restored') say(`Claude session ${sessionId} was unpacked from the conversation archive.`);
+    if (state === 'diverged' || (await earlierArchives(folders, sessionId)).length) {
+      say(`The saved conversation of Claude session ${sessionId} does not continue the one that was packed before, so earlier turns can be missing in this run. Both are kept.`);
     }
   } catch (error) {
     console.error(`[agent-pool] Packed session ${sessionId} was not restored: ${error.message}`);

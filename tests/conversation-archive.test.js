@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -83,7 +84,6 @@ describe('conversation archive', () => {
 
     assert.equal(await archiveModule.restoreConversation(folders, SESSION), 'restored');
     assert.deepEqual(names.map(name => sha256(path.join(project, name))), before);
-    assert.equal(modeOf(path.join(project, `${SESSION}.jsonl`)), 0o600);
     assert.equal(fs.existsSync(archiveFile()), true, 'the archive stays');
     assert.deepEqual(fs.readdirSync(project).sort(), [SESSION, `${SESSION}.jsonl`]);
   });
@@ -124,16 +124,151 @@ describe('conversation archive', () => {
     });
   }
 
-  it('keeps an earlier archive that holds more than the conversation has now', async () => {
+  // The names in the archive folder and the text of the conversation in each archive.
+  function archivedTexts() {
+    let names = fs.readdirSync(folders.archive).filter(name => name.endsWith('.tar.zst')).sort();
+    return names.map(name => zlib.zstdDecompressSync(fs.readFileSync(path.join(folders.archive, name))).toString('latin1'));
+  }
+
+  it('never replaces an archive by a conversation that does not continue it, however long that is', async () => {
+    write(`${SESSION}.jsonl`, '{"turn":"first"}\n');
+    await archiveModule.packConversation(folders, await conversation());
+    // A process that still had the session open writes on: a new file that lacks the old turns.
+    write(`${SESSION}.jsonl`, '{"turn":"late"}\n');
+    assert.equal(await archiveModule.restoreConversation(folders, SESSION), 'diverged');
+    assert.equal(fs.readFileSync(path.join(project, `${SESSION}.jsonl`), 'utf8'), '{"turn":"late"}\n');
+    fs.appendFileSync(path.join(project, `${SESSION}.jsonl`), '{"turn":"longer than the first"}\n'.repeat(20));
+    fs.mkdirSync(path.join(project, SESSION, 'subagents'), { recursive: true });
+    write(`${SESSION}/subagents/agent-1.jsonl`, '{"sub":1}\n');
+    write(`${SESSION}/empty.txt`, '');
+    write(LONG_NAME, '{"long":1}\n');
+    await archiveModule.packConversation(folders, await conversation());
+    let texts = archivedTexts();
+    assert.equal(texts.some(text => text.includes('"first"')), true, 'the old turns are still archived');
+    assert.equal(texts.some(text => text.includes('"late"')), true);
+    assert.equal(await archiveModule.restoreConversation(folders, SESSION), 'restored');
+    assert.match(fs.readFileSync(path.join(project, `${SESSION}.jsonl`), 'utf8'), /"late"/);
+    assert.equal((await archiveModule.earlierArchives(folders, SESSION)).length, 1);
+    assert.equal((await archiveModule.conversationTotals(folders.archive)).count, 2);
+  });
+
+  it('keeps the archive with a sub-agent file that is gone from the conversation', async () => {
     await archiveModule.packConversation(folders, await conversation());
     await archiveModule.restoreConversation(folders, SESSION);
     fs.rmSync(path.join(project, SESSION, 'subagents', 'agent-1.jsonl'));
-    let packed = sha256(archiveFile());
-    assert.deepEqual(await archiveModule.packConversation(folders, await conversation()), {
-      packed: false,
-      reason: 'incomplete',
+    assert.equal((await archiveModule.packConversation(folders, await conversation())).packed, true);
+    assert.deepEqual(archivedTexts().map(text => text.includes('{"sub":1}')).sort(), [false, true]);
+  });
+
+  it('keeps a line that is written while the caller is asked, or while the original is already out of its place', async (t) => {
+    let main = path.join(project, `${SESSION}.jsonl`);
+    let asked = await archiveModule.packConversation(folders, await conversation(), () => {
+      fs.appendFileSync(main, '{"late":1}\n');
+      return true;
     });
-    assert.equal(sha256(archiveFile()), packed);
+    assert.deepEqual([asked.packed, asked.reason], [false, 'changed']);
+    assert.match(fs.readFileSync(main, 'utf8'), /"late":1/);
+
+    let rename = fsPromises.rename;
+    let wasMoved = false;
+    t.mock.method(fsPromises, 'rename', async (from, to) => {
+      await rename(from, to);
+      if (from !== main) return;
+      wasMoved = true;
+      fs.appendFileSync(to, '{"late":2}\n');
+    });
+    let moved = await archiveModule.packConversation(folders, await conversation());
+    assert.equal(wasMoved, true);
+    assert.deepEqual([moved.packed, moved.reason], [false, 'changed']);
+    assert.match(fs.readFileSync(main, 'utf8'), /"late":2/);
+    assert.deepEqual(fs.readdirSync(project).sort(), [SESSION, `${SESSION}.jsonl`]);
+  });
+
+  describe('after a packer was killed', () => {
+    let aside;
+
+    beforeEach(() => {
+      fs.mkdirSync(folders.archive);
+      aside = path.join(project, `.${SESSION}.aside`);
+      fs.mkdirSync(aside);
+    });
+
+    it('brings a conversation that was out of its place back', async () => {
+      fs.renameSync(path.join(project, `${SESSION}.jsonl`), path.join(aside, `${SESSION}.jsonl`));
+      await archiveModule.clearLeftovers(folders);
+      assert.deepEqual(fs.readdirSync(project).sort(), [SESSION, `${SESSION}.jsonl`]);
+    });
+
+    it('brings it back before the session is resumed', async () => {
+      fs.renameSync(path.join(project, `${SESSION}.jsonl`), path.join(aside, `${SESSION}.jsonl`));
+      fs.renameSync(path.join(project, SESSION), path.join(aside, SESSION));
+      assert.equal(await archiveModule.restoreConversation(folders, SESSION), 'present');
+      assert.equal(fs.existsSync(path.join(project, SESSION, 'subagents', 'agent-1.jsonl')), true);
+    });
+
+    it('keeps both when something new is in that place', async () => {
+      fs.renameSync(path.join(project, `${SESSION}.jsonl`), path.join(aside, `${SESSION}.jsonl`));
+      write(`${SESSION}.jsonl`, '{"new":1}\n');
+      await archiveModule.clearLeftovers(folders);
+      assert.equal(fs.readFileSync(path.join(project, `${SESSION}.jsonl`), 'utf8'), '{"new":1}\n');
+      let kept = fs.readdirSync(project).find(name => name.startsWith(`${SESSION}.kept-`));
+      assert.match(fs.readFileSync(path.join(project, kept, `${SESSION}.jsonl`), 'utf8'), /^\{"a":/);
+    });
+
+    it('finishes a removal that had begun, and removes unfinished copies', async () => {
+      fs.renameSync(path.join(project, SESSION), path.join(aside, SESSION));
+      fs.rmSync(path.join(project, `${SESSION}.jsonl`));
+      fs.mkdirSync(path.join(project, `.${SESSION}.restore`));
+      fs.writeFileSync(path.join(folders.archive, `${SESSION}.tar.zst.part`), 'half');
+      await archiveModule.clearLeftovers(folders);
+      assert.deepEqual(fs.readdirSync(project), []);
+      assert.deepEqual(fs.readdirSync(folders.archive), []);
+    });
+  });
+
+  it('refuses a conversation with a file name that the restore would refuse', async () => {
+    write(`${SESSION}/back\\slash.txt`, 'x');
+    await assert.rejects(archiveModule.packConversation(folders, await conversation()), /cannot restore/);
+    assert.equal(fs.existsSync(path.join(project, `${SESSION}.jsonl`)), true);
+    assert.equal(fs.existsSync(path.join(project, SESSION, 'back\\slash.txt')), true);
+  });
+
+  it('restores the mode of the files, and the time of the sub-agent files', async () => {
+    let side = path.join(project, SESSION, 'subagents', 'agent-1.jsonl');
+    let old = new Date('2026-01-02T03:04:05Z');
+    fs.chmodSync(path.join(project, `${SESSION}.jsonl`), 0o640);
+    fs.chmodSync(side, 0o644);
+    fs.utimesSync(side, old, old);
+    await archiveModule.packConversation(folders, await conversation());
+    await archiveModule.restoreConversation(folders, SESSION);
+    assert.equal(modeOf(path.join(project, `${SESSION}.jsonl`)), 0o640);
+    assert.equal(modeOf(side), 0o644);
+    assert.equal(fs.statSync(side).mtimeMs, old.getTime());
+  });
+
+  it('says that the archive file is missing when only its record is left', async () => {
+    await archiveModule.packConversation(folders, await conversation());
+    fs.rmSync(archiveFile());
+    await assert.rejects(archiveModule.restoreConversation(folders, SESSION), /archive file is missing/);
+  });
+
+  it('asks a decoder for no more memory than a small archive needs', async () => {
+    await archiveModule.packConversation(folders, await conversation());
+    zlib.zstdDecompressSync(fs.readFileSync(archiveFile()), {
+      params: {
+        [zlib.constants.ZSTD_d_windowLogMax]: 20,
+      },
+    });
+  });
+
+  it('packs nothing without room for the archive', async () => {
+    let result = await archiveModule.packConversation(folders, await conversation(), () => true, {
+      freeBytes: async () => 100_000_000,
+    });
+    assert.deepEqual(result, {
+      packed: false,
+      reason: 'no_space',
+    });
     assert.equal(fs.existsSync(path.join(project, `${SESSION}.jsonl`)), true);
   });
 
@@ -181,9 +316,10 @@ describe('conversation archive', () => {
   it('packs and restores nothing while another process holds the lock, and takes over the lock of an ended one', async () => {
     fs.mkdirSync(folders.archive);
     let lock = path.join(folders.archive, `${SESSION}.lock`);
-    let hold = pid => fs.writeFileSync(lock, JSON.stringify({
+    let hold = (pid, startedAt) => fs.writeFileSync(lock, JSON.stringify({
       pid,
       host: os.hostname(),
+      startedAt,
       acquiredAt: Date.now(),
       token: 'other',
     }));
@@ -194,6 +330,8 @@ describe('conversation archive', () => {
     });
     await assert.rejects(archiveModule.restoreConversation(folders, SESSION, 150), /still in use/);
 
+    hold(process.ppid, 1_000);
+    assert.equal(await archiveModule.restoreConversation(folders, SESSION, 150), 'present', 'another process has the PID now');
     hold(spawnSync(process.execPath, ['-e', '']).pid);
     assert.equal((await archiveModule.packConversation(folders, await conversation())).packed, true);
     assert.equal(fs.existsSync(lock), false);
