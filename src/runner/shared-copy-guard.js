@@ -4,17 +4,16 @@
  * run may change the paths its card holds and the folder of that card; the shell may not run a Git command that changes
  * files, the index, branches or settings for everyone, and may not install packages.
  *
- * The rule reads the text of a command: what a script does inside is found by the Portal, which compares the copy before
- * and after a run.
+ * The rule reads the text of a command (shared-copy-commands.js). It keeps a run from a mistake, not from a script that
+ * writes on purpose: what a script does inside is seen by the Portal, which compares the copy before and after a run.
  *
  * @module agent-pool/runner/shared-copy-guard
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { classifyCommand } from '../operations/command-classes.js';
 import { isInside, realPath } from './read-dirs.js';
-import { gitCalls } from './read-only-shell.js';
+import { installsPackages, sharedCopyGitWrite } from './shared-copy-commands.js';
 
 /** Runners whose hook sees every edit and shell call before it starts. */
 export const SHARED_COPY_PROVIDERS = Object.freeze([
@@ -47,72 +46,17 @@ export const SHARED_COPY_EDIT_TOOLS = Object.freeze([
   PATCH_TOOL,
 ]);
 
-const REFUSED = new Set([
-  'add',
-  'apply',
-  'bisect',
-  'checkout',
-  'checkout-index',
-  'clean',
-  'filter-branch',
-  'gc',
-  'mv',
-  'prune',
-  'read-tree',
-  'repack',
-  'restore',
-  'rm',
-  'sparse-checkout',
-  'switch',
-  'symbolic-ref',
-  'update-index',
-]);
-
-function firstWord(args) {
-  return args.find(arg => !arg.startsWith('-')) ?? null;
-}
-
-// Commands that also read: the call passes only when its arguments say so.
-const READING_FORMS = {
-  stash: args => ['list', 'show'].includes(args[0]),
-  config: args => args.some(arg => ['--get', '--get-all', '--get-regexp', '--list', '-l'].includes(arg)) || ['get', 'list'].includes(args[0]),
-  worktree: args => args[0] === 'list',
-  submodule: args => ['status', 'summary', null].includes(firstWord(args)),
-  reflog: args => !['expire', 'delete', 'drop'].includes(args[0]),
-  branch: args => !args.some(arg => /^-[a-zA-Z]*[dDfmMcCu]/.test(arg)
-    || /^--(?:delete|force|move|copy|edit-description|set-upstream-to|unset-upstream)(?:=|$)/.test(arg)),
-};
+// On these platforms two names that differ in letter case are one file.
+const CASELESS = ['darwin', 'win32'].includes(process.platform);
 
 /**
- * @param {string} command
- * @returns {string|null} the Git command of a shell line that may change the shared checkout for other cards
+ * What names a file: two paths with one key are the same file.
+ * @param {string} file
+ * @returns {string}
  */
-export function sharedCopyGitWrite(command) {
-  for (let { subcommand, args } of gitCalls(command)) {
-    if (REFUSED.has(subcommand) || subcommand?.includes('$')) return subcommand;
-    if (Object.hasOwn(READING_FORMS, subcommand ?? '') && !READING_FORMS[subcommand](args)) return [subcommand, args[0]].filter(Boolean).join(' ');
-  }
-  return null;
-}
-
-const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'pip', 'pip3']);
-const PACKAGE_WRITES = new Set([
-  'add', 'ci', 'clean-install', 'dedupe', 'i', 'in', 'install', 'link', 'prune', 'rebuild', 'remove', 'rm', 'un', 'uninstall', 'unlink',
-  'up', 'update', 'upgrade',
-]);
-
-// The words are read besides the operation classes: those name only the heaviest command of a line, and none in a wrapper.
-function installsPackages(command, cwd) {
-  let named = command.split(/[;&|()<>`\n]+/).some(part => {
-    let words = part.split(/[\s'"]+/).filter(Boolean);
-    let index = words.findIndex(word => PACKAGE_MANAGERS.has(word.split('/').at(-1)));
-    if (index === -1) return false;
-    let args = words.slice(index + 1);
-    let runs = args.findIndex(word => ['run', 'exec', 'test', 't', 'x'].includes(word));
-    return (runs === -1 ? args : args.slice(0, runs)).some(word => PACKAGE_WRITES.has(word));
-  });
-  let judged = classifyCommand(command, { cwd });
-  return named || (judged.heavy && judged.profile === 'install');
+export function fileKey(file) {
+  let text = file.normalize('NFC');
+  return CASELESS ? text.toLowerCase() : text;
 }
 
 /**
@@ -123,7 +67,7 @@ function installsPackages(command, cwd) {
 function heldPaths(scope) {
   try {
     let held = JSON.parse(fs.readFileSync(scope.claimsFile, 'utf8')).cards;
-    return Object.hasOwn(held, scope.cardId) ? held[scope.cardId] : [];
+    return (Object.hasOwn(held, scope.cardId) ? held[scope.cardId] : []).map(fileKey);
   } catch {
     return null;
   }
@@ -135,25 +79,33 @@ function editTargets(tool, input) {
   return [...patch.matchAll(PATCH_PATH)].map(match => match[1].trim());
 }
 
+function placeRefusal(real, target, { root, held, scope }) {
+  if (isInside(root, real)) {
+    let file = path.relative(root, real).split(path.sep).join('/');
+    if (file.startsWith(`${scope.ownFolder}/`)) return null;
+    if (!held) return 'the list of held files cannot be read, so no file of the shared copy may be edited now. Report this.';
+    if (held.includes(fileKey(file))) return null;
+    return `${file} is not held by this card. Several cards work in this copy: first hold the file with workflow_board action=claim_files, `
+      + `cardId=${scope.cardId}, files=["${file}"]. Temporary and output files go to ${scope.ownFolder}/.`;
+  }
+  if (scope.canonical && isInside(realPath(scope.canonical), real)) {
+    return `${target} is in the main checkout, which no card changes. Edit the file in ${scope.root}.`;
+  }
+  return null;
+}
+
 function editRefusal(tool, input, scope, cwd) {
   let targets = editTargets(tool, input);
   if (!targets.length) return `${tool} names no file that can be checked, so it is refused.`;
   let root = realPath(scope.root);
   let held = heldPaths(scope);
   for (let target of targets) {
-    // The folder is resolved and the last name kept: a link itself is an own path in Git.
+    // A link is a file of its own in Git, but an edit writes the file it leads to: the card needs both.
     let named = path.resolve(cwd ?? scope.root, target);
-    let real = path.join(realPath(path.dirname(named)), path.basename(named));
-    if (isInside(root, real)) {
-      let file = path.relative(root, real).split(path.sep).join('/');
-      if (file.startsWith(`${scope.ownFolder}/`)) continue;
-      if (!held) return 'the list of held files cannot be read, so no file of the shared copy may be edited now. Report this.';
-      if (held.includes(file)) continue;
-      return `${file} is not held by this card. Several cards work in this copy: first hold the file with workflow_board action=claim_files, `
-        + `cardId=${scope.cardId}, files=["${file}"]. Temporary and output files go to ${scope.ownFolder}/.`;
-    }
-    if (scope.canonical && isInside(realPath(scope.canonical), real)) {
-      return `${target} is in the main checkout, which no card changes. Edit the file in ${scope.root}.`;
+    let link = path.join(realPath(path.dirname(named)), path.basename(named));
+    for (let real of new Set([link, realPath(named)])) {
+      let refusal = placeRefusal(real, target, { root, held, scope });
+      if (refusal) return refusal;
     }
   }
   return null;

@@ -1481,6 +1481,12 @@ describe('read-only shell parser', () => {
     assert.equal(gitHistoryWrite('git status'), null);
   });
 
+  it('names a git history write behind an option with a value, an alias or a line break', () => {
+    let hidden = ['git --git-dir .git commit -m a', 'git --work-tree . reset --hard', 'git -c alias.u=commit u', 'git \\\n push', '\\git tag v1'];
+    for (let command of hidden) assert.notEqual(gitHistoryWrite(command), null, command);
+    assert.equal(gitHistoryWrite('git --git-dir .git status'), null);
+  });
+
   it('allows the check forms only for checks, not for the orchestrate read-only commands', () => {
     for (let command of readOnlyOnly) {
       assert.equal(isReadOnlyCheckCommand(command), true, command);

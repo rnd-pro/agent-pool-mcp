@@ -62,10 +62,20 @@ describe('run guard in a shared copy', () => {
     'git worktree add ../x', 'git worktree remove ../x', 'git submodule update --init', 'git submodule deinit x', 'git gc', 'git config user.name x',
     'cd src && git -C .. stash', '/usr/bin/git add src/a.js', 'npm install', 'npm ci', 'yarn', 'pnpm add left-pad', 'npm test && npm install',
     'git commit -m x', 'git reset --hard',
+    'git --git-dir .git stash', 'git --work-tree . reset --hard', 'git --git-dir .git commit -m x', 'git stage .', 'git -c alias.u=stash u',
+    'git u', '\\git stash', 'git \\\n stash', 'git fetch . main:shared', 'git diff --output=src/b.js', 'env GIT_PAGER=cat git u',
+    'sh -c "git stash"', 'sh -c "git -c alias.u=stash u"', 'cd src; time git stage .', 'git branch other',
+    'npm cit', 'npm audit fix', 'yarn --frozen-lockfile', 'uv add x', 'uv sync', 'poetry add x', 'pipenv install', 'cargo add x', 'gem install x',
+    'bundle', 'composer require x', 'go get x', 'corepack enable',
   ];
   let allowed = [
     'git status', 'git diff HEAD -- src/a.js', 'git log -3', 'git stash list', 'git config --get user.name', 'git branch --show-current',
     'git worktree list', 'git submodule status', 'npm test', 'npm run build -- --install', 'node --test',
+  ];
+  // The audit has its own, narrower list of commands.
+  let allowedToExecute = [
+    'git --git-dir .git status', 'git --version', 'git ls-tree HEAD', 'echo "the git index is old"', 'npm audit', 'yarn --version', 'go test ./...',
+    'cargo test', 'uv run pytest', 'git fetch origin main',
   ];
 
   for (let provider of Object.keys(SHELLS)) {
@@ -73,7 +83,7 @@ describe('run guard in a shared copy', () => {
       for (let stage of ['execute', 'audit']) {
         let guard = guardOf(provider, stage, stage === 'audit');
         for (let command of refused) assert.ok(SHELLS[provider](command, guard), `${stage}: ${command}`);
-        for (let command of allowed) assert.equal(SHELLS[provider](command, guard), null, `${stage}: ${command}`);
+        for (let command of stage === 'audit' ? allowed : [...allowed, ...allowedToExecute]) assert.equal(SHELLS[provider](command, guard), null, `${stage}: ${command}`);
       }
     });
   }
@@ -104,6 +114,23 @@ describe('run guard in a shared copy', () => {
     fs.symlinkSync(path.join(scope.sharedCopy.root, 'src'), link);
     let event = { tool_name: 'Write', tool_input: { file_path: path.join(link, 'b.js') }, cwd: folder };
     assert.match(decideToolUse(event, guardOf('claude'), quiet), /src\/b\.js is not held/);
+  });
+
+  it('judges the file a held link leads to', () => {
+    let root = scope.sharedCopy.root;
+    fs.writeFileSync(path.join(root, 'src/b.js'), 'b\n');
+    fs.symlinkSync('b.js', path.join(root, 'src/a.js'));
+    let event = { tool_name: 'Edit', tool_input: { file_path: 'src/a.js' }, cwd: root };
+    assert.match(decideToolUse(event, guardOf('claude'), quiet), /src\/b\.js is not held/);
+    fs.rmSync(path.join(root, 'src/a.js'));
+  });
+
+  it('knows a held file in the letter case and Unicode form of the platform', () => {
+    let guard = guardOf('claude');
+    fs.writeFileSync(scope.sharedCopy.claimsFile, JSON.stringify({ cards: { 'card-a': ['src/a.js', 'src/caf\u00e9.js'] } }));
+    let edit = file => decideToolUse({ tool_name: 'Edit', tool_input: { file_path: file }, cwd: scope.sharedCopy.root }, guard, quiet);
+    assert.equal(edit('src/cafe\u0301.js'), null);
+    if (process.platform === 'darwin') assert.equal(edit('src/A.js'), null);
   });
 
   it('judges every file of a Codex patch', () => {
