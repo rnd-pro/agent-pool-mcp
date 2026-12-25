@@ -17,15 +17,15 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { ShellLimitError, UNKNOWN, argvCommands, shellCommands } from '../runner/shell-commands.js';
-import { packageCall, packageScript, scriptAdmitsItself } from './package-scripts.js';
+import { OPERATION_CLI, packageCall, packageScript, packageScriptNames, scriptAdmitsItself } from './package-scripts.js';
 
 /** The profile of a line with several heavy commands: the first of these that one of them needs. */
 const PROFILE_ORDER = ['browser', 'heavy-test', 'build', 'install', 'light-test'];
 
-/** Tools by program name: the profile, and the workers they start when the command does not say. */
+/** Tools by program name: the profile, and whether they start workers by the size of the host when nobody says how many. */
 const TOOLS = {
-  vitest: { profile: 'heavy-test', workers: allButOne },
-  jest: { profile: 'heavy-test', workers: allButOne },
+  vitest: { profile: 'heavy-test', parallel: true },
+  jest: { profile: 'heavy-test', parallel: true },
   mocha: { profile: 'heavy-test' },
   pytest: { profile: 'heavy-test' },
   playwright: { profile: 'browser' },
@@ -49,6 +49,7 @@ const TEST_FILE = /\.[cm]?[jt]sx?$/;
 const BROWSER_PATH = /(^|\/)(browser|e2e)(\/|$)/i;
 const BROWSER_NAME = /(^|[^a-z])(browser|e2e)([^a-z]|$)/i;
 const HEAVY_SCRIPT_NAME = /^(test|build)/;
+const MANAGERS = ['npm', 'pnpm', 'yarn', 'bun'];
 const MAX_SCRIPT_DEPTH = 6;
 
 /**
@@ -56,13 +57,16 @@ const MAX_SCRIPT_DEPTH = 6;
  * @property {string} profile
  * @property {string} segment the start of the command, for the hint
  * @property {number} workers processes it starts at once, as far as the command says
+ * @property {number} assumed at most this many processes when a runner chooses the number itself, 0 when none does
+ *
+ * @typedef {Pick<HeavyCommand, 'profile'|'workers'|'assumed'>} Verdict
+ *
+ * @typedef {object} Reading
+ * @property {string} home
+ * @property {boolean} [insideLease] judge also what `op run` wraps
  *
  * @typedef {import('../runner/shell-commands.js').ShellCommand} ShellCommand
  */
-
-function allButOne() {
-  return Math.max(1, os.availableParallelism() - 1);
-}
 
 /**
  * @param {string[]} args
@@ -97,7 +101,7 @@ function nodeArguments(args) {
 
 /**
  * @param {string[]} args the arguments of `node`
- * @returns {{profile: string, workers: number}|null}
+ * @returns {Verdict|null}
  */
 function nodeTest(args) {
   let { options, operands } = nodeArguments(args);
@@ -105,16 +109,18 @@ function nodeTest(args) {
   let named = operands.every(file => TEST_FILE.test(file) && !/[*?[{]/.test(file) && !file.includes(UNKNOWN));
   let files = operands.length && named ? operands.length : Infinity;
   let profile = files === 1 ? 'light-test' : 'heavy-test';
+  let stated = namedWorkers(options);
   return {
     profile: operands.some(file => BROWSER_PATH.test(file)) ? 'browser' : profile,
-    workers: Math.min(files, namedWorkers(options) ?? allButOne()),
+    workers: Math.min(files, stated ?? 1),
+    assumed: stated === null && files > 1 ? files : 0,
   };
 }
 
 /**
  * @param {string} name program name, without the package version
  * @param {string[]} args
- * @returns {{profile: string, workers: number}|null}
+ * @returns {Verdict|null}
  */
 function toolCall(name, args) {
   let program = name.replace(/@[^@]*$/, '').replace(/\.[cm]?js$/, '') || name;
@@ -123,44 +129,59 @@ function toolCall(name, args) {
     return {
       profile: 'browser',
       workers: 1,
+      assumed: 0,
     };
   }
   let words = program === 'docker' && ['compose', 'buildx'].includes(args[0]) ? args.slice(1) : args;
   let tool = Object.hasOwn(TOOLS, program) ? TOOLS[program] : null;
   let profile = tool?.profile ?? (Object.hasOwn(SUBCOMMANDS, program) && Object.hasOwn(SUBCOMMANDS[program], words[0] ?? '')
     ? SUBCOMMANDS[program][words[0]] : null);
+  let stated = namedWorkers(args);
   return profile ? {
     profile,
-    workers: namedWorkers(args) ?? tool?.workers?.() ?? 1,
+    workers: stated ?? 1,
+    assumed: stated === null && tool?.parallel ? Infinity : 0,
   } : null;
 }
 
 /**
- * @param {Array<{profile: string, workers: number}>} found
- * @returns {{profile: string, workers: number}|null} what a line of them needs at most
+ * @param {Verdict[]} found
+ * @returns {Verdict|null} what a line of them needs at most
  */
 function together(found) {
   if (!found.length) return null;
   return {
     profile: PROFILE_ORDER.find(profile => found.some(item => item.profile === profile)),
     workers: Math.max(...found.map(item => item.workers)),
+    assumed: Math.max(...found.map(item => item.assumed)),
   };
 }
 
 /**
- * @param {ShellCommand} command
- * @param {string} home
- * @param {number} depth
- * @returns {{profile: string, workers: number}|null}
+ * @param {string[]} args
+ * @returns {boolean} the program only prints its version or usage
  */
-function judge(command, home, depth = 0) {
-  if (command.leased || depth > MAX_SCRIPT_DEPTH) return null;
+function onlyPrints(args) {
+  let end = args.indexOf('--');
+  return (end === -1 ? args : args.slice(0, end)).some(arg => arg === '--version' || arg === '--help');
+}
+
+/**
+ * @param {ShellCommand} command
+ * @param {Reading} reading
+ * @param {number} depth
+ * @returns {Verdict|null}
+ */
+function judge(command, reading, depth = 0) {
+  if ((command.leased && !reading.insideLease) || depth > MAX_SCRIPT_DEPTH) return null;
   let { name, args } = command;
+  if (onlyPrints(name === 'node' ? nodeArguments(args).options : args)) return null;
   let call = packageCall(command);
   if (call?.install) {
     return {
       profile: 'install',
       workers: 1,
+      assumed: 0,
     };
   }
   if (call?.tool) {
@@ -168,14 +189,21 @@ function judge(command, home, depth = 0) {
       ...command,
       name: path.basename(call.tool[0]),
       args: call.tool.slice(1),
-    }, home, depth + 1);
+    }, reading, depth + 1);
   }
-  if (call?.script) return judgeScript(call, home, depth);
+  if (call?.script) return judgeScript(call, reading, depth);
   if (name !== 'node') return toolCall(name, args);
   let test = nodeTest(args);
   if (test) return test;
   let [file = '', ...rest] = nodeArguments(args).operands;
-  return /(^|\/)node_modules\//.test(file) ? toolCall(path.basename(file), rest) : null;
+  if (/(^|\/)node_modules\//.test(file)) return onlyPrints(rest) ? null : toolCall(path.basename(file), rest);
+  // A script that runs the command after `--`; the operation wrapper has its own rules.
+  let start = rest.indexOf('--');
+  if (start === -1 || OPERATION_CLI.test(file)) return null;
+  return together(argvCommands(rest.slice(start + 1), {
+    cwd: command.cwd,
+    home: reading.home,
+  }).map(inner => judge(inner, reading, depth + 1)).filter(Boolean));
 }
 
 /**
@@ -183,35 +211,36 @@ function judge(command, home, depth = 0) {
  * unless the file asks for a lease itself.
  *
  * @param {{script: string, args: string[], cwd: string|null}} call
- * @param {string} home
+ * @param {Reading} reading
  * @param {number} depth
- * @returns {{profile: string, workers: number}|null}
+ * @returns {Verdict|null}
  */
-function judgeScript(call, home, depth) {
+function judgeScript(call, reading, depth) {
   let script = packageScript(call);
   let commands = script ? shellCommands(script.text, {
     cwd: script.cwd,
-    home,
+    home: reading.home,
   }) : [];
-  let verdict = together(commands.map(command => judge(command, home, depth + 1)).filter(Boolean));
+  let verdict = together(commands.map(command => judge(command, reading, depth + 1)).filter(Boolean));
   if (verdict) return verdict;
   if (!HEAVY_SCRIPT_NAME.test(call.script) || commands.some(command => command.leased || scriptAdmitsItself(command))) return null;
   let test = call.script.startsWith('test');
   return {
     profile: !test ? 'build' : BROWSER_NAME.test(call.script) ? 'browser' : 'heavy-test',
     workers: 1,
+    assumed: 0,
   };
 }
 
 /**
  * @param {ShellCommand[]} commands
- * @param {string} home
+ * @param {Reading} reading
  * @returns {HeavyCommand|null}
  */
-function heaviest(commands, home) {
+function heaviest(commands, reading) {
   let found = commands.map(command => ({
     command,
-    verdict: judge(command, home),
+    verdict: judge(command, reading),
   })).filter(item => item.verdict);
   let verdict = together(found.map(item => item.verdict));
   if (!verdict) return null;
@@ -233,7 +262,7 @@ export function classifyCommand(command, { cwd = null, home = os.homedir() } = {
     found = heaviest(shellCommands(command, {
       cwd,
       home,
-    }), home);
+    }), { home });
   } catch (error) {
     if (!(error instanceof ShellLimitError)) throw error;
   }
@@ -244,54 +273,98 @@ export function classifyCommand(command, { cwd = null, home = os.homedir() } = {
 }
 
 /**
- * The workers a command starts at once, so its reservation covers them.
+ * The workers a command starts at once, so its reservation covers them, also inside another `op run`.
  *
  * @param {string[]} argv
  * @param {{cwd?: string, home?: string}} [options]
- * @returns {number|undefined} undefined for a command that is not known as heavy
+ * @returns {{workers: number, assumed: number}|null} null for a command that is not known as heavy
  */
 export function commandWorkers(argv, { cwd = process.cwd(), home = os.homedir() } = {}) {
   try {
-    return heaviest(argvCommands(argv, {
+    let found = heaviest(argvCommands(argv, {
       cwd,
       home,
-    }), home)?.workers;
+    }), {
+      home,
+      insideLease: true,
+    });
+    return found && {
+      workers: found.workers,
+      assumed: found.assumed,
+    };
   } catch (error) {
-    if (error instanceof ShellLimitError) return undefined;
+    if (error instanceof ShellLimitError) return null;
     throw error;
   }
+}
+
+/**
+ * The command with a limit for its workers, where the runner has an option for it and is named directly.
+ *
+ * @param {string[]} argv a command that does not state its workers
+ * @param {number} workers
+ * @returns {string[]|null} null when the runner cannot be told: a package script, a wrapper, an unknown tool
+ */
+export function limitWorkers(argv, workers) {
+  let [program, ...args] = argv;
+  if (path.basename(program) === 'node') {
+    let { options } = nodeArguments(args);
+    return options.includes('--test') ? [program, `--test-concurrency=${workers}`, ...args] : null;
+  }
+  let call = packageCall({
+    name: path.basename(program),
+    args,
+    cwd: null,
+    piped: false,
+    leased: false,
+  });
+  let tool = path.basename(call?.tool?.[0] ?? program).replace(/@[^@]*$/, '');
+  return ['vitest', 'jest'].includes(tool) && !args.includes('--') ? [...argv, `--maxWorkers=${workers}`] : null;
 }
 
 /**
  * The refusal of an unwrapped heavy command, or null when the command may run.
  * @param {string} command
  * @param {string} mark prefix that identifies the guard
- * @param {string} [wrapper] how the run calls the wrapper
- * @param {string|null} [cwd] where the command runs
+ * @param {{wrapper?: string, cwd?: string|null, wakes?: boolean}} [options] how the run calls the wrapper, where the
+ *   command runs, and whether the runner starts a new turn when a background command ends
  * @returns {string|null}
  */
-export function operationGuardRefusal(command, mark, wrapper = 'agent-pool op run', cwd = null) {
+export function operationGuardRefusal(command, mark, { wrapper = 'agent-pool op run', cwd = null, wakes = false } = {}) {
   let verdict = classifyCommand(command, { cwd });
   if (!verdict.heavy) return null;
+  let call = `${wrapper} --profile ${verdict.profile} --label "<short label>"`;
+  let workers = verdict.assumed > verdict.workers
+    ? ' It does not state its workers, so it reserves a share of the host; a stated smaller number starts sooner.'
+    : verdict.workers > 1 ? ` Its ${verdict.workers} workers count as cores; fewer workers start sooner.` : '';
   return `${mark} \`${verdict.segment}\` is a heavy operation and must queue for host capacity. Run it as `
-    + `\`${wrapper} --profile ${verdict.profile} --label "<short label>" -- <command>\` in the background `
-    + '(run_in_background) and end your turn: you are woken when it exits, and no turn is spent while it waits.'
-    + (verdict.workers > 1 ? ` Its ${verdict.workers} workers count as cores; fewer workers start sooner.` : '');
+    + (wakes
+      ? `\`${call} -- <command>\` in the background (run_in_background) and end your turn: you are woken when it exits, and no turn is spent while it waits.`
+      : `\`${call} --timeout <seconds> -- <command>\` in the foreground and wait for its end, with a tool timeout that also covers the queue: nothing wakes you later.`)
+    + workers;
 }
 
 /**
- * The same rule as command patterns, for a runner that takes permission rules instead of a hook (OpenCode). None
- * matches a wrapped command, and what a package script runs is not seen.
+ * The same rule as permission rules, for a runner that takes patterns instead of a hook (OpenCode; the last match wins).
+ * No denied pattern matches a wrapped command. A pattern cannot see what a package script runs, so the scripts of
+ * the folder's package that are not heavy, such as one that queues by itself, are allowed by name.
  *
- * @returns {string[]}
+ * @param {string|null} [cwd]
+ * @returns {Record<string, 'deny'|'allow'>}
  */
-export function heavyCommandPatterns() {
-  let managers = ['npm', 'pnpm', 'yarn', 'bun'];
-  return [
-    ...managers.flatMap(manager => ['test*', 'run test*', 'build*', 'run build*', 'install*', 'ci*', 'add *'].map(words => `${manager} ${words}`)),
+export function heavyCommandRules(cwd = null) {
+  let denied = [
+    ...MANAGERS.flatMap(manager => ['test*', 'run test*', 'build*', 'run build*', 'install*', 'ci*', 'add *'].map(words => `${manager} ${words}`)),
     'node --test*',
     'node -* --test *',
     ...Object.keys(TOOLS).flatMap(tool => [`${tool} *`, `npx ${tool}*`]),
     ...Object.entries(SUBCOMMANDS).flatMap(([tool, words]) => Object.keys(words).map(word => `${tool} ${word}*`)),
   ];
+  let light = packageScriptNames(cwd).filter(name => HEAVY_SCRIPT_NAME.test(name) && /^[\w:.-]+$/.test(name)
+    && !classifyCommand(`npm run ${name}`, { cwd }).heavy);
+  return {
+    ...Object.fromEntries(denied.map(pattern => [pattern, 'deny'])),
+    ...Object.fromEntries(light.flatMap(name => MANAGERS.flatMap(manager => [`${manager} run ${name}`, `${manager} run ${name} *`]))
+      .map(pattern => [pattern, 'allow'])),
+  };
 }

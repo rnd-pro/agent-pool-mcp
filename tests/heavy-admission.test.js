@@ -80,7 +80,7 @@ describe('admission of concurrent suites across projects', () => {
     fs.mkdirSync(path.join(cwd, 'test'), { recursive: true });
     fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({
       name,
-      scripts: { test: `node --test --test-concurrency ${workers} test/*.test.js` },
+      scripts: { test: `node --test ${workers ? `--test-concurrency ${workers} ` : ''}test/*.test.js` },
     }));
     fs.writeFileSync(path.join(cwd, 'test', 'a.test.js'), `
       const test = require('node:test');
@@ -155,6 +155,34 @@ describe('admission of concurrent suites across projects', () => {
     assert.ok(coresHeld() <= MAIN_CORES);
     for (let suite of Object.values(suites)) suite.finish();
     assert.deepEqual(await Promise.all(runs.map(run => run.done)), [0, 0, 0, 0]);
+  });
+
+  it('suites that do not state their workers start beside a lasting operation, one at a time', async () => {
+    let service = project('service', { workers: 1 });
+    let suites = ['one', 'two'].map(name => project(name, { workers: 0 }));
+    let runs = [start(service, 'dev-server', [process.execPath, '--test', 'test/a.test.js'])];
+    await waitFor(service.running);
+    runs.push(start(suites[0], 'heavy-test'));
+    await waitFor(suites[0].running);
+    runs.push(start(suites[1], 'heavy-test', [process.execPath, '--test', 'test/*.test.js']));
+    assert.equal((await waiting(suites[1])).reason, 'host_cpu');
+    assert.ok(coresHeld() <= MAIN_CORES);
+    suites[0].finish();
+    await waitFor(suites[1].running);
+    suites[1].finish();
+    service.finish();
+    assert.deepEqual(await Promise.all(runs.map(run => run.done)), [0, 0, 0]);
+  });
+
+  it('an operation inside another one uses its reservation, and ends at once when that is too small', async () => {
+    let suite = project('nested', { workers: 1 });
+    suite.finish();
+    let inner = profile => [process.execPath, CLI, 'op', 'run', '--profile', profile, '--', process.execPath, '-e', ''];
+    assert.equal(await start(suite, 'browser', inner('browser')).done, 0);
+    let [entry] = operations.history();
+    assert.equal(entry.within, operations.history().at(-1).leaseId);
+    assert.equal(await start(suite, 'browser', inner('build')).done, 2);
+    assert.deepEqual(leases(), []);
   });
 
   it('other load of the host counts against a new suite', async () => {

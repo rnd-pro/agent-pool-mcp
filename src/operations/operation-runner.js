@@ -33,6 +33,7 @@ export { EXIT_CANCELLED, EXIT_NOT_STARTED, EXIT_TIMEOUT, cleanupTree } from './o
 export { EXIT_REFUSED } from './isolation-admission.js';
 
 const DEFAULT_RECHECK_MS = 5000;
+const PARENT_RECHECK_MS = 100;
 const DEFAULT_SAMPLE_MS = 2000;
 const DEFAULT_CLEANUP_GRACE_MS = 10_000;
 const DEFAULT_QUEUE_NOTICE_MS = 5 * 60_000;
@@ -51,6 +52,8 @@ const DEFAULT_QUEUE_NOTICE_MS = 5 * 60_000;
  * @param {string|null} [options.label]
  * @param {number} [options.priority]
  * @param {boolean} [options.nested]
+ * @param {boolean} [options.insideParent] use the lease of an operation this process runs in (nested-lease.js)
+ * @param {string[]} [options.namedArgv] the command the caller named, when `argv` adds a limit to it: the record names this one
  * @param {string|null} [options.key] explicit idempotency key
  * @param {boolean} [options.retryable] the caller may run this again after a failure or a crash: it must name
  *   a stable key, so a retry waits for or reuses the first run instead of running twice
@@ -120,7 +123,7 @@ export async function runOperation(options) {
       operations,
       isolationDecision: admitted.decision,
       // Of the command the caller named: a Sandbox run starts a wrapped one.
-      commandHash: options.argv?.length ? commandHash(options.argv) : null,
+      commandHash: options.argv?.length ? commandHash(options.namedArgv ?? options.argv) : null,
       verifyLaunch: admitted.verify,
     });
     return {
@@ -183,6 +186,7 @@ async function runLeased(options) {
     command: path.basename(argv[0]),
     priority: options.priority,
     nested: options.nested,
+    insideParent: options.insideParent,
     ports: options.ports,
     share: options.share ?? null,
     lifetime: options.lifetime,
@@ -255,6 +259,18 @@ async function runLeased(options) {
 async function waitForGrant(request, { operations, heartbeatMs, queueNoticeMs, recheckMs, abort, onEvent }) {
   let { holder, vector, light } = request;
   let requested = await operations.request(request);
+  if (requested.starting) {
+    if (abort?.aborted) {
+      return {
+        result: {
+          ...emptyResult(null, 'cancelled_waiting'),
+          exitCode: EXIT_NOT_STARTED,
+        },
+      };
+    }
+    await waitForWake(operations.dir, PARENT_RECHECK_MS, abort);
+    return null;
+  }
   if (requested.duplicate) {
     let result = await waitForDuplicate(requested.duplicate, operations, { onEvent, recheckMs, abort });
     return result ? { result } : null;

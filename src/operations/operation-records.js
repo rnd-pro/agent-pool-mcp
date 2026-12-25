@@ -71,6 +71,7 @@ export function publicLease(lease) {
     command: lease.command,
     priority: lease.priority,
     nested: lease.nested,
+    within: lease.within ?? null,
     host: lease.host,
     holder: lease.holder ? {
       pid: lease.holder.pid,
@@ -139,6 +140,7 @@ export function historyEntry(lease, result, now) {
     label: lease.label,
     command: lease.command,
     priority: lease.priority,
+    within: lease.within ?? null,
     host: lease.host,
     ports: lease.ports ?? [],
     share: lease.share ?? null,

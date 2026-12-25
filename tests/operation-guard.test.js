@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { classifyCommand, commandWorkers, heavyCommandPatterns, operationGuardRefusal } from '../src/operations/command-classes.js';
+import { classifyCommand, commandWorkers, heavyCommandRules, limitWorkers, operationGuardRefusal } from '../src/operations/command-classes.js';
 import { RUN_GUARD_ENV, claudeRunControls, claudeRunGuard, decideToolUse, readOperationGuard } from '../src/runner/claude-run-guard.js';
 import { calculateCapacity } from '../src/runner/process-manager.js';
 import { decideAntigravityToolUse } from '../src/runner/antigravity-run-guard.js';
@@ -126,15 +126,114 @@ describe('operation guard', () => {
     assert.equal(classifyCommand('node --test "$FILE"').profile, 'heavy-test');
   });
 
-  it('counts the workers a command starts', () => {
-    let spare = Math.max(1, os.availableParallelism() - 1);
-    assert.equal(commandWorkers(['node', '--test', '--test-concurrency', '4', 'test/*.test.js']), 4);
-    assert.equal(commandWorkers(['node', '--test', '--test-concurrency=4', 'a.test.js', 'b.test.js']), 2);
-    assert.equal(commandWorkers(['node', '--test', 'test/*.test.js']), spare);
-    assert.equal(commandWorkers(['nice', '-n', '10', 'npx', 'vitest', 'run', '--maxWorkers=3']), 3);
-    assert.equal(commandWorkers(['npx', 'jest', '--runInBand']), 1);
-    assert.equal(commandWorkers(['sh', '-c', 'make -j6 all']), 6);
-    assert.equal(commandWorkers(['node', 'server.js', '--jobs', '8']), undefined);
+  it('counts the workers a command states, and says when it states none', () => {
+    let workers = (...argv) => {
+      let { workers: stated, assumed } = commandWorkers(argv);
+      return [stated, assumed];
+    };
+    assert.deepEqual(workers('node', '--test', '--test-concurrency', '4', 'test/*.test.js'), [4, 0]);
+    assert.deepEqual(workers('node', '--test', '--test-concurrency=4', 'a.test.js', 'b.test.js'), [2, 0]);
+    assert.deepEqual(workers('node', '--test', 'test/*.test.js'), [1, Infinity]);
+    assert.deepEqual(workers('node', '--test', 'a.test.js', 'b.test.js'), [1, 2]);
+    assert.deepEqual(workers('nice', '-n', '10', 'npx', 'vitest', 'run', '--maxWorkers=3'), [3, 0]);
+    assert.deepEqual(workers('npx', 'jest', '--runInBand'), [1, 0]);
+    assert.deepEqual(workers('sh', '-c', 'make -j6 all'), [6, 0]);
+    assert.deepEqual(workers('sh', '-c', 'make -j6 all && npx vitest'), [6, Infinity]);
+    assert.deepEqual(workers('agent-pool', 'op', 'run', '--', 'make', '-j6'), [6, 0], 'an inner lease uses the outer one');
+    assert.equal(commandWorkers(['node', 'server.js', '--jobs', '8']), null);
+  });
+
+  it('limits a runner only where it has an option for it', () => {
+    assert.deepEqual(limitWorkers(['node', '--test', 'test/*.test.js'], 6), ['node', '--test-concurrency=6', '--test', 'test/*.test.js']);
+    assert.deepEqual(limitWorkers(['npx', 'vitest', 'run'], 6), ['npx', 'vitest', 'run', '--maxWorkers=6']);
+    for (let argv of [['npm', 'test'], ['sh', '-c', 'npx jest'], ['npx', 'jest', '--', 'a'], ['node', 'run.js']]) assert.equal(limitWorkers(argv, 6), null);
+  });
+
+  it('leaves version and usage questions alone, and reads the command a script runs after --', () => {
+    for (let command of ['npx vitest --version', 'node_modules/.bin/tsc --help', 'npx playwright test --help', 'cargo test --help', 'node scripts/with-env.js -- ls']) {
+      assert.equal(classifyCommand(command).heavy, false, command);
+    }
+    assert.equal(classifyCommand('npm test -- --version').heavy, true);
+    assert.equal(classifyCommand('node --test tests --help').heavy, true, 'an argument for the tests');
+    assert.equal(classifyCommand('node scripts/with-env.js --mode ci -- npm test').profile, 'heavy-test');
+    assert.equal(classifyCommand('node scripts/with-env.js -- npx vitest --maxWorkers=3').workers, 3);
+  });
+
+  it('tells each runner how it can wait', () => {
+    let textFor = provider => decideToolUse(bash('npm test'), claudeRunGuard({
+      stage: null,
+      provider,
+      access: { enforced: false },
+      operations: readOperationGuard({ AGENT_POOL_OPERATION_GUARD: 'require' }),
+    }, ROUTING));
+    assert.match(textFor('claude'), /in the background .* you are woken/);
+    for (let provider of ['codex', 'antigravity']) {
+      assert.match(textFor(provider), /--timeout <seconds> .* in the foreground/);
+      assert.doesNotMatch(textFor(provider), /background|you are woken/);
+    }
+  });
+
+  describe('a read-only run', () => {
+    let operations = readOperationGuard({ AGENT_POOL_OPERATION_GUARD: 'require' });
+    let { wrapper } = operations;
+    let decide = (command, guard = operations) => decideToolUse(bash(command), claudeRunGuard({
+      stage: 'review',
+      readOnly: true,
+      access: { enforced: false },
+      operations: guard,
+    }, ROUTING));
+    let checks = ['npm test', 'npm run test:unit', 'npm run lint', 'npx tsc --noEmit', 'npx eslint src', 'node --test tests/a.test.js', 'node --import ./setup.js --test --test-concurrency 4 tests/*.test.js'];
+
+    it('runs through the wrapper the checks it may run without the guard, and no other command', () => {
+      for (let command of checks) {
+        assert.equal(decide(command, null), null, command);
+        assert.equal(decide(`${wrapper} --profile heavy-test --label "unit suite" --timeout=600 -- ${command}`), null, command);
+        assert.match(decide(`${wrapper} -- ${command}`, null), /read-only/, 'the wrapper is no right of its own');
+      }
+      for (let command of ['npm ci', 'npm run build', 'npm test -- --update', 'npx eslint --fix src', 'node --test /tmp/a.test.js', 'node script.js', 'npx vitest', 'rm -rf dist', 'git push', 'cat a.txt']) {
+        if (command !== 'cat a.txt') assert.match(decide(command, null), /read-only/, command);
+        assert.match(decide(`${wrapper} --profile heavy-test -- ${command}`), /read-only/, command);
+      }
+    });
+
+    it('is refused everything else around a check', () => {
+      let run = wrapper.replace(/ op run$/, '');
+      let refused = [
+        `${run} op cancel op-1`,
+        `${run} op attach key -- npm test`,
+        `${run} op status -- npm test`,
+        `${run} run -- npm test`,
+        ...['--summary-file out.json', '--ledger-dir other', '--key k', '--share s', '--exclusive k', '--cpu 1', '--parallel 1', '--priority high', '--nested', '--isolation standard', '--risky', '--profile', '--timeout x', '--label --summary-file=out', 'stray']
+          .map(options => `${wrapper} ${options} -- npm test`),
+        `${wrapper} npm test`,
+        `${wrapper} --`,
+        `FOO=1 ${wrapper} -- npm test`,
+        `env FOO=1 ${wrapper} -- npm test`,
+        `nice ${wrapper} -- npm test`,
+        `${wrapper} -- FOO=1 npm test`,
+        `${wrapper} -- env FOO=1 npm test`,
+        `${wrapper} -- sh -c 'npm test'`,
+        `sh -c "${wrapper} -- npm test"`,
+        `${wrapper} -- ${wrapper} -- npm test`,
+        `cd app && ${wrapper} -- npm test`,
+        `${wrapper} -- npm test && ls`,
+        `${wrapper} -- npm test; ls`,
+        `${wrapper} -- npm test | tail`,
+        `${wrapper} -- npm test &`,
+        `${wrapper} -- npm test > out.txt`,
+        `${wrapper} --label $X -- npm test`,
+        `${wrapper} --label * -- npm test`,
+        `${wrapper} -- npm test $(ls)`,
+        'agent-pool op run -- npm test',
+        `node ./cli.js op run -- npm test`,
+      ];
+      for (let command of refused) assert.match(decide(command) ?? 'allowed', /read-only/, command);
+    });
+
+    it('is told to use the wrapper for a check that must queue', () => {
+      assert.match(decide('npm test'), /op run --profile heavy-test/);
+      assert.equal(decide('npm run lint'), null);
+    });
   });
 
   describe('package scripts', () => {
@@ -173,7 +272,7 @@ describe('operation guard', () => {
       for (let script of ['test:gate', 'test:leased', 'start', 'loop']) assert.equal(verdict(`npm run ${script}`).heavy, false, script);
       assert.equal(classifyCommand(`cd ${dir}/scripts && npm run verify`).profile, 'heavy-test', 'the nearest package.json');
       assert.equal(classifyCommand(`npm --prefix ${dir} run test:unit`).workers, 4);
-      assert.equal(commandWorkers(['npm', 'test'], { cwd: dir }), 6);
+      assert.equal(commandWorkers(['npm', 'test'], { cwd: dir }).workers, 6);
     });
 
     it('are found from the working directory the hook reports', () => {
@@ -187,13 +286,23 @@ describe('operation guard', () => {
 
   it('gives a runner without a hook the same rule as patterns, only when required', () => {
     let operations = readOperationGuard({ AGENT_POOL_OPERATION_GUARD: 'require' });
-    let { bash: rules } = openCodePermissionsForRun({ stage: 'execute', runGuard: { operations } });
+    let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'op-rules-'));
+    fs.writeFileSync(path.join(dir, 'gate.js'), "import('../src/operations/cli.js');");
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+      scripts: {
+        'test:gate': 'node gate.js',
+        'test:unit': 'node --test',
+      },
+    }));
+    let { bash: rules } = openCodePermissionsForRun({ stage: 'execute', runGuard: { operations }, cwd: dir });
+    fs.rmSync(dir, { recursive: true, force: true });
     assert.equal(rules['npm test*'], 'deny');
     assert.equal(openCodePermissionsForRun({ stage: 'execute' }).bash['npm test*'], undefined);
     let matches = (pattern, command) => new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*')}$`).test(command);
-    let denied = command => heavyCommandPatterns().some(pattern => matches(pattern, command));
-    for (let command of ['npm test', 'npm run test:unit', 'node --import ./a.js --test test/a.test.js', 'npx vitest run']) assert.ok(denied(command), command);
-    for (let command of [`${operations.wrapper} --profile heavy-test -- node --test a.test.js`, 'agent-pool op run -- npm test', 'npm run lint']) assert.ok(!denied(command), command);
+    let decision = command => Object.entries(rules).findLast(([pattern]) => matches(pattern, command))[1];
+    for (let command of ['npm test', 'npm run test:unit', 'npm run test:gates', 'node --import ./a.js --test test/a.test.js', 'npx vitest run', 'git push']) assert.equal(decision(command), 'deny', command);
+    for (let command of ['npm run test:gate', 'npm run test:gate fast test/a.test.js', `${operations.wrapper} --profile heavy-test -- node --test a.test.js`, 'agent-pool op run -- npm test', 'npm run lint']) assert.equal(decision(command), 'allow', command);
+    assert.equal(heavyCommandRules()['npm run test:gate'], undefined);
   });
 
   it('is off by default: the guard has no operations and allows an unwrapped heavy command', () => {

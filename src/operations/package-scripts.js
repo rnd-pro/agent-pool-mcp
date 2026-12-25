@@ -16,7 +16,7 @@ const INSTALLS = new Set(['ci', 'clean-install', 'install', 'i', 'add', 'install
 const TOOL_WORDS = new Set(['exec', 'x', 'dlx']);
 const RUN_WORDS = new Set(['run', 'run-script']);
 const TEST_WORDS = new Set(['test', 't', 'tst']);
-const OPERATION_CLI = /operations\/cli\.js/;
+export const OPERATION_CLI = /operations\/cli\.js/;
 const MAX_FILE_BYTES = 1024 * 1024;
 
 /**
@@ -108,32 +108,50 @@ function readText(file) {
 }
 
 /**
+ * @param {string|null} cwd
+ * @returns {{folder: string, scripts: Record<string, unknown>}|null} of the nearest package.json
+ */
+function nearestPackage(cwd) {
+  for (let folder = cwd; folder; folder = path.dirname(folder)) {
+    let text = readText(path.join(folder, 'package.json'));
+    if (text !== null) {
+      try {
+        return {
+          folder,
+          scripts: JSON.parse(text).scripts ?? {},
+        };
+      } catch {
+        return null;
+      }
+    }
+    if (folder === path.dirname(folder)) break;
+  }
+  return null;
+}
+
+/**
+ * @param {string|null} cwd
+ * @returns {string[]} the script names of the nearest package.json
+ */
+export function packageScriptNames(cwd) {
+  return Object.keys(nearestPackage(cwd)?.scripts ?? {});
+}
+
+/**
  * The shell text a package script runs, with its `pre` and `post` scripts, from the nearest package.json.
  *
  * @param {PackageCall} call
  * @returns {{text: string, cwd: string}|null} null when the script is not found
  */
 export function packageScript({ script, args = [], cwd }) {
-  for (let folder = cwd; folder; folder = path.dirname(folder)) {
-    let text = readText(path.join(folder, 'package.json'));
-    if (text !== null) {
-      let scripts;
-      try {
-        scripts = JSON.parse(text).scripts ?? {};
-      } catch {
-        return null;
-      }
-      if (typeof scripts[script] !== 'string') return null;
-      let quoted = args.map(arg => ` '${arg.replaceAll('\'', '\'\\\'\'')}'`).join('');
-      return {
-        text: [scripts[`pre${script}`], `${scripts[script]}${quoted}`, scripts[`post${script}`]]
-          .filter(part => typeof part === 'string').join('\n'),
-        cwd: folder,
-      };
-    }
-    if (folder === path.dirname(folder)) break;
-  }
-  return null;
+  let { folder, scripts } = nearestPackage(cwd) ?? {};
+  if (typeof scripts?.[script] !== 'string') return null;
+  let quoted = args.map(arg => ` '${arg.replaceAll('\'', '\'\\\'\'')}'`).join('');
+  return {
+    text: [scripts[`pre${script}`], `${scripts[script]}${quoted}`, scripts[`post${script}`]]
+      .filter(part => typeof part === 'string').join('\n'),
+    cwd: folder,
+  };
 }
 
 /**

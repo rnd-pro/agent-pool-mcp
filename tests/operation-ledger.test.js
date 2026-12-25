@@ -105,6 +105,89 @@ describe('operation leases in the slot ledger', () => {
     assert.equal(repeat.duplicate.finished.exitCode, 0);
   });
 
+  describe('inside the process tree of another operation', () => {
+    let ops;
+    let outer;
+    // The wrapper 600 runs the tree of 601, in which 602 asks for a lease.
+    let outerLease = async (profile) => {
+      ({ lease: outer } = await ops.request(request(ctx.policy, ctx.spawnProcess(600), profile, { key: 'outer' })));
+      return outer;
+    };
+    let startTree = async () => {
+      let identity = ctx.spawnProcess(601);
+      ctx.processes.get(601).ppid = 600;
+      await ops.markRunning(outer.leaseId, {
+        rootPid: 601,
+        pgid: 601,
+        startedAt: identity.startedAt,
+        name: 'node',
+        identity,
+      });
+    };
+    let ask = (profile, extra = {}) => ops.request({
+      ...request(ctx.policy, ctx.spawnProcess(602), profile, extra),
+      insideParent: true,
+      ...extra,
+    });
+    beforeEach(() => {
+      ops = ctx.make();
+      let spawnProcess = ctx.spawnProcess;
+      ctx.spawnProcess = (pid, ...rest) => {
+        let identity = spawnProcess(pid, ...rest);
+        if (pid === 602) ctx.processes.get(pid).ppid = 601;
+        return identity;
+      };
+    });
+
+    it('uses the lease of its parent, and gives nothing back twice', async () => {
+      await outerLease('browser');
+      await startTree();
+      let { lease } = await ask('browser');
+      assert.deepEqual([lease.state, lease.within, lease.vector.cpu, lease.vector.exclusive], ['granted', outer.leaseId, 0, []]);
+      let entry = await ops.release(lease.leaseId, { exitReason: 'success', exitCode: 0 });
+      assert.equal(entry.within, outer.leaseId);
+      let other = await ops.request(request(ctx.policy, ctx.spawnProcess(700), 'browser'));
+      assert.equal(other.lease.wait.reason, 'exclusive_held', 'the parent still holds the browser');
+    });
+
+    it('waits a moment for a parent whose tree is not recorded yet', async () => {
+      await outerLease('browser');
+      ctx.spawnProcess(601);
+      ctx.processes.get(601).ppid = 600;
+      assert.equal((await ask('browser')).starting, true);
+      await startTree();
+      assert.equal((await ask('browser')).lease.within, outer.leaseId);
+    });
+
+    it('is refused at once when the parent reserved too little or has the same key', async () => {
+      await outerLease('light-test');
+      await startTree();
+      await assert.rejects(ask('heavy-test'), { code: 'nested_lease', message: /4 cores needed, 1 reserved/ });
+      await assert.rejects(ask('browser', { nested: true, key: 'outer' }), /same key/);
+      let beside = await ask('heavy-test', { nested: true });
+      assert.deepEqual([beside.lease.state, beside.lease.within, beside.lease.vector.cpu], ['granted', undefined, 4]);
+      assert.equal(Object.keys(ops.read().operations).length, 2);
+    });
+
+    it('is refused more capacity than the host has beside the parent', async () => {
+      await outerLease('browser');
+      await startTree();
+      let vector = { ...outer.vector, cpu: 9 };
+      await assert.rejects(ask('browser', { nested: true, vector }), { code: 'nested_lease' });
+    });
+
+    it('is a parent only by the ledger: another process queues like everyone', async () => {
+      await outerLease('browser');
+      await startTree();
+      let stranger = ctx.spawnProcess(700);
+      let { lease } = await ops.request({
+        ...request(ctx.policy, stranger, 'browser'),
+        insideParent: true,
+      });
+      assert.deepEqual([lease.state, lease.within], ['waiting', undefined]);
+    });
+  });
+
   it('A4: a SIGKILLed holder releases its lease at the next sweep and the waiter behind it is granted once', async () => {
     let ops = ctx.make();
     let holderA = ctx.spawnProcess(600);

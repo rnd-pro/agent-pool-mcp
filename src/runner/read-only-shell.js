@@ -69,6 +69,12 @@ const READ_ONLY_GIT = new Set([
 const CHECK_SCRIPT = /^(test|lint|check|types|typecheck|audit|verify)([:._-][\w:.-]*)?$/;
 // Options a check script may take after `--`: the test filters and limits of the Node test runner.
 const CHECK_FORWARDED_OPTION = /^--(grep|test-name-pattern|test-skip-pattern|test-only|test-concurrency|test-timeout)(=|$)/;
+// Options of the operation wrapper that a read-only run may set, with their values.
+const WRAPPER_OPTIONS = {
+  '--profile': /^[a-z][a-z0-9-]*$/,
+  '--label': /^[\w.,:/@+#][\w .,:/@+#-]*$/,
+  '--timeout': /^\d+$/,
+};
 const READ_ONLY_TEXT_COMMANDS = new Set([
   'basename',
   'cmp',
@@ -328,6 +334,31 @@ export function isReadOnlyCommand(command) {
 export function isReadOnlyCheckCommand(command) {
   let parts = commandParts(command);
   return Boolean(parts) && parts.every(({ words }) => readOnlyPart(words) || checkPart(words));
+}
+
+/**
+ * Whether the command is one check (checkPart) that the operation wrapper runs, so a read-only run whose tests must queue
+ * keeps the checks it may run and gets no others. The words before the command must be the wrapper's own, then only
+ * options that name or limit the operation; the command is judged as if it stood alone.
+ *
+ * @param {string} command
+ * @param {string} wrapper the wrapper command the run is told to use
+ * @returns {boolean}
+ */
+export function isWrappedCheckCommand(command, wrapper) {
+  let parts = commandParts(String(command ?? '').trim());
+  let prefix = shellParts(wrapper)?.[0]?.words;
+  if (parts?.length !== 1 || !prefix?.length) return false;
+  let { words } = parts[0];
+  if (prefix.some((word, index) => words[index] !== word)) return false;
+  let index = prefix.length;
+  while (words[index] !== '--') {
+    let [option, inline] = (words[index] ?? '').split(/=(.*)/s);
+    let value = inline ?? words[index + 1];
+    if (!Object.hasOwn(WRAPPER_OPTIONS, option) || !WRAPPER_OPTIONS[option].test(value ?? '')) return false;
+    index += inline === undefined ? 2 : 1;
+  }
+  return checkPart(words.slice(index + 1));
 }
 
 /**

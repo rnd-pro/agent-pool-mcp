@@ -23,6 +23,7 @@ import path from 'node:path';
 import { continueCapacityWait, endCapacityWait, guardRecord, signalReadings } from '../runner/capacity-wait.js';
 import { getSlotLedger } from '../runner/slot-ledger.js';
 import { hostSignalReader } from './host-signals.js';
+import { leaseWithin, nestedDecision, parentLease } from './nested-lease.js';
 import { planGrants } from './lease-scheduler.js';
 import { readHostResourcesPolicy } from './profiles.js';
 import { processExists, readProcessTable } from './process-identity.js';
@@ -200,12 +201,15 @@ export class OperationLedger {
    * @param {string|null} [request.command] program basename
    * @param {number} [request.priority]
    * @param {boolean} [request.nested]
+   * @param {boolean} [request.insideParent] use the lease of the operation whose process tree the holder runs in
+   *   (nested-lease.js); an operation that would wait for that one is refused with code `nested_lease`
    * @param {number[]} [request.ports]
    * @param {string|null} [request.share] share key of a service other tasks attach to
    * @param {'task'|'manual'} [request.lifetime]
    * @param {number|null} [request.idleTimeoutMs]
    * @param {import('../isolation/isolation-modes.js').IsolationDecision|null} [request.isolation] required and effective mode
-   * @returns {Promise<{lease: object|null, duplicate: object|null, adopted: boolean}>}
+   * @returns {Promise<{lease: object|null, duplicate: object|null, adopted: boolean, starting?: boolean}>} `starting`:
+   *   the parent's tree is not recorded yet; ask again
    */
   async request(request) {
     let hash = keyHash(request.key);
@@ -222,7 +226,8 @@ export class OperationLedger {
         };
       }
     }
-    let { value } = await this.transact((operations, { now }) => {
+    let signals = this.signals();
+    let { value } = await this.transact((operations, { now, policy, table }) => {
       let shared = request.share ? Object.values(operations).find(lease => lease.share === request.share) : null;
       if (shared) {
         return {
@@ -235,6 +240,11 @@ export class OperationLedger {
         };
       }
       let existing = Object.values(operations).find(lease => lease.keyHash === hash);
+      let { parent, starting } = request.insideParent
+        ? parentLease(operations, request.holder, { table, host: this.host }) : { parent: null, starting: false };
+      if (starting) return { starting };
+      let inside = parent ? nestedDecision(parent, request, existing, { signals, policy, now }) : null;
+      if (inside?.refusal) return { refusal: inside.refusal };
       if (existing && !(existing.state === 'waiting' && existing.holderLost)) {
         if (!isSameHolder(existing.holder, request.holder)) {
           existing.duplicates = (existing.duplicates ?? 0) + 1;
@@ -257,6 +267,7 @@ export class OperationLedger {
         existing.holderLost = null;
         existing.heartbeatAt = now;
         existing.updatedAt = now;
+        if (inside?.reuse) Object.assign(existing, leaseWithin(parent, now));
         return {
           leaseId: existing.leaseId,
           duplicate: null,
@@ -297,6 +308,7 @@ export class OperationLedger {
         waitReasons: [],
         cancelRequestedAt: null,
         isolation: request.isolation ?? null,
+        ...(inside?.reuse ? leaseWithin(parent, now) : {}),
       };
       return {
         leaseId,
@@ -304,7 +316,8 @@ export class OperationLedger {
         adopted: false,
       };
     });
-    if (value.duplicate) return value;
+    if (value.refusal) throw Object.assign(new Error(value.refusal), { code: 'nested_lease' });
+    if (value.duplicate || value.starting) return value;
     return {
       lease: await this.get(value.leaseId),
       duplicate: null,
