@@ -95,7 +95,7 @@ function toolTarget(tool, input, argument, cwd) {
  * @param {string} target
  * @returns {string}
  */
-function realPath(target) {
+export function realPath(target) {
   try {
     return fs.realpathSync.native(target);
   } catch {

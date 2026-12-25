@@ -51,6 +51,9 @@
  * Tool record (tool-record.js): a call of a hub tool that the task's record refuses is refused with the layer that
  * decided. Handed-over folders (read-dirs.js): no link out of them and no write into them.
  *
+ * Shared copy (shared-copy-guard.js): a run in a checkout that several cards use edits only the paths its card holds, and
+ * its shell runs no Git command that changes files, index or branches, and no installation.
+ *
  * Suspension: a run with a control file stops at its next safe checkpoint once Agent Pool writes the file
  * (`suspend_task`, an owner pause): the hook refuses the next tool call before it starts and ends the turn
  * (`continue: false`), so no tool is cut off and Claude Code keeps the session for a resume.
@@ -101,6 +104,7 @@ import { broadSearchRefusal, searchToolStarts } from './broad-search-guard.js';
 import { processStopRefusal, readProtectedProcesses } from './process-guard.js';
 import { takeWakes } from './run-wakes.js';
 import { FOLDER_TOOLS, handedFolderRefusal, READ_DIRS_PROVIDER, readDirRules } from './read-dirs.js';
+import { SHARED_COPY_EDIT_TOOLS, sharedCopyRefusal } from './shared-copy-guard.js';
 import { recordRefusal } from './tool-record.js';
 import { instructionExcludes } from './instruction-files.js';
 
@@ -178,6 +182,7 @@ export const SUSPEND_REACHED_SUFFIX = '.reached';
  * @property {string|null} [workItemId] the workflow card the run works on; the role choice may only target it
  * @property {string|null} [commitDecisionCardId] the card whose commit decision the orchestrator may make
  * @property {{provider: string, record: import('./tool-record.js').ToolRecord}} [tools] the tool record that binds the run
+ * @property {import('./shared-copy-guard.js').SharedCopyScope} [sharedCopy] the checkout the run shares with other cards
  * @property {string[]} [handedFolders] folders handed over to the card, for reading only
  */
 
@@ -242,6 +247,9 @@ export function claudeRunGuard({
     } : {}),
     ...(handedFolders.length ? {
       handedFolders,
+    } : {}),
+    ...(scope?.sharedCopy ? {
+      sharedCopy: scope.sharedCopy,
     } : {}),
     launcherPid: process.pid,
     ...(effort ? { effort } : {}),
@@ -339,6 +347,7 @@ export function hookMatchers(guard, controlFile = null) {
     ...SEARCH_TOOLS,
     ...(guard.orchestrateOnly || guard.readOnly ? WRITE_TOOLS : []),
     ...(guard.handedFolders ? FOLDER_TOOLS : []),
+    ...(guard.sharedCopy ? SHARED_COPY_EDIT_TOOLS : []),
     ...(everyMcpTool ? [MCP_TOOL_MATCHER] : []),
     ...(guard.workItemId && !everyMcpTool ? [PORTAL_BOARD_MATCHER] : []),
   ])];
@@ -504,6 +513,8 @@ function decidePolicy(event, guard, { admit, readProtected, shellCwd }) {
   if (accessRefusal) return accessRefusal;
   let folderRefusal = handedFolderRefusal(tool, event?.tool_input, guard.handedFolders, event?.cwd);
   if (folderRefusal) return `${RUN_GUARD_MARK} ${folderRefusal}`;
+  let sharedRefusal = sharedCopyRefusal(tool, event?.tool_input, guard, event?.cwd);
+  if (sharedRefusal) return `${RUN_GUARD_MARK} ${sharedRefusal}`;
   if (SHELL_TOOLS.includes(tool)) {
     let refusal = processStopRefusal(event?.tool_input?.command, readProtected);
     if (refusal) return `${RUN_GUARD_MARK} ${refusal}`;

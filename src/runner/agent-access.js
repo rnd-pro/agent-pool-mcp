@@ -19,6 +19,7 @@ import path from 'node:path';
 import { capabilityGrantOf } from '../capabilities/grant.js';
 import { readPortalConfig } from '../runtime/paths.js';
 import { consultationLayerOf } from './consultation-modes.js';
+import { sharedCopyScopeOf } from './shared-copy-guard.js';
 import { toolRecordOf } from './tool-record.js';
 
 /**
@@ -172,6 +173,7 @@ export function accessEnv(access, runDir) {
  * @property {string[]} [releasedFiles] the `taskFiles` whose link has a trusted source; none in a scope without the field
  * @property {ToolRecord|null} [tools] the tools of the run (tool-record.js); it binds a working role
  * @property {ReadFolder[]} [folders] local folders the run may read besides its working directory
+ * @property {import('./shared-copy-guard.js').SharedCopyScope|null} [sharedCopy] the checkout the run shares with other cards
  * @property {boolean} revisionGuard
  * @property {string} fingerprint
  * @property {string|null} [parentFingerprint] the initiator's scope of a consultation
@@ -234,6 +236,7 @@ export function taskScopeOf(value) {
     releasedFiles: stringList(scope.releasedFiles),
     tools: toolRecordOf(scope.tools),
     folders: readFolders(scope.folders),
+    sharedCopy: sharedCopyScopeOf(scope.sharedCopy),
     revisionGuard: scope.revisionGuard !== false,
     fingerprint: scope.fingerprint,
     parentFingerprint: typeof scope.parentFingerprint === 'string' ? scope.parentFingerprint : null,
