@@ -13,7 +13,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isInside, realPath } from './read-dirs.js';
-import { installsPackages, sharedCopyGitWrite } from './shared-copy-commands.js';
+import { isReadOnlyCommand } from './read-only-shell.js';
+import { installsPackages, runsLintStaged, sharedCopyGitWrite } from './shared-copy-commands.js';
 
 /** Runners whose hook sees every edit and shell call before it starts. */
 export const SHARED_COPY_PROVIDERS = Object.freeze([
@@ -124,10 +125,15 @@ export function sharedCopyRefusal(tool, input, guard, cwd) {
   let scope = guard.sharedCopy;
   if (!scope) return null;
   if (typeof input?.command === 'string' && tool !== PATCH_TOOL) {
+    // A search can name any command as its text.
+    if (isReadOnlyCommand(input.command)) return null;
     let write = sharedCopyGitWrite(input.command);
     if (write) {
       return `git ${write} is refused: several cards work in this copy, and it could change or lose their files. `
         + 'Undo your own edit by editing the file; the Portal stages and commits.';
+    }
+    if (runsLintStaged(input.command)) {
+      return 'lint-staged is refused in the shared copy: it stashes and resets the files of every card. Run the linter on your own files.';
     }
     if (installsPackages(input.command, cwd)) {
       return 'an installation is refused in the shared copy: it changes the packages of every card. Report which dependency is needed and why.';

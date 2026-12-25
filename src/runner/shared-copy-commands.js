@@ -1,6 +1,6 @@
 /**
  * Which shell commands a run in a shared copy may not give: a Git command that may change files, the index, branches or
- * settings for every card, and the installation of packages.
+ * settings for every card, lint-staged, and the installation of packages.
  *
  * A line is judged twice. Where the shell reads `git` as a command, only the commands known to read pass, so an alias or
  * a new command is refused. In the rest of the text, for example the argument of `sh -c`, only the names of writing
@@ -85,6 +85,21 @@ export function sharedCopyGitWrite(command) {
   let write = commandsOf(command).filter(([name]) => name === 'git').map(([, ...words]) => gitCallOf(words)).find(call => !isGitRead(call))
     ?? gitCalls(command).find(namesGitWrite);
   return write ? [write.subcommand, write.args[0]].filter(Boolean).join(' ') : null;
+}
+
+const PACKAGE_RUNNERS = new Set(['bun', 'bunx', 'dlx', 'exec', 'node', 'npx', 'pnpm', 'pnpx', 'run', 'x', 'yarn']);
+
+/**
+ * @param {string} command
+ * @returns {boolean} whether the line starts lint-staged, by itself or through a package runner
+ */
+export function runsLintStaged(command) {
+  return command.split(/[;&|()<>`\n]+/).some(part => {
+    let words = part.split(/[\s'"]+/).filter(Boolean);
+    let at = words.findIndex(word => /^(?:\S*\/)?lint-staged(?:\.m?js)?(?:@\S*)?$/.test(word));
+    let before = words.slice(0, Math.max(at, 0));
+    return at !== -1 && (before.every(word => PREFIXES.has(word) || /^\w+=/.test(word)) || before.some(word => PACKAGE_RUNNERS.has(word.split('/').at(-1))));
+  });
 }
 
 const PACKAGE_WRITES = new Set([

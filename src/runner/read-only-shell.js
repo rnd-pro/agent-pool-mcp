@@ -355,6 +355,8 @@ export function isWrappedCheckCommand(command, wrapper) {
  * @returns {string|null}
  */
 export function gitHistoryWrite(command) {
+  // A search can name any command as its text.
+  if (isReadOnlyCommand(command)) return null;
   let write = gitCalls(command).find(({ subcommand, definesAlias }) => subcommand
     && (GIT_HISTORY_WRITES.has(subcommand) || subcommand.includes('$') || definesAlias));
   return write?.subcommand ?? null;

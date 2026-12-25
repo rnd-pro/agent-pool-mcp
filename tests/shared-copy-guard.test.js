@@ -66,6 +66,9 @@ describe('run guard in a shared copy', () => {
     'git u', '\\git stash', 'git \\\n stash', 'git fetch . main:shared', 'git diff --output=src/b.js', 'env GIT_PAGER=cat git u',
     'sh -c "git stash"', 'sh -c "git -c alias.u=stash u"', 'cd src; time git stage .', 'git branch other',
     'git -C "$(git rev-parse --show-toplevel)" stash', 'echo `git stash`',
+    'npx lint-staged', 'npx --yes lint-staged@15 --allow-empty', 'npm exec -- lint-staged', 'yarn lint-staged', 'node_modules/.bin/lint-staged',
+    'node node_modules/lint-staged/bin/lint-staged.js', 'sh -c "npx lint-staged"', 'npm run lint-staged',
+    'grep -r "git stash" src | sh', 'rg --pre "git stash" x src', 'git log --grep "$(git stash)"',
     'npm cit', 'npm audit fix', 'yarn --frozen-lockfile', 'uv add x', 'uv sync', 'poetry add x', 'pipenv install', 'cargo add x', 'gem install x',
     'bundle', 'composer require x', 'go get x', 'corepack enable',
   ];
@@ -75,6 +78,8 @@ describe('run guard in a shared copy', () => {
   ];
   // The audit has its own, narrower list of commands.
   let allowedToExecute = [
+    'grep -rn "git stash" src', 'rg "npm install" docs | head -5', 'git log -S"git reset --hard"', 'git log -G "npm ci"', 'git log --grep "yarn add x"',
+    'grep lint-staged package.json', 'npx eslint lint-staged.config.js',
     'git --git-dir .git status', 'git --version', 'git ls-tree HEAD', 'echo "the git index is old"', 'npm audit', 'yarn --version', 'go test ./...',
     'git -C "$(git rev-parse --show-toplevel)" status', 'cargo test', 'uv run pytest', 'git fetch origin main',
   ];
