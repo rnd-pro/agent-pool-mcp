@@ -283,12 +283,13 @@ describe('a run without a reservation', () => {
         ...holderOf(process.pid),
         token: 'adopter',
       };
-      let { lease } = await adoptedWait(adopter);
+      let { lease, result } = await adoptedWait(adopter);
       let released = await operations.release(lease.leaseId, { exitReason: 'cancelled_waiting' }, lease.holder);
       assert.equal(released, null);
       assert.equal(operations.read().operations[lease.leaseId].holder.token, 'adopter');
       await operations.cancel(lease.leaseId);
       await operations.release(lease.leaseId, { exitReason: 'cancelled_waiting' }, adopter);
+      await result;
     });
   });
 });
