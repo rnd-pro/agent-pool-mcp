@@ -14,6 +14,7 @@ import { withTeamInstructions } from './team-instructions.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { readModelRouting } from './model-routing.js';
 import { broadSearchPatterns } from './broad-search-guard.js';
+import { heavyCommandRules } from '../operations/command-classes.js';
 import { processStopPatterns } from './process-guard.js';
 
 const GIT_HISTORY_DENY_PATTERNS = Object.freeze({
@@ -35,26 +36,31 @@ const GIT_HISTORY_DENY_PATTERNS = Object.freeze({
   'git update-ref*': 'deny',
 });
 
-/** @returns {Record<string, string>} the shell rules of a guarded run: no git history write, no stop of the Portal, no broad search */
-function shellRules() {
+/**
+ * @param {Record<string, string>} operationRules
+ * @returns {Record<string, string>} the shell rules of a guarded run: no git history write, no stop of the Portal, no broad search
+ */
+function shellRules(operationRules) {
   return {
     ...GIT_HISTORY_DENY_PATTERNS,
+    ...operationRules,
     ...Object.fromEntries([...processStopPatterns(), ...broadSearchPatterns()].map(pattern => [pattern, 'deny'])),
   };
 }
 
 /**
  * Derive process-local OpenCode permission rules for orchestrate-only, read-only audit, or guarded execute runs.
- * @param {{ approvalMode?: string | null, stage?: string | null, runGuard?: { stage?: string | null, orchestrateOnly?: boolean, readOnly?: boolean } | null, runContext?: { stage?: string | null, readOnly?: boolean } | null }} [options]
+ * @param {{ approvalMode?: string | null, stage?: string | null, runGuard?: { stage?: string | null, orchestrateOnly?: boolean, readOnly?: boolean, operations?: object | null } | null, runContext?: { stage?: string | null, readOnly?: boolean } | null, cwd?: string | null }} [options]
  * @returns {Record<string, unknown> | null}
  */
-export function openCodePermissionsForRun({ approvalMode = null, stage = null, runGuard = null, runContext = null } = {}) {
+export function openCodePermissionsForRun({ approvalMode = null, stage = null, runGuard = null, runContext = null, cwd = null } = {}) {
   let routing = readModelRouting();
   let effectiveStage = stage ?? runGuard?.stage ?? runContext?.stage ?? null;
   let orchestrateOnly = approvalMode === 'plan' || Boolean(
     runGuard?.orchestrateOnly
     || (effectiveStage && routing.orchestrateOnlyStages?.includes(effectiveStage)),
   );
+  let operationRules = runGuard?.operations ? heavyCommandRules(cwd) : {};
   let readOnly = Boolean(
     runGuard?.readOnly
     || runContext?.readOnly
@@ -73,12 +79,12 @@ export function openCodePermissionsForRun({ approvalMode = null, stage = null, r
       edit: 'deny',
       write: 'deny',
       patch: 'deny',
-      bash: shellRules(),
+      bash: shellRules(operationRules),
     };
   }
   if (effectiveStage === 'execute') {
     return {
-      bash: shellRules(),
+      bash: shellRules(operationRules),
     };
   }
   return null;
@@ -218,7 +224,7 @@ function runOpencodeAttempt({
     }
     let envOverrides = {};
     let hubTmpDir = null;
-    let permission = openCodePermissionsForRun({ approvalMode, stage, runGuard, runContext });
+    let permission = openCodePermissionsForRun({ approvalMode, stage, runGuard, runContext, cwd: effectiveCwd });
     if (portalUrl || modelPool || permission) {
       let hub = createOpenCodeEnv(portalUrl, taskSecret, {
         model,

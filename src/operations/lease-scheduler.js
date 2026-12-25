@@ -7,8 +7,10 @@
  * - CPU cores: CPU count x cpuLoadTarget minus the reserve; measured load that granted leases do not
  *   explain (load minus the cores of leases past their ramp window) is external work and is subtracted;
  * - memory: total minus the reserve, by reservation accounting, and never more than measured available
- *   memory minus the reserve and minus leases still ramping up; above the swap or pressure threshold no
- *   lease that needs memory starts;
+ *   memory minus the reserve and minus leases still ramping up; above the pressure threshold, or the
+ *   swap threshold while the system reports pressure (host-capacity.js), no
+ *   lease that needs memory starts, except that high swap alone lets a light one start in its lane when the available
+ *   memory covers it;
  * - GPU: one share; a measured utilization at gpuBusyPct holds GPU leases;
  * - disk: measured free space minus the reserve and the expected writes of active leases;
  * - exclusive keys (the shared browser): one holder at a time.
@@ -26,11 +28,10 @@
  *
  * @module agent-pool/operations/lease-scheduler
  */
-import { isKnown } from './host-signals.js';
+import { ACTIVE_STATES, DIMENSIONS, activeSince, computeCapacity, sumVectors } from './host-capacity.js';
 import { hostBudgetMode } from './profiles.js';
 
-/** Lease states that hold resources. */
-export const ACTIVE_STATES = Object.freeze(['granted', 'running', 'cleanup', 'orphaned']);
+export { ACTIVE_STATES, computeCapacity, memoryConstraint } from './host-capacity.js';
 
 /** Wait reasons of an operation lease. */
 export const OPERATION_WAIT_REASONS = Object.freeze([
@@ -42,13 +43,6 @@ export const OPERATION_WAIT_REASONS = Object.freeze([
   'queued',
   'metric_unknown',
 ]);
-
-const DIMENSIONS = [
-  'cpu',
-  'ramMb',
-  'gpu',
-  'diskMb',
-];
 
 const DIMENSION_REASONS = {
   cpu: 'host_cpu',
@@ -72,9 +66,6 @@ const NEED_METRICS = {
   diskMb: 'disk_mb_needed',
 };
 
-/** macOS pressure level of a warning: the system compresses or swaps, but may still have available pages. */
-const PRESSURE_WARNING_LEVEL = 2;
-
 /** Load per CPU from which the light lane holds too (the host is constrained). */
 const CONSTRAINED_LOAD_RATIO = 1.5;
 
@@ -93,161 +84,6 @@ const CONSTRAINED_LOAD_RATIO = 1.5;
  * @property {Array<{leaseId: string, taskId: string|null, project: string|null, since: number|null}>} blockedBy
  * @property {number} position 1-based place in the admission order
  */
-
-/**
- * What constrains memory beyond the available-pages figure (pressure level or used swap), or null.
- * The pressure threshold applies to the macOS level signal only. Below it the available-pages figure decides;
- * without that figure the warning level constrains too.
- *
- * @param {HostSignals} signals
- * @param {{pressureHighLevel: number, swapHighRatio: number}} policy
- * @returns {{detail: string, limit: import('../runner/capacity-wait.js').CapacityLimit}|null}
- */
-export function memoryConstraint(signals, policy) {
-  let pressure = signals.memory.pressureLevel;
-  let threshold = isKnown(signals.memory.availableMb)
-    ? policy.pressureHighLevel
-    : Math.min(policy.pressureHighLevel, PRESSURE_WARNING_LEVEL);
-  if (isKnown(pressure) && pressure.unit === 'level' && pressure.value >= threshold) {
-    return {
-      detail: `memory pressure level ${pressure.value}`,
-      limit: {
-        metric: 'pressure_level',
-        actual: pressure.value,
-        limit: threshold,
-      },
-    };
-  }
-  let swap = signals.swap.usedRatio;
-  if (isKnown(swap) && swap.value >= policy.swapHighRatio) {
-    return {
-      detail: `swap ${Math.round(swap.value * 100)}% used`,
-      limit: {
-        metric: 'swap_pct',
-        actual: swap.value * 100,
-        limit: policy.swapHighRatio * 100,
-      },
-    };
-  }
-  return null;
-}
-
-function sumVectors(leases, filter = () => true) {
-  let total = {
-    cpu: 0,
-    ramMb: 0,
-    gpu: 0,
-    diskMb: 0,
-  };
-  for (let lease of leases) {
-    if (!filter(lease)) continue;
-    for (let dim of DIMENSIONS) total[dim] += Number(lease.vector?.[dim]) || 0;
-  }
-  return total;
-}
-
-/**
- * @param {object} lease
- * @returns {number}
- */
-function activeSince(lease) {
-  return lease.startedAt ?? lease.grantedAt ?? lease.requestedAt;
-}
-
-/**
- * Free capacity of the main budget and the light lane, with what is unknown.
- *
- * @param {HostSignals} signals
- * @param {HostResourcesPolicy} policy
- * @param {object[]} leases every lease (any state)
- * @param {number} now
- */
-export function computeCapacity(signals, policy, leases, now) {
-  let active = leases.filter(lease => ACTIVE_STATES.includes(lease.state));
-  let main = sumVectors(active, lease => lease.lane !== 'light');
-  let lane = sumVectors(active, lease => lease.lane === 'light');
-  let ramping = sumVectors(active, lease => now - activeSince(lease) < policy.rampMs);
-  let ramped = sumVectors(active, lease => now - activeSince(lease) >= policy.rampMs);
-  let unknown = new Set();
-
-  let cpuBudget = Math.max(0, signals.cpu.count * policy.cpuLoadTarget - policy.reserve.cpu);
-  let mainCpuBudget = Math.max(1, cpuBudget - policy.lightLane.cpu);
-  let externalCpu = 0;
-  if (isKnown(signals.cpu.load1m)) externalCpu = Math.max(0, signals.cpu.load1m.value - ramped.cpu);
-  else unknown.add('cpu');
-  let loadRatio = isKnown(signals.cpu.loadRatio1m) ? signals.cpu.loadRatio1m.value : null;
-
-  let ramBudget = isKnown(signals.memory.totalMb) ? Math.max(0, signals.memory.totalMb.value - policy.reserve.ramMb) : Infinity;
-  let mainRamBudget = Math.max(1, ramBudget - policy.lightLane.ramMb);
-  let measuredRam = Infinity;
-  if (isKnown(signals.memory.availableMb)) measuredRam = signals.memory.availableMb.value - policy.reserve.ramMb - ramping.ramMb;
-  else unknown.add('ramMb');
-
-  let memoryConstrained = memoryConstraint(signals, policy);
-
-  let gpuBusy = null;
-  if (isKnown(signals.gpu.utilizationPct)) {
-    if (signals.gpu.utilizationPct.value >= policy.gpuBusyPct) {
-      gpuBusy = {
-        detail: `GPU ${signals.gpu.utilizationPct.value}% busy`,
-        limit: {
-          metric: 'gpu_pct',
-          actual: signals.gpu.utilizationPct.value,
-          limit: policy.gpuBusyPct,
-        },
-      };
-    }
-  } else unknown.add('gpu');
-
-  let diskBudget = Infinity;
-  if (isKnown(signals.disk.freeMb)) diskBudget = Math.max(0, signals.disk.freeMb.value - policy.reserve.diskMb);
-  else unknown.add('diskMb');
-
-  let share = policy.budgetPercent / 100;
-  let budget = {
-    cpu: mainCpuBudget * share,
-    ramMb: share ? mainRamBudget * share : 0,
-    gpu: share,
-    diskMb: share ? diskBudget * share : 0,
-  };
-  let headroom = {
-    cpu: mainCpuBudget - externalCpu,
-    ramMb: measuredRam,
-    diskMb: diskBudget - main.diskMb - lane.diskMb,
-  };
-  let free = {
-    cpu: Math.min(budget.cpu, headroom.cpu) - main.cpu,
-    ramMb: Math.min(budget.ramMb - main.ramMb, measuredRam),
-    gpu: gpuBusy ? 0 : budget.gpu - main.gpu - lane.gpu,
-    diskMb: budget.diskMb - main.diskMb - lane.diskMb,
-  };
-  let laneFree = {
-    cpu: policy.lightLane.cpu * share - lane.cpu,
-    ramMb: Math.min(policy.lightLane.ramMb * share - lane.ramMb, measuredRam),
-    gpu: 0,
-    diskMb: free.diskMb,
-  };
-  let held = new Map();
-  for (let lease of active) {
-    for (let key of lease.vector?.exclusive ?? []) held.set(key, lease);
-  }
-  return {
-    budget,
-    headroom,
-    mainCpuBudget,
-    mainRamBudget,
-    free,
-    laneFree,
-    used: main,
-    laneUsed: lane,
-    externalCpu,
-    loadRatio,
-    memoryConstrained,
-    gpuBusy,
-    unknown,
-    held,
-  };
-}
 
 /**
  * Each project's dominant share of the main CPU or memory budget.
@@ -330,23 +166,35 @@ function needOf(lease, capacity, headroom) {
 }
 
 /**
- * The need of a waiter past the aging limit while no main-lane lease runs and the load is below the CPU count:
- * external load alone cannot keep it waiting, so it takes the free cores it finds. Memory, disk, GPU and
- * exclusive keys still have to fit.
+ * The need of a waiter past the aging limit while the load is below the CPU count and the main lane is empty, or holds
+ * only services that ran longer than that limit with less than half of its cores: they do not end by themselves, so
+ * neither they nor external load can keep it waiting for good, and it takes the free cores it finds. Work that ends
+ * keeps the budget strict. Memory, disk, GPU and exclusive keys still have to fit.
  * @param {ReturnType<typeof needOf>} need
  * @param {{cpu: number}} free
  * @param {ReturnType<typeof computeCapacity>} capacity
  * @param {object[]} activeLeases
- * @param {boolean} starving
+ * @param {{waitedMs: number, now: number, agingMs: number}} time
  * @returns {ReturnType<typeof needOf>}
  */
-function relaxCpuNeed(need, free, capacity, activeLeases, starving) {
-  let alone = !activeLeases.some(lease => lease.lane !== 'light');
-  if (!starving || !alone || capacity.loadRatio === null || capacity.loadRatio >= 1) return need;
+function relaxCpuNeed(need, free, capacity, activeLeases, { waitedMs, now, agingMs }) {
+  let main = activeLeases.filter(lease => lease.lane !== 'light' && lease.vector?.cpu > 0);
+  let lasting = main.every(lease => isService(lease, activeLeases) && now - activeSince(lease) >= agingMs)
+    && sumVectors(main).cpu < capacity.budget.cpu / 2;
+  if (waitedMs < agingMs || (main.length && !lasting) || capacity.loadRatio === null || capacity.loadRatio >= 1) return need;
   return {
     ...need,
     cpu: Math.min(need.cpu, Math.max(0, free.cpu)),
   };
+}
+
+/**
+ * @param {object} lease
+ * @param {object[]} activeLeases
+ * @returns {boolean} a dev server whose reservation no other operation uses
+ */
+function isService(lease, activeLeases) {
+  return lease.profile === 'dev-server' && !activeLeases.some(other => other.within === lease.leaseId);
 }
 
 function blockerOf(lease) {
@@ -429,6 +277,20 @@ function misfit(lease, need, free, capacity, activeLeases) {
   return null;
 }
 
+/**
+ * The wait of a light request that high swap keeps out of the main lane: what the light lane misses, and the swap.
+ * @param {Omit<WaitState, 'position'>} swap
+ * @param {Omit<WaitState, 'position'>|null} lane null when only the CPU load closes the lane
+ * @returns {Omit<WaitState, 'position'>}
+ */
+function lightWait(swap, lane) {
+  let missing = lane?.detail ?? 'the CPU load is too high';
+  return {
+    ...(lane ?? swap),
+    detail: `light lane: ${missing}${lane?.dimension === 'memory' ? ' after the reserve' : ''} (${swap.detail})`,
+  };
+}
+
 function formatAmount(dim, value) {
   if (!Number.isFinite(value)) return 'unbounded';
   if (dim === 'cpu') return `${Math.round(value * 10) / 10} cores`;
@@ -478,6 +340,12 @@ export function planGrants(leases, signals, policy, now) {
   let headNeed = null;
   let headStarving = false;
   let laneOpen = !(capacity.loadRatio !== null && capacity.loadRatio >= CONSTRAINED_LOAD_RATIO);
+  // Used swap says little about the memory left, so a light request goes by the memory available now.
+  let laneCapacity = capacity.memoryConstrained?.limit.metric === 'swap_pct' && !capacity.unknown.has('ramMb')
+    ? {
+      ...capacity,
+      memoryConstrained: null,
+    } : capacity;
   let grant = (lease, lane, need) => {
     grants.push({
       leaseId: lease.leaseId,
@@ -494,6 +362,7 @@ export function planGrants(leases, signals, policy, now) {
     activeLeases.push({
       ...lease,
       lane,
+      grantedAt: now,
     });
   };
   let position = 0;
@@ -519,16 +388,22 @@ export function planGrants(leases, signals, policy, now) {
       continue;
     }
     let need = needOf(lease, capacity, headroom);
-    if (lease.light && laneOpen && !misfit(lease, need, laneFree, capacity, activeLeases)) {
+    let laneProblem = lease.light ? misfit(lease, need, laneFree, laneCapacity, activeLeases) : null;
+    if (lease.light && laneOpen && !laneProblem) {
       grant(lease, 'light', need);
       continue;
     }
-    need = relaxCpuNeed(need, free, capacity, activeLeases, now - lease.requestedAt >= policy.agingMs);
+    need = relaxCpuNeed(need, free, capacity, activeLeases, {
+      waitedMs: now - lease.requestedAt,
+      now,
+      agingMs: policy.agingMs,
+    });
     let problem = misfit(lease, need, free, capacity, activeLeases);
     if (!problem && (!head || !headStarving || !takesFromHead(need, lease, headNeed, head, free))) {
       grant(lease, 'main', need);
       continue;
     }
+    if (problem && lease.light && laneCapacity !== capacity) problem = lightWait(problem, laneProblem);
     position += 1;
     if (!head) {
       head = lease;

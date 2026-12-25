@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 
 import { SlotLedger } from '../src/runner/slot-ledger.js';
 import { OperationLedger } from '../src/operations/operation-ledger.js';
+import { readProcessIdentity } from '../src/operations/process-identity.js';
 
 const CLI = fileURLToPath(new URL('../src/operations/cli.js', import.meta.url));
 const NODE = process.execPath;
@@ -45,6 +46,43 @@ async function waitFor(check, timeoutMs = 15_000) {
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   throw new Error('condition not met in time');
+}
+
+/**
+ * Processes of nobody's operation in the group `pgid`, and a recorded descendant in its own group.
+ * @param {'reused'|'gone'} root what became of the root's PID: another leader has it, or only a member of its group is left
+ */
+async function strangerGroup(root, started) {
+  let sleep = 'setTimeout(() => {}, 60000)';
+  let leader = spawn(process.execPath, ['-e', root === 'reused' ? sleep : `
+    const child = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(sleep)}], { stdio: 'ignore' });
+    child.once('spawn', () => process.stdout.write(String(child.pid), () => process.exit()));
+  `], { stdio: ['ignore', 'pipe', 'ignore'], detached: true });
+  let stranger = leader.pid;
+  if (root === 'gone') {
+    stranger = Number(await new Promise(resolve => leader.stdout.once('data', resolve)));
+    if (leader.exitCode === null) await new Promise(resolve => leader.once('exit', resolve));
+  }
+  let descendant = spawn(process.execPath, ['-e', sleep], { stdio: 'ignore', detached: true });
+  started.push(stranger, descendant.pid);
+  let startedAt = root === 'reused' ? Date.now() - 60_000 : Date.now() - 2000;
+  return {
+    stranger,
+    descendant: descendant.pid,
+    tree: {
+      rootPid: leader.pid,
+      pgid: leader.pid,
+      startedAt,
+      name: 'npm',
+      identity: {
+        pid: leader.pid,
+        startedAt,
+        name: 'npm',
+      },
+      descendants: [readProcessIdentity(descendant.pid)],
+      groupMembers: [],
+    },
+  };
 }
 
 describe('agent-pool op as separate processes', () => {
@@ -112,6 +150,41 @@ describe('agent-pool op as separate processes', () => {
     assert.equal(history.filter(entry => entry.taskId === 'B').length, 1, 'the waiter ran once');
     assert.equal(history.find(entry => entry.taskId === 'A').exitReason, 'orphan_ended');
   });
+
+  for (let [root, code] of [['reused', 0], ['gone', 1]]) {
+    it(`a cancel of an orphaned operation signals no group that may be a stranger's (root PID ${root})`, async () => {
+      let { stranger, descendant, tree } = await strangerGroup(root, started);
+      let ended = spawn(NODE, ['-e', '']);
+      await new Promise(resolve => ended.once('exit', resolve));
+      let { lease } = await operations.request({
+        key: `stranger-${root}`,
+        profile: 'light-test',
+        vector: { cpu: 1, ramMb: 100, gpu: 0, diskMb: 0, exclusive: [] },
+        light: true,
+        holder: readProcessIdentity(process.pid),
+      });
+      await operations.transact((leases) => {
+        Object.assign(leases[lease.leaseId], {
+          state: 'orphaned',
+          process: tree,
+          holder: {
+            pid: ended.pid,
+            startedAt: Date.now() - 60_000,
+            name: 'node',
+          },
+        });
+      });
+      let cancel = await wrapper(['cancel', lease.leaseId]).done;
+      await waitFor(() => !alive(descendant));
+      assert.equal(alive(stranger), true, 'the unrelated group was not signalled');
+      assert.equal(cancel.code, code);
+      process.kill(stranger, 'SIGKILL');
+      await waitFor(async () => {
+        await operations.reconcile();
+        return !operations.read().operations[lease.leaseId];
+      });
+    });
+  }
 
   it('A5: a stub agent queues in the background, ends its turn, and takes no turn until the operation exits', async () => {
     let turns = path.join(dir, 'turns.log');

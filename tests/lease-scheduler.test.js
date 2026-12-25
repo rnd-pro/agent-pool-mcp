@@ -3,9 +3,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { injectedSignals } from '../src/operations/host-signals.js';
+import { injectedSignals, present } from '../src/operations/host-signals.js';
 import { planGrants, computeCapacity } from '../src/operations/lease-scheduler.js';
-import { SHARED_BROWSER_KEY, resolveHostResourcesPolicy, resolveVector } from '../src/operations/profiles.js';
+import { SHARED_BROWSER_KEY, assumedCpuShare, resolveHostResourcesPolicy, resolveVector } from '../src/operations/profiles.js';
 
 const AMPLE = {
   cpuCount: 14,
@@ -247,12 +247,121 @@ describe('operation admission with injected metrics', () => {
 
   it('memory pressure or high swap holds memory-heavy leases with host_memory; light lane is bounded', () => {
     let policy = policyWith();
-    let swapped = injectedSignals({ ...AMPLE, swapUsedMb: 7000 });
+    let swapped = injectedSignals({ ...AMPLE, swapUsedMb: 7000, pressureLevel: 2 });
     let plan = planGrants([lease(policy, 'build')], swapped, policy, 0);
     assert.equal(Object.values(plan.waits)[0].reason, 'host_memory');
     assert.match(Object.values(plan.waits)[0].detail, /swap 98% used/);
     let capacity = computeCapacity(injectedSignals(AMPLE), policy, [], 0);
     assert.equal(capacity.laneFree.cpu, 2);
+  });
+
+  it('a nearly full swap file that macOS keeps after the pressure has gone holds nothing; pressure still does', () => {
+    let policy = policyWith();
+    // Measured on a 24 GB host after its pressure had gone: 9.4 of 10.2 GB swap, level 1, 72% of the memory free.
+    let measured = {
+      ...AMPLE,
+      totalMb: 24576,
+      availableMb: 24576 * 0.72,
+      pressureLevel: 1,
+      swapTotalMb: 10.2 * 1024,
+      swapUsedMb: 9.4 * 1024,
+    };
+    let waitOf = (signals, profile = 'heavy-test') => Object.values(planGrants([lease(policy, profile)], signals, policy, 0).waits)[0]?.detail;
+    for (let profile of ['heavy-test', 'build', 'browser', 'light-test']) assert.equal(waitOf(injectedSignals(measured), profile), undefined, profile);
+    assert.equal(waitOf(injectedSignals({ ...measured, pressureLevel: 2 })), 'swap 92% used');
+    assert.equal(waitOf(injectedSignals({ ...measured, pressureLevel: 4 })), 'memory pressure level 4');
+    assert.match(waitOf(injectedSignals({ ...measured, availableMb: 6000 })), /3072 MB needed, 1904 MB free/);
+    assert.equal(waitOf(injectedSignals({ ...measured, pressureLevel: null })), 'swap 92% used', 'without a level the swap counts');
+    let linux = injectedSignals(measured);
+    linux.memory.pressureLevel = present(1, '% stalled (avg10)', '/proc/pressure/memory');
+    assert.equal(waitOf(linux), 'swap 92% used', 'a swap of a fixed size counts');
+  });
+
+  it('high swap lets a light request start on the memory available now, while heavy ones wait', () => {
+    let policy = policyWith();
+    let plan = (values) => {
+      let light = lease(policy, 'light-test');
+      let heavy = lease(policy, 'heavy-test');
+      let { grants, waits } = planGrants([heavy, light], injectedSignals({ ...AMPLE, swapUsedMb: 6666, pressureLevel: 2, ...values }), policy, 0);
+      return {
+        granted: grants.map(item => item.lane),
+        light: waits[light.leaseId],
+        heavy: waits[heavy.leaseId],
+      };
+    };
+    let enough = plan({ availableMb: 4096 + 512 });
+    assert.deepEqual(enough.granted, ['light']);
+    assert.match(enough.heavy.detail, /^swap 93% used$/);
+    let short = plan({ availableMb: 4096 + 500 });
+    assert.deepEqual(short.granted, []);
+    assert.equal(short.light.reason, 'host_memory');
+    assert.match(short.light.detail, /light lane: 512 MB needed, 500 MB free after the reserve \(swap 93% used\)/);
+    assert.deepEqual(plan({ availableMb: null }).granted, [], 'without the figure the swap decides');
+    assert.deepEqual(plan({ pressureLevel: 4 }).granted, [], 'critical pressure holds every request');
+    assert.match(plan({ load1m: 22 }).light.detail, /CPU load is too high \(swap 93% used\)/);
+  });
+
+  it('a suite that does not state its workers starts beside a lasting small operation; two never run together', () => {
+    let policy = policyWith();
+    let share = assumedCpuShare(policy, AMPLE.cpuCount);
+    let suite = () => lease(policy, 'heavy-test', { overrides: { parallel: share } });
+    let service = {
+      ...lease(policy, 'dev-server'),
+      state: 'running',
+      startedAt: 0,
+    };
+    let { grants } = planGrants([service, suite(), suite()], injectedSignals(AMPLE), policy, 0);
+    assert.equal(grants.length, 1);
+    for (let cpuCount of [1, 2, 4, 6, 8, 10, 14, 32, 64]) {
+      let { budget } = computeCapacity(injectedSignals({ ...AMPLE, cpuCount }), policy, [], 0);
+      let part = assumedCpuShare(policy, cpuCount);
+      assert.ok(part >= 1 && (part < budget.cpu || budget.cpu === 1), `${part} of ${budget.cpu}`);
+      if (budget.cpu >= 3) assert.ok(part * 2 > budget.cpu, `${part} of ${budget.cpu}`);
+    }
+    assert.equal(assumedCpuShare(policyWith({ budgetPercent: 50 }), 14), 3);
+  });
+
+  it('an aged request waits for work, however long it runs', () => {
+    let policy = policyWith();
+    let now = policy.agingMs * 2;
+    let whole = lease(policy, 'heavy-test', { overrides: { parallel: 10 }, requestedAt: now - policy.agingMs });
+    let grantsBeside = (profile, cpu, values = {}, more = []) => planGrants([{
+      ...lease(policy, profile, { overrides: { cpu } }),
+      state: 'running',
+      lane: 'main',
+      startedAt: now - policy.agingMs,
+      ...values,
+    }, ...more, whole], injectedSignals(AMPLE), policy, now).grants.length;
+    assert.equal(grantsBeside('heavy-test', 4), 0);
+    assert.equal(grantsBeside('light-test', 1), 0);
+    assert.equal(grantsBeside('dev-server', 4), 1);
+    assert.equal(grantsBeside('dev-server', 4, { inheritedFrom: 'op-ended' }), 1, 'a service left behind holds only its own cores');
+    let inside = {
+      ...lease(policy, 'heavy-test', { overrides: { cpu: 0 } }),
+      state: 'running',
+      startedAt: 0,
+      within: 'op-service',
+    };
+    assert.equal(grantsBeside('dev-server', 4, { leaseId: 'op-service' }, [inside]), 0, 'work runs inside the service');
+  });
+
+  it('an aged request for the whole lane passes a small service that lasts, not a large or a recent one', () => {
+    let policy = policyWith();
+    let now = policy.agingMs * 2;
+    let granted = (cpu, startedAt, values = {}) => {
+      let holder = {
+        ...lease(policy, 'dev-server', { overrides: { cpu } }),
+        state: 'running',
+        startedAt,
+      };
+      let whole = lease(policy, 'heavy-test', { overrides: { parallel: 10 }, requestedAt: now - policy.agingMs });
+      return planGrants([holder, whole], injectedSignals({ ...AMPLE, ...values }), policy, now).grants.length === 1;
+    };
+    assert.equal(granted(1, 0), true);
+    assert.equal(granted(4, 0), true);
+    assert.equal(granted(5, 0), false);
+    assert.equal(granted(1, now - 1000), false);
+    assert.equal(granted(1, 0, { load1m: 14 }), false);
   });
 
   it('a memory pressure warning leaves the decision to the available memory; a critical level holds', () => {
@@ -280,11 +389,11 @@ describe('operation admission with injected metrics', () => {
       policy,
       now,
     ).grants.length;
-    let running = { ...lease(policy, 'dev-server'), state: 'running', lane: 'main', grantedAt: 0, startedAt: 0 };
+    let running = { ...lease(policy, 'dev-server'), state: 'running', lane: 'main', grantedAt: policy.agingMs - 1000, startedAt: policy.agingMs - 1000 };
     assert.equal(grantsAt(0, 3), 0, 'a fresh request waits for its cores');
     assert.equal(grantsAt(policy.agingMs, 3), 1);
     assert.equal(grantsAt(policy.agingMs, 8), 0, 'a loaded host still holds it');
-    assert.equal(grantsAt(policy.agingMs, 3, [running]), 0, 'it does not join another main-lane lease');
+    assert.equal(grantsAt(policy.agingMs, 3, [running]), 0, 'it does not join a main-lane lease that started lately');
   });
 
   it('clamps a request larger than the budget, so it runs alone instead of never', () => {

@@ -6,12 +6,14 @@
  *   crashed holder whose PID another process took is lost, not alive;
  * - a lease whose holder is lost while its process tree still runs becomes `orphaned` and keeps its
  *   resources; it ends (`orphan_ended`) once no member of the tree is left;
+ * - operations inside a lease that ends keep what they need of its reservation (nested-lease.js);
  * - every lease that leaves this way gets a history entry with its terminal time (`endedAt`) and why the
  *   holder was lost (`lost.reason`, `lost.at`).
  *
  * @module agent-pool/operations/lease-reconcile
  */
 import { ACTIVE_STATES } from './lease-scheduler.js';
+import { settleReservation } from './nested-lease.js';
 import { historyEntry } from './operation-records.js';
 import { identityState, rootReused, START_TOLERANCE_MS } from './process-identity.js';
 
@@ -52,7 +54,9 @@ export function identityLost(holder, writtenAt, { table, pidExists }) {
  * @returns {string|null}
  */
 function holderLost(lease, context) {
-  let expired = context.now - (lease.heartbeatAt ?? lease.requestedAt) > context.policy.heartbeatMs * HEARTBEAT_EXPIRY_PERIODS;
+  // A run inside a busy holder may miss heartbeats; the process itself still answers for it.
+  let held = context.now < (lease.heldUntil ?? 0);
+  let expired = !held && context.now - (lease.heartbeatAt ?? lease.requestedAt) > context.policy.heartbeatMs * HEARTBEAT_EXPIRY_PERIODS;
   if (expired) return 'heartbeat expired';
   if (lease.host && lease.host !== context.host) return null;
   return identityLost(lease.holder, lease.updatedAt ?? lease.requestedAt, context);
@@ -79,11 +83,14 @@ export function treeAlive(lease, table) {
 }
 
 /**
+ * @param {Record<string, object>} operations changed in place
  * @param {object} lease
  * @param {string} exitReason
  * @param {SweepContext} context
  */
-function end(lease, exitReason, context) {
+function end(operations, lease, exitReason, context) {
+  delete operations[lease.leaseId];
+  settleReservation(operations, lease);
   context.history.push(historyEntry(lease, {
     exitReason,
     lost: lease.holderLost ?? null,
@@ -103,8 +110,7 @@ export function sweepLeases(operations, context) {
     if (lease.state === 'waiting') {
       if (lease.holderLost) {
         if (now - lease.holderLost.at > ADOPTION_WINDOW_MS) {
-          delete operations[lease.leaseId];
-          end(lease, 'abandoned_waiting', context);
+          end(operations, lease, 'abandoned_waiting', context);
         }
         continue;
       }
@@ -120,8 +126,7 @@ export function sweepLeases(operations, context) {
     }
     if (lease.state === 'orphaned') {
       if (!treeAlive(lease, table)) {
-        delete operations[lease.leaseId];
-        end(lease, 'orphan_ended', context);
+        end(operations, lease, 'orphan_ended', context);
       }
       continue;
     }
@@ -140,8 +145,7 @@ export function sweepLeases(operations, context) {
       changed.push(lease);
       continue;
     }
-    delete operations[lease.leaseId];
-    end(lease, lease.state === 'granted' ? 'abandoned_granted' : 'holder_lost', context);
+    end(operations, lease, lease.state === 'granted' ? 'abandoned_granted' : 'holder_lost', context);
   }
   return changed;
 }

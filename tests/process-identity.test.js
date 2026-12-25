@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { identityLost, treeAlive } from '../src/operations/lease-reconcile.js';
-import { identityOf, identityState, readProcessIdentity, readProcessTable } from '../src/operations/process-identity.js';
+import { identityOf, identityState, readProcessIdentity, readProcessTable, treeMembers } from '../src/operations/process-identity.js';
 
 const STARTED = Date.UTC(2026, 11, 23, 10, 0, 0);
 const PID = 4242;
@@ -43,6 +43,18 @@ describe('the start identity of a process', () => {
     assert.equal(identity.startedAt, STARTED);
     assert.deepEqual(late, identity);
     assert.equal(identityState(identity, table), 'alive');
+  });
+
+  it('keeps an operation tree whose root renamed itself, but not one with another start time', () => {
+    let table = readProcessTable(host());
+    let tree = {
+      rootPid: PID,
+      pgid: PID,
+      startedAt: STARTED,
+      name: 'npm',
+    };
+    assert.equal(treeMembers(tree, table).length, 1);
+    assert.deepEqual(treeMembers({ ...tree, startedAt: STARTED - 1000 }, table), []);
   });
 
   it('keeps the holder and the tree of a live operation when ps answers late', () => {

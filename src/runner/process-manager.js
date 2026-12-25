@@ -11,7 +11,7 @@ import { execFileSync, execSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 
-import { hostSignalReader, isKnown, parseDarwinVmStatAvailableBytes } from '../operations/host-signals.js';
+import { hostSignalReader, parseDarwinVmStatAvailableBytes } from '../operations/host-signals.js';
 import { memoryConstraint } from '../operations/lease-scheduler.js';
 import { agentAdmissionMode, readHostResourcesPolicy } from '../operations/profiles.js';
 import { ERROR_TEXT, OVERLOADED, recordProviderObservation } from './provider-availability.js';
@@ -28,7 +28,6 @@ const DEFAULT_MEMORY_RESERVE_BYTES = 512 * MIB;
 export const BUSY_LOAD_RATIO = 1;
 export const CONSTRAINED_LOAD_RATIO = 1.5;
 /** `kern.memorystatus_vm_pressure_level` of a macOS host without memory pressure. */
-const NORMAL_PRESSURE_LEVEL = 1;
 
 /**
  * Register a spawned child process for tracking.
@@ -238,7 +237,7 @@ export function getSystemLoad(options = {}) {
     positiveIntegerEnv('AGENT_POOL_MEMORY_RESERVE_MB', DEFAULT_MEMORY_RESERVE_BYTES / MIB) * MIB,
   );
   const runningTaskCount = nonNegativeInteger(options.runningTaskCount, ours);
-  let memoryConstrained = mode === 'memory' ? agentMemoryConstraint(signals) : null;
+  let memoryConstrained = mode === 'memory' ? memoryConstraint(signals, readHostResourcesPolicy()) : null;
   const capacity = calculateCapacity({
     mode,
     memoryConstrained,
@@ -296,18 +295,6 @@ export function getSystemLoad(options = {}) {
       mode,
     },
   };
-}
-
-/**
- * Why memory holds back new agents, or null. macOS grows its swap file on demand, so a nearly full one
- * says nothing while the kernel reports normal pressure.
- * @param {import('../operations/host-signals.js').HostSignals} signals
- * @returns {ReturnType<typeof memoryConstraint>}
- */
-function agentMemoryConstraint(signals) {
-  let pressure = signals.memory.pressureLevel;
-  if (isKnown(pressure) && pressure.unit === 'level' && pressure.value === NORMAL_PRESSURE_LEVEL) return null;
-  return memoryConstraint(signals, readHostResourcesPolicy());
 }
 
 /**

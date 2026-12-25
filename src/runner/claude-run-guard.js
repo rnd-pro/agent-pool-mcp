@@ -90,11 +90,12 @@ import { evaluateHostAdmission } from './host-admission.js';
 import {
   BOARD_TOOL, gitHistoryWrite, isCardOrderingCall, isCommitDecisionCall, isOwnCardTransitionCall, isOwnStageRequestCall, isProposalCall,
   isMainRightsCall, isOwnerAnswerCall, isPlanningRecordCall, isReadOnlyCheckCommand, isReadOnlyCommand,
+  isWrappedCheckCommand,
   isReadOnlyMcpCall, mcpCallTarget, decomposeCarriesApproval,
 } from './read-only-calls.js';
 import { claimSubagentSlot, managedChildReason, MANAGED_CHILD_HINT, routeSubagentCall } from './subagent-routing.js';
 import { consultationBuiltInTools, decideConsultationTool } from './consultation-guard.js';
-import { operationGuardRefusal } from '../operations/command-classes.js';
+import { SINGLE_WRAPPED_CHECK, operationGuardRefusal } from '../operations/command-classes.js';
 import { readPortalConfig, readProjectsRoot } from '../runtime/paths.js';
 import { broadSearchRefusal, searchToolStarts } from './broad-search-guard.js';
 import { processStopRefusal, readProtectedProcesses } from './process-guard.js';
@@ -172,7 +173,7 @@ export const SUSPEND_REACHED_SUFFIX = '.reached';
  * @property {import('./consultation-guard.js').ConsultationGuard|null} [consultation] a consultation run's grant
  * @property {string|null} [slotDir] the run's sub-agent slot directory (claudeRunControls)
  * @property {string|null} [controlFile] the run's suspension file (claudeRunControls)
- * @property {{mode: 'require', wrapper: string}|null} [operations] heavy shell commands must use `op run`
+ * @property {{mode: 'require', wrapper: string, wakes?: boolean}|null} [operations] heavy shell commands must use `op run`; `wakes`: the runner starts a turn when a background command ends
  * @property {number} [launcherPid] the process that starts the run: it, what is above it and its other children are protected
  * @property {string|null} [workItemId] the workflow card the run works on; the role choice may only target it
  * @property {string|null} [commitDecisionCardId] the card whose commit decision the orchestrator may make
@@ -250,7 +251,11 @@ export function claudeRunGuard({
     readOnly: Boolean(consultation) || (!orchestrateOnly && (readOnly === true || (Boolean(stage) && (policy.readOnlyStages ?? []).includes(stage)))),
     access,
     consultation,
-    operations,
+    operations: operations && {
+      ...operations,
+      // Only Claude Code starts a turn when a background command of the run ends.
+      wakes: provider === 'claude',
+    },
     workItemId,
     commitDecisionCardId: commitDecisionCardId === workItemId ? commitDecisionCardId : null,
     subagents: model ? {
@@ -444,6 +449,7 @@ export function decideToolUse(event, guard, {
   return decidePolicy(event, guard, {
     admit,
     readProtected,
+    shellCwd: searchCwd,
   }) ?? decideRecord(event, guard) ?? decideBroadSearch(event, searchCwd, readRoot);
 }
 
@@ -489,10 +495,10 @@ function decideBroadSearch(event, cwd, readRoot) {
  *
  * @param {{tool_name?: string, tool_input?: any, cwd?: string}} event
  * @param {RunGuard} guard
- * @param {{admit: () => ReturnType<typeof evaluateHostAdmission>, readProtected: () => ReturnType<typeof readProtectedProcesses>}} options
+ * @param {{admit: () => ReturnType<typeof evaluateHostAdmission>, readProtected: () => ReturnType<typeof readProtectedProcesses>, shellCwd: string|null}} options
  * @returns {string|null}
  */
-function decidePolicy(event, guard, { admit, readProtected }) {
+function decidePolicy(event, guard, { admit, readProtected, shellCwd }) {
   let tool = String(event?.tool_name ?? '');
   let accessRefusal = decideAccess(tool, event?.tool_input, guard);
   if (accessRefusal) return accessRefusal;
@@ -516,7 +522,13 @@ function decidePolicy(event, guard, { admit, readProtected }) {
     return decideReadOnly(tool, event?.tool_input, guard) ?? decideConsultationTool(tool, event?.tool_input, guard.consultation, RUN_GUARD_MARK);
   }
   if (guard.operations && SHELL_TOOLS.includes(tool)) {
-    let refusal = operationGuardRefusal(event?.tool_input?.command, RUN_GUARD_MARK, guard.operations.wrapper);
+    // A read-only run first hears that a command writes; its tests then queue like every other.
+    let refusal = (guard.readOnly && decideReadOnly(tool, event?.tool_input, guard, event?.cwd))
+      || operationGuardRefusal(event?.tool_input?.command, RUN_GUARD_MARK, {
+        ...guard.operations,
+        cwd: shellCwd,
+        single: Boolean(guard.readOnly) && !isAuditGuard(guard),
+      });
     if (refusal) return refusal;
   }
   if (AGENT_TOOLS.has(tool)) {
@@ -586,8 +598,10 @@ function decideReadOnly(tool, input, guard, cwd) {
   if (tool.startsWith('mcp__') && !isReadOnlyMcpCall(tool, input)) {
     return `${readOnly} Only reading MCP tools run here; report what should be written in your answer.`;
   }
-  if (SHELL_TOOLS.includes(tool) && !audit && !isReadOnlyCheckCommand(input?.command)) {
-    return `${readOnly} Only reads and checks (tests, lint, type checks, git log and diff, Project Graph reads) run here, without redirections; report the change you would make in your answer.`;
+  if (SHELL_TOOLS.includes(tool) && !audit && !isReadOnlyCheckCommand(input?.command)
+    && !(guard.operations && isWrappedCheckCommand(input?.command, guard.operations.wrapper))) {
+    return `${readOnly} Only reads and checks (tests, lint, type checks, git log and diff, Project Graph reads) run here, without redirections; report the change you would make in your answer.`
+      + (guard.operations ? ` ${SINGLE_WRAPPED_CHECK}` : '');
   }
   return null;
 }

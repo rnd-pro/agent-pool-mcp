@@ -71,6 +71,7 @@ export function publicLease(lease) {
     command: lease.command,
     priority: lease.priority,
     nested: lease.nested,
+    within: lease.within ?? null,
     host: lease.host,
     holder: lease.holder ? {
       pid: lease.holder.pid,
@@ -139,6 +140,7 @@ export function historyEntry(lease, result, now) {
     label: lease.label,
     command: lease.command,
     priority: lease.priority,
+    within: lease.within ?? lease.inheritedFrom ?? null,
     host: lease.host,
     ports: lease.ports ?? [],
     share: lease.share ?? null,
@@ -154,6 +156,7 @@ export function historyEntry(lease, result, now) {
     exitCode: Number.isInteger(result.exitCode) ? result.exitCode : null,
     signal: result.signal ?? null,
     exitReason: result.exitReason,
+    cancelRequested: Boolean(lease.cancelRequestedAt),
     commit: result.commit ?? null,
     startCommit: result.startCommit ?? null,
     commandHash: result.commandHash ?? null,

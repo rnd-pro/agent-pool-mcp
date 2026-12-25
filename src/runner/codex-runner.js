@@ -162,7 +162,11 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
         args.push('-c', `mcp_servers.${CODEX_CHAT_MCP_SERVER}.tools.${toolName}.approval_mode="approve"`);
       }
     }
-    let guardControls = runGuard ? codexRunControls(runGuard) : { env: {}, args: [] };
+    // The operation wrapper cannot read the process table or write the ledger inside a sandbox.
+    let sandboxed = sandboxMode(approvalMode) !== 'danger-full-access';
+    let guardControls = runGuard
+      ? codexRunControls(sandboxed ? { ...runGuard, operations: null } : runGuard)
+      : { env: {}, args: [] };
     args.push(...guardControls.args);
     if (sessionId) {
       args.push(sessionId);

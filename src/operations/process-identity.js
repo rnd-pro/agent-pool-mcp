@@ -198,7 +198,8 @@ export function identityState(identity, table) {
 /**
  * Was the root's PID (which is also its group ID) taken by another process after the root ended? The system
  * frees a group ID only when no member is left, so a different leader under that ID means none of the
- * group's current rows and none of that PID's children belong to the operation.
+ * group's current rows and none of that PID's children belong to the operation. A root may rename itself after
+ * it was recorded (`npm` does as it starts), so with the exact start time it is the same process under any name.
  *
  * @param {{rootPid: number, pgid: number, startedAt: number, name: string}} tree
  * @param {ProcessTable} table
@@ -206,7 +207,8 @@ export function identityState(identity, table) {
  */
 export function rootReused(tree, table) {
   let row = table.rows.get(tree.rootPid);
-  return Boolean(row) && (Math.abs(row.startedAt - tree.startedAt) > START_TOLERANCE_MS || row.name !== tree.name);
+  if (!row || row.startedAt === tree.startedAt) return false;
+  return Math.abs(row.startedAt - tree.startedAt) > START_TOLERANCE_MS || row.name !== tree.name;
 }
 
 /**
@@ -244,6 +246,21 @@ export function treeMembers(tree, table) {
 }
 
 /**
+ * What `signalOwnedTree` reaches: the live members, and the recorded descendants in groups of their own that still run
+ * after the root ended.
+ * @param {{rootPid: number, pgid: number, startedAt: number, name: string, descendants?: ProcessIdentity[]}} tree
+ * @param {ProcessTable} table
+ * @returns {number}
+ */
+export function ownedProcessCount(tree, table) {
+  let pids = new Set(treeMembers(tree, table).map(row => row.pid));
+  for (let identity of tree.descendants ?? []) {
+    if (identityState(identity, table) === 'alive') pids.add(identity.pid);
+  }
+  return pids.size;
+}
+
+/**
  * Usage of a tree at one sample: summed RSS, CPU percent and CPU seconds of its live members.
  * @param {ProcessRow[]} members
  * @returns {{processes: number, rssMb: number, cpuPct: number, cpuSeconds: number}}
@@ -258,10 +275,35 @@ export function treeUsage(members) {
 }
 
 /**
- * Signal an owned tree: its process group, then each recorded descendant that is still the same process
- * (identity check) and left the group. Returns what was signalled; never throws.
+ * The members of the root's group, read while the root runs or at the moment it was collected: they prove later that
+ * the group is still the same one.
+ * @param {{rootPid: number, pgid: number, startedAt: number, name: string}} tree
+ * @param {ProcessTable} table
+ * @returns {ProcessIdentity[]}
+ */
+export function groupMembers(tree, table) {
+  return treeMembers(tree, table).filter(row => row.pgid === tree.pgid && row.pid !== tree.rootPid).map(identityOf);
+}
+
+/**
+ * Is the group under the root's PID proven to be the operation's own? By the root itself, or by a recorded member that
+ * is still in it: the system gives a group ID to another group only when no member is left. Without a proof it may be
+ * a stranger's group.
+ * @param {{rootPid: number, pgid: number, startedAt: number, name: string, groupMembers?: ProcessIdentity[]}} tree
+ * @param {ProcessTable} table
+ * @returns {boolean}
+ */
+export function ownsGroup(tree, table) {
+  if (table.rows.has(tree.rootPid)) return !rootReused(tree, table);
+  return (tree.groupMembers ?? []).some(identity => identityState(identity, table) === 'alive'
+    && table.rows.get(identity.pid).pgid === tree.pgid);
+}
+
+/**
+ * Signal an owned tree: its process group when it is proven to be its own (ownsGroup), then each recorded descendant that is still the same process
+ * (identity check) and got no signal with the group. Read `table` right before the call. Returns what was signalled; never throws.
  *
- * @param {{pgid: number, startedAt: number, descendants?: ProcessIdentity[]}} tree
+ * @param {{rootPid: number, pgid: number, startedAt: number, name: string, descendants?: ProcessIdentity[], groupMembers?: ProcessIdentity[]}} tree
  * @param {NodeJS.Signals} signal
  * @param {ProcessTable} table
  * @param {{kill?: (pid: number, signal: NodeJS.Signals) => void}} [options]
@@ -274,7 +316,7 @@ export function signalOwnedTree(tree, signal, table, { kill = (pid, sig) => proc
   };
   let earliest = tree.startedAt - START_TOLERANCE_MS;
   let groupAlive = [...table.rows.values()].some(row => row.pgid === tree.pgid && row.startedAt >= earliest);
-  if (groupAlive) {
+  if (groupAlive && ownsGroup(tree, table)) {
     try {
       kill(-tree.pgid, signal);
       result.group = true;
@@ -284,7 +326,7 @@ export function signalOwnedTree(tree, signal, table, { kill = (pid, sig) => proc
   }
   for (let identity of tree.descendants ?? []) {
     let row = table.rows.get(identity.pid);
-    if (!row || row.pgid === tree.pgid || identityState(identity, table) !== 'alive') continue;
+    if (!row || (result.group && row.pgid === tree.pgid) || identityState(identity, table) !== 'alive') continue;
     try {
       kill(row.pgid === row.pid ? -row.pid : row.pid, signal);
       result.descendants.push(identity.pid);

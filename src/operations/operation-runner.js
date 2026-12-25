@@ -29,10 +29,12 @@ import { resolveVector } from './profiles.js';
 import { readProcessTable } from './process-identity.js';
 import { EXIT_NOT_STARTED, emptyResult, execute, identityFor, resultOf, waitForWake } from './operation-execution.js';
 
-export { EXIT_CANCELLED, EXIT_NOT_STARTED, EXIT_TIMEOUT, cleanupTree } from './operation-execution.js';
+export { EXIT_CANCELLED, EXIT_NOT_STARTED, EXIT_TIMEOUT } from './operation-execution.js';
+export { cleanupTree } from './tree-cleanup.js';
 export { EXIT_REFUSED } from './isolation-admission.js';
 
 const DEFAULT_RECHECK_MS = 5000;
+const PARENT_RECHECK_MS = 100;
 const DEFAULT_SAMPLE_MS = 2000;
 const DEFAULT_CLEANUP_GRACE_MS = 10_000;
 const DEFAULT_QUEUE_NOTICE_MS = 5 * 60_000;
@@ -51,6 +53,8 @@ const DEFAULT_QUEUE_NOTICE_MS = 5 * 60_000;
  * @param {string|null} [options.label]
  * @param {number} [options.priority]
  * @param {boolean} [options.nested]
+ * @param {boolean} [options.insideParent] use the lease of an operation this process runs in (nested-lease.js)
+ * @param {string[]} [options.namedArgv] the command the caller named, when `argv` adds a limit to it: the record names this one
  * @param {string|null} [options.key] explicit idempotency key
  * @param {boolean} [options.retryable] the caller may run this again after a failure or a crash: it must name
  *   a stable key, so a retry waits for or reuses the first run instead of running twice
@@ -120,7 +124,7 @@ export async function runOperation(options) {
       operations,
       isolationDecision: admitted.decision,
       // Of the command the caller named: a Sandbox run starts a wrapped one.
-      commandHash: options.argv?.length ? commandHash(options.argv) : null,
+      commandHash: options.argv?.length ? commandHash(options.namedArgv ?? options.argv) : null,
       verifyLaunch: admitted.verify,
     });
     return {
@@ -168,7 +172,7 @@ async function runLeased(options) {
   let explicitKey = Boolean(options.key);
   let key = options.key ? String(options.key) : `auto:${crypto.randomUUID()}`;
   let heartbeatMs = Math.min(policy.heartbeatMs, recheckMs);
-  let requested = await operations.request({
+  let request = {
     key,
     explicitKey,
     profile,
@@ -183,69 +187,20 @@ async function runLeased(options) {
     command: path.basename(argv[0]),
     priority: options.priority,
     nested: options.nested,
+    insideParent: options.insideParent,
     ports: options.ports,
     share: options.share ?? null,
     lifetime: options.lifetime,
     idleTimeoutMs: options.idleTimeoutMs ?? null,
     isolation: options.isolationDecision,
-  });
-  if (requested.duplicate) return waitForDuplicate(requested.duplicate, operations, { onEvent, recheckMs, abort });
-  let lease = requested.lease;
+  };
+  let granted = null;
+  while (!granted) {
+    granted = await waitForGrant(request, { operations, heartbeatMs, queueNoticeMs, recheckMs, abort, onEvent });
+  }
+  if ('result' in granted) return granted.result;
+  let { lease, adopted } = granted;
   let leaseId = lease.leaseId;
-  onEvent({
-    type: 'requested',
-    leaseId,
-    adopted: requested.adopted,
-    vector,
-    light,
-  });
-
-  // Queue clock: wait for the grant without model calls.
-  let lastReason = null;
-  let lastNotice = lease.requestedAt;
-  while (lease && lease.state === 'waiting') {
-    if (abort?.aborted || lease.cancelRequestedAt) {
-      let entry = await operations.release(leaseId, { exitReason: 'cancelled_waiting' });
-      onEvent({
-        type: 'cancelled_waiting',
-        leaseId,
-      });
-      return resultOf(entry, EXIT_NOT_STARTED, {
-        adopted: requested.adopted,
-      });
-    }
-    let reason = lease.wait ? `${lease.wait.reason}:${lease.wait.dimension ?? ''}` : null;
-    if (reason && reason !== lastReason) {
-      lastReason = reason;
-      onEvent({
-        type: 'waiting',
-        leaseId,
-        wait: lease.wait,
-      });
-    }
-    if (Date.now() - lastNotice >= queueNoticeMs) {
-      lastNotice = Date.now();
-      onEvent({
-        type: 'still_waiting',
-        leaseId,
-        waitedMs: Date.now() - lease.requestedAt,
-        wait: lease.wait,
-      });
-    }
-    await waitForWake(operations.dir, heartbeatMs, abort);
-    operations.invalidate();
-    lease = await operations.heartbeat(leaseId, { holder });
-    // An equal request adopted the lease while this process could not report: it runs the operation.
-    if (!lease && (operations.read().operations[leaseId] || operations.history().some(entry => entry.leaseId === leaseId && entry.startedAt))) {
-      return waitForDuplicate({ active: { leaseId, state: 'adopted by an equal request' } }, operations, { onEvent, recheckMs, abort });
-    }
-  }
-  if (!lease) {
-    return {
-      ...emptyResult(leaseId, 'lease_lost'),
-      exitCode: EXIT_NOT_STARTED,
-    };
-  }
   onEvent({
     type: 'granted',
     leaseId,
@@ -281,6 +236,7 @@ async function runLeased(options) {
     env,
     stdio,
     leaseId,
+    holder,
     operations,
     readTable,
     timeoutMs,
@@ -289,9 +245,122 @@ async function runLeased(options) {
     sampleMs,
     abort,
     onEvent,
-    adopted: requested.adopted,
+    adopted,
     commandHash: options.commandHash,
   });
+}
+
+/**
+ * Queue clock: ask for the lease and wait for its grant without model calls.
+ * @param {object} request the ledger request
+ * @param {{operations: OperationLedger, heartbeatMs: number, queueNoticeMs: number, recheckMs: number, abort?: AbortSignal, onEvent: Function}} context
+ * @returns {Promise<{lease: object, adopted: boolean}|{result: OperationResult}|null>} the granted lease, the result
+ *   that ends the call, or null when an equal request left before its operation started: ask again
+ */
+async function waitForGrant(request, { operations, heartbeatMs, queueNoticeMs, recheckMs, abort, onEvent }) {
+  let { holder, vector, light } = request;
+  let requested = await operations.request(request);
+  if (requested.starting) {
+    if (abort?.aborted) {
+      return {
+        result: {
+          ...emptyResult(null, 'cancelled_waiting'),
+          exitCode: EXIT_NOT_STARTED,
+        },
+      };
+    }
+    await waitForWake(operations.dir, PARENT_RECHECK_MS, abort);
+    return null;
+  }
+  if (requested.duplicate) {
+    let result = await waitForDuplicate(requested.duplicate, operations, { onEvent, recheckMs, abort });
+    return result ? { result } : null;
+  }
+  let lease = requested.lease;
+  let leaseId = lease.leaseId;
+  onEvent({
+    type: 'requested',
+    leaseId,
+    adopted: requested.adopted,
+    vector,
+    light,
+  });
+
+  let lastReason = null;
+  let lastNotice = lease.requestedAt;
+  while (lease && lease.state === 'waiting') {
+    if (abort?.aborted || lease.cancelRequestedAt) {
+      let entry = await operations.release(leaseId, { exitReason: 'cancelled_waiting' }, holder);
+      onEvent({
+        type: 'cancelled_waiting',
+        leaseId,
+      });
+      return {
+        result: {
+          ...(entry ? resultOf(entry, EXIT_NOT_STARTED) : emptyResult(leaseId, 'cancelled_waiting')),
+          exitCode: EXIT_NOT_STARTED,
+          adopted: requested.adopted,
+        },
+      };
+    }
+    // Two parents that each wait for a nested operation could hold each other's capacity for good.
+    let beside = lease.waitsBeside;
+    let { agingMs } = operations.policy();
+    if (beside && Date.now() - beside.since >= agingMs) {
+      await operations.release(leaseId, { exitReason: 'cancelled_waiting' }, holder);
+      throw Object.assign(new Error(`This was started inside operation ${beside.leaseId} (${beside.profile}), and the host had no capacity beside it for ${Math.round(agingMs / 1000)} s`
+        + `${lease.wait ? ` (${lease.wait.detail})` : ''}. It did not run, so that nothing waits for it for good.`), { code: 'nested_lease' });
+    }
+    let reason = lease.wait ? `${lease.wait.reason}:${lease.wait.dimension ?? ''}` : null;
+    if (reason && reason !== lastReason) {
+      lastReason = reason;
+      onEvent({
+        type: 'waiting',
+        leaseId,
+        wait: lease.wait,
+      });
+    }
+    if (Date.now() - lastNotice >= queueNoticeMs) {
+      lastNotice = Date.now();
+      onEvent({
+        type: 'still_waiting',
+        leaseId,
+        waitedMs: Date.now() - lease.requestedAt,
+        wait: lease.wait,
+      });
+    }
+    await waitForWake(operations.dir, heartbeatMs, abort);
+    operations.invalidate();
+    lease = await operations.heartbeat(leaseId, { holder });
+    // An equal request adopted the lease while this process could not report: it runs the operation, unless it left too.
+    if (!lease && (operations.read().operations[leaseId] || operations.history().some(entry => entry.leaseId === leaseId))) {
+      let result = await waitForDuplicate({ active: { leaseId, state: 'adopted by an equal request' } }, operations, { onEvent, recheckMs, abort });
+      return result ? { result } : null;
+    }
+  }
+  if (!lease) {
+    return {
+      result: {
+        ...emptyResult(leaseId, 'lease_lost'),
+        exitCode: EXIT_NOT_STARTED,
+      },
+    };
+  }
+  return {
+    lease,
+    adopted: requested.adopted,
+  };
+}
+
+/**
+ * Did an operation end only because its requester went away before the start? A cancel of the lease is a decision.
+ * @param {object} entry history entry
+ * @returns {boolean}
+ */
+function leftBeforeStart(entry) {
+  if (entry.startedAt) return false;
+  return ['abandoned_waiting', 'abandoned_granted'].includes(entry.exitReason)
+    || (entry.exitReason === 'cancelled_waiting' && !entry.cancelRequested);
 }
 
 /**
@@ -299,7 +368,7 @@ async function runLeased(options) {
  * @param {{active?: object, finished?: object}} duplicate
  * @param {OperationLedger} operations
  * @param {{onEvent: Function, recheckMs: number, abort?: AbortSignal}} options
- * @returns {Promise<OperationResult>}
+ * @returns {Promise<OperationResult|null>} null when the other request left before its operation started
  */
 async function waitForDuplicate(duplicate, operations, { onEvent, recheckMs, abort }) {
   let finished = duplicate.finished ?? null;
@@ -322,11 +391,14 @@ async function waitForDuplicate(duplicate, operations, { onEvent, recheckMs, abo
     await waitForWake(operations.dir, recheckMs, abort);
     // Nobody else may look at the lease of a holder that was killed.
     await operations.reconcile();
+    let active = operations.read().operations[leaseId];
+    if (active?.state === 'waiting' && active.holderLost) return null;
     finished = operations.history().find(entry => entry.leaseId === leaseId) ?? null;
     if (!finished && !operations.read().operations[leaseId]) {
       finished = operations.history().find(entry => entry.leaseId === leaseId) ?? null;
       if (!finished) return emptyResult(leaseId, 'lease_lost');
     }
+    if (finished && leftBeforeStart(finished)) return null;
   }
   return {
     ...resultOf(finished, finished.exitCode, { duplicate: true }),

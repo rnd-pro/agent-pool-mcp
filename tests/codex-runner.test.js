@@ -41,6 +41,7 @@ if (process.env.CODEX_RUNNER_ENV_FILE) {
   fs.writeFileSync(process.env.CODEX_RUNNER_ENV_FILE, JSON.stringify({
     NPM_CONFIG_CACHE: process.env.NPM_CONFIG_CACHE || null,
     npm_config_cache: process.env.npm_config_cache || null,
+    runGuard: process.env.AGENT_POOL_RUN_GUARD || null,
     taskIdentityPreserved: process.env.AGENT_PORTAL_TASK_SECRET === 'fixture-task-identity'
   }));
 }
@@ -663,6 +664,38 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
       assert.equal(args[8], 'thread-test');
       assert.match(args.at(-1), /continue$/);
       assert.equal(args.includes('--dangerously-bypass-approvals-and-sandbox'), false);
+    }
+  });
+
+  it('applies the operation rule only to a run without a sandbox, where the wrapper can work', async () => {
+    let envFile = path.join(tmpDir, 'env-operations.json');
+    process.env.CODEX_RUNNER_ENV_FILE = envFile;
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    let operations = {
+      mode: 'require',
+      wrapper: 'agent-pool op run',
+    };
+    let guardOf = async (options) => {
+      await runCodexStreaming({
+        prompt: 'hello',
+        cwd: tmpDir,
+        timeout: 5,
+        runGuard: {
+          stage: 'execute',
+          workerRun: true,
+          access: { enforced: false },
+          operations,
+        },
+        ...options,
+      });
+      return JSON.parse(JSON.parse(fs.readFileSync(envFile, 'utf8')).runGuard);
+    };
+    for (let sessionId of [undefined, 'thread-test']) {
+      for (let approvalMode of ['plan', 'auto_edit']) {
+        let guard = await guardOf({ approvalMode, sessionId });
+        assert.deepEqual([guard.operations, guard.workerRun], [null, true], approvalMode);
+      }
+      assert.deepEqual((await guardOf({ approvalMode: 'yolo', sessionId })).operations, operations);
     }
   });
 

@@ -22,9 +22,11 @@ import { fileURLToPath } from 'node:url';
 import { SlotLedger } from '../runner/slot-ledger.js';
 import { getPortalStatePath } from '../runtime/paths.js';
 import { priorityOrdinal } from '../runner/priority.js';
+import { commandWorkers, limitWorkers } from './command-classes.js';
 import { OperationLedger } from './operation-ledger.js';
 import { runOperation } from './operation-runner.js';
-import { stopOrphanedTree } from './operation-execution.js';
+import { assumedCpuShare } from './profiles.js';
+import { stopOrphanedTree } from './tree-cleanup.js';
 import { attachOperation, EXIT_NO_SERVICE } from './shared-services.js';
 import { readProcessTable } from './process-identity.js';
 
@@ -35,10 +37,12 @@ const USAGE = `Usage:
     --profile <name>        light-test, heavy-test, cli-e2e, build, browser, install, render, dev-server (default light-test)
     --project <name>        --task <id>   --agent <id>   --run <id>   --label <text>
     --priority <p>          low, normal, high, critical or a number (default normal)
-    --nested                an operation of a running parent (ranks above new work)
+    --nested                an operation of a running parent (ranks above new work); inside the parent's own process
+                            tree it uses the parent's lease, and this asks for more beside it when that is too small;
+                            that wait ends with exit 2 after the aging limit (5 minutes by default)
     --key <key>             idempotency key: a repeat waits for or returns the same operation
     --retryable             the caller may retry this command; refused without a stable --key
-    --parallel <n>          internal parallelism (counts as n cores)
+    --parallel <n>          internal parallelism (counts as n cores); without it, what the command says
     --cpu <n> --ram-mb <n> --gpu <0|1> --disk-mb <n> --exclusive <k1,k2>   refine the profile's vector
     --ports <p1,p2>         ports the operation listens on (shown in the registry)
     --share <key>           a service other tasks attach to (op attach); started once per key
@@ -155,6 +159,37 @@ function describeWait(wait) {
 }
 
 /**
+ * How many cores the workers of a command take. A runner that is not told how many to start gets a share of the host,
+ * and where it has an option for it, that number as its limit.
+ *
+ * @param {Record<string, string|boolean>} flags
+ * @param {string[]} command
+ * @param {OperationLedger} operations
+ * @returns {{parallel: number|undefined, argv: string[]}}
+ */
+function commandParallelism(flags, command, operations) {
+  let stated = numberFlag(flags, 'parallel') ?? numberFlag(flags, 'cpu');
+  let { workers, assumed } = commandWorkers(command) ?? { workers: undefined, assumed: 0 };
+  if (!assumed) {
+    return {
+      parallel: numberFlag(flags, 'parallel') ?? workers,
+      argv: command,
+    };
+  }
+  let share = Math.max(1, Math.floor(stated ?? assumedCpuShare(operations.policy(), operations.signals().cpu.count)));
+  let limited = assumed > share ? limitWorkers(command, share) : null;
+  if (assumed > share) {
+    say(limited
+      ? `the command does not state its workers: limited to ${share}`
+      : `the command does not state its workers and cannot be told here: ${share} cores are reserved, it may start more`);
+  }
+  return {
+    parallel: numberFlag(flags, 'parallel') ?? Math.max(workers, Math.min(assumed, share)),
+    argv: limited ?? command,
+  };
+}
+
+/**
  * @param {Record<string, string|boolean>} flags
  * @param {string[]} command
  * @returns {Promise<number>} exit status
@@ -174,11 +209,13 @@ async function runCommand(flags, command) {
   let grace = numberFlag(flags, 'cleanup-grace');
   let notice = numberFlag(flags, 'queue-notice');
   let idle = numberFlag(flags, 'idle-timeout');
+  let { parallel, argv } = commandParallelism(flags, command, operations);
   let result = await runOperation({
-    argv: command,
+    argv,
+    namedArgv: command,
     profile: typeof flags.profile === 'string' ? flags.profile : 'light-test',
     overrides: {
-      parallel: numberFlag(flags, 'parallel'),
+      parallel,
       cpu: numberFlag(flags, 'cpu'),
       ramMb: numberFlag(flags, 'ram-mb'),
       gpu: numberFlag(flags, 'gpu'),
@@ -192,6 +229,7 @@ async function runCommand(flags, command) {
     label: typeof flags.label === 'string' ? flags.label : null,
     priority: priorityOrdinal(flags.priority),
     nested: flags.nested === true,
+    insideParent: true,
     key: typeof flags.key === 'string' ? flags.key : null,
     retryable: flags.retryable === true,
     ports: listFlag(flags, 'ports')?.map(Number),
@@ -219,6 +257,7 @@ async function runCommand(flags, command) {
       else if (event.type === 'duplicate') say(`lease ${event.leaseId} with the same key is ${event.state}; not running it again`);
       else if (event.type === 'draining') say(`cancel waits for ${event.consumers} consumer(s) of the shared service`);
       else if (event.type === 'cancelled_waiting') say('cancelled while waiting; not started');
+      else if (event.type === 'lease_lost') say('the reservation was lost; the command does not run without one');
       else if (event.type === 'spawn_error') say(`could not start: ${event.message}`);
     },
   });
@@ -317,6 +356,10 @@ async function cancelCommand(flags, positional) {
   }
   if (result.state === 'orphaned') {
     let stop = await stopOrphanedTree(result.lease, () => readProcessTable());
+    if (stop.cleanup?.remaining) {
+      say(`${stop.cleanup.remaining} process(es) under the group of ${id} still run; a group that is not proven to belong to the operation gets no signal`);
+      return 1;
+    }
     say(stop.stopped ? `stopped the orphaned tree of ${id}` : `the tree of ${id} has already ended`);
     return 0;
   }

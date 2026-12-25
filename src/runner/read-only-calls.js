@@ -9,7 +9,7 @@
 import { isProjectGraphMcpRead } from './project-graph-reads.js';
 import { BOARD_TOOL } from './read-only-shell.js';
 
-export { gitHistoryWrite, isReadOnlyCheckCommand, isReadOnlyCommand, readCommandResources } from './read-only-shell.js';
+export { gitHistoryWrite, isReadOnlyCheckCommand, isReadOnlyCommand, isWrappedCheckCommand, readCommandResources } from './read-only-shell.js';
 
 // MCP tools an orchestrate-only stage may call: reads by name, and the board actions that read or delegate.
 const READ_ONLY_MCP_TOOL = /^(get|list|read|search|find|discover|describe|recall|download)(_|$)/;
