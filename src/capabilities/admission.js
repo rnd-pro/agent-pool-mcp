@@ -128,7 +128,7 @@ export async function admitInline({ operations, resource, key, labels, abort, re
   let heartbeatMs = Math.min(policy.heartbeatMs, recheckMs);
   while (lease && lease.state === 'waiting') {
     if (abort?.aborted || lease.cancelRequestedAt) {
-      await operations.release(lease.leaseId, { exitReason: 'cancelled_waiting' });
+      await operations.release(lease.leaseId, { exitReason: 'cancelled_waiting' }, holder);
       return {
         lease,
         cancelled: true,
@@ -168,7 +168,7 @@ export async function admitInline({ operations, resource, key, labels, abort, re
 }
 
 /**
- * Run an inline adapter under a granted lease: heartbeat, stop on a lease cancel, abort or timeout, then
+ * Run an inline adapter under a granted lease, which stays reserved while this process lives: heartbeat, stop on a lease cancel, abort or timeout, then
  * release the lease with the outcome.
  *
  * @template T
@@ -179,7 +179,7 @@ export async function admitInline({ operations, resource, key, labels, abort, re
  * @param {AbortSignal} [options.abort]
  * @param {number} [options.recheckMs]
  * @param {(signal: AbortSignal) => Promise<T>} options.run
- * @returns {Promise<{value?: T, error?: Error, stop: 'cancelled'|'timeout'|null, execMs: number}>}
+ * @returns {Promise<{value?: T, error?: Error, stop: 'cancelled'|'timeout'|'lease_lost'|null, execMs: number}>}
  */
 export async function runUnderLease({ operations, lease, timeoutMs, abort, recheckMs = 1000, run }) {
   let controller = new AbortController();
@@ -192,12 +192,25 @@ export async function runUnderLease({ operations, lease, timeoutMs, abort, reche
   let onAbort = () => halt('cancelled');
   if (abort?.aborted) halt('cancelled');
   abort?.addEventListener('abort', onAbort, { once: true });
+  let { holder } = lease;
+  let startedAt = Date.now();
+  let running = await operations.markRunning(lease.leaseId, null, startedAt, {
+    holder,
+    heldUntil: startedAt + timeoutMs,
+  });
+  if (!running) {
+    abort?.removeEventListener('abort', onAbort);
+    return {
+      stop: 'lease_lost',
+      execMs: 0,
+    };
+  }
   let timer = setTimeout(() => halt('timeout'), timeoutMs);
   let heartbeat = setInterval(async () => {
-    let current = await operations.heartbeat(lease.leaseId).catch(() => null);
-    if (current?.cancelRequestedAt) halt('cancelled');
+    let current = await operations.heartbeat(lease.leaseId, { holder }).catch(() => undefined);
+    if (current === null) halt('lease_lost');
+    else if (current?.cancelRequestedAt) halt('cancelled');
   }, Math.min(operations.policy().heartbeatMs, recheckMs));
-  let startedAt = Date.now();
   let outcome;
   try {
     outcome = {
@@ -212,15 +225,17 @@ export async function runUnderLease({ operations, lease, timeoutMs, abort, reche
     clearInterval(heartbeat);
     abort?.removeEventListener('abort', onAbort);
   }
-  let execMs = Date.now() - startedAt;
-  let exitReason = stop ?? (outcome.error ? 'failed' : 'success');
+  let exitedAt = Date.now();
+  let stopped = stop;
+  let exitReason = stopped ?? (outcome.error ? 'failed' : 'success');
   await operations.release(lease.leaseId, {
     exitReason,
     exitCode: exitReason === 'success' ? 0 : null,
-  });
+    exitedAt,
+  }, holder);
   return {
     ...outcome,
-    stop,
-    execMs,
+    stop: stopped,
+    execMs: exitedAt - startedAt,
   };
 }

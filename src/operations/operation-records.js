@@ -154,6 +154,7 @@ export function historyEntry(lease, result, now) {
     exitCode: Number.isInteger(result.exitCode) ? result.exitCode : null,
     signal: result.signal ?? null,
     exitReason: result.exitReason,
+    cancelRequested: Boolean(lease.cancelRequestedAt),
     commit: result.commit ?? null,
     startCommit: result.startCommit ?? null,
     commandHash: result.commandHash ?? null,

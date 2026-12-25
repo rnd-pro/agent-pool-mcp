@@ -340,22 +340,25 @@ export class OperationLedger {
   }
 
   /**
-   * The holder started the granted operation's process tree.
+   * The holder started the granted operation.
    * @param {string} leaseId
-   * @param {{rootPid: number, pgid: number, startedAt: number, name: string, identity: object}} tree
+   * @param {{rootPid: number, pgid: number, startedAt: number, name: string, identity: object}|null} tree
    * @param {number} [spawnedAt] when the root was spawned (the run time starts here)
-   * @returns {Promise<object|null>}
+   * @param {{holder?: object, heldUntil?: number}} [run] a run inside the holder's own process has no tree; missed
+   *   heartbeats do not end its lease before `heldUntil` while that process lives
+   * @returns {Promise<object|null>} null when the holder has no such lease: the run has no reservation
    */
-  async markRunning(leaseId, tree, spawnedAt) {
+  async markRunning(leaseId, tree, spawnedAt, { holder, heldUntil } = {}) {
     let { value } = await this.transact((operations, { now }) => {
       let lease = operations[leaseId];
-      if (!lease) return null;
+      if (!lease || (holder && !isSameHolder(lease.holder, holder))) return null;
       lease.state = 'running';
       lease.startedAt = spawnedAt ?? now;
-      lease.process = {
+      lease.process = tree ? {
         ...tree,
         descendants: [],
-      };
+      } : null;
+      if (heldUntil) lease.heldUntil = heldUntil;
       lease.heartbeatAt = now;
       lease.updatedAt = now;
       return structuredClone(lease);
@@ -384,12 +387,13 @@ export class OperationLedger {
    * Release a lease and record its history entry.
    * @param {string} leaseId
    * @param {{exitReason: string, exitCode?: number|null, signal?: string|null, exitedAt?: number|null, cleanedAt?: number|null, usage?: object|null, cleanup?: object|null, commit?: string|null, startCommit?: string|null, commandHash?: string|null}} result
-   * @returns {Promise<object|null>} the history entry
+   * @param {object} [holder] release only a lease this holder still has: another request may have adopted it
+   * @returns {Promise<object|null>} the history entry, or null when there was nothing to release
    */
-  async release(leaseId, result) {
+  async release(leaseId, result, holder) {
     let { value } = await this.transact((operations, { now, history }) => {
       let lease = operations[leaseId];
-      if (!lease) return null;
+      if (!lease || (holder && !isSameHolder(lease.holder, holder))) return null;
       delete operations[leaseId];
       let entry = historyEntry(lease, result, now);
       history.push(entry);

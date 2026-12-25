@@ -181,10 +181,22 @@ async function readCommit({ cwd, leaseId, operations, heartbeatMs, abort }) {
  * @returns {Promise<OperationResult>}
  */
 export async function execute(context) {
-  let { argv, cwd, env, stdio, leaseId, operations, readTable, timeoutMs, cleanupGraceMs, heartbeatMs, sampleMs, abort, onEvent, adopted, commandHash } = context;
+  let { argv, cwd, env, stdio, leaseId, holder, operations, readTable, timeoutMs, cleanupGraceMs, heartbeatMs, sampleMs, abort, onEvent, adopted, commandHash } = context;
   let start = await readCommit(context);
-  if (start.cancelled) {
-    let entry = await operations.release(leaseId, { exitReason: 'cancelled_waiting' });
+  let held = await operations.heartbeat(leaseId, { holder });
+  if (!held) {
+    onEvent({
+      type: 'lease_lost',
+      leaseId,
+    });
+    return {
+      ...emptyResult(leaseId, 'lease_lost'),
+      exitCode: EXIT_NOT_STARTED,
+      adopted,
+    };
+  }
+  if (start.cancelled || held.cancelRequestedAt) {
+    let entry = await operations.release(leaseId, { exitReason: 'cancelled_waiting' }, holder);
     onEvent({
       type: 'cancelled_waiting',
       leaseId,
@@ -238,7 +250,30 @@ export async function execute(context) {
     identity,
     descendants: [],
   };
-  await operations.markRunning(leaseId, tree, spawnedAt);
+  let refused = null;
+  let running = await operations.markRunning(leaseId, tree, spawnedAt, { holder }).catch((error) => {
+    refused = error;
+    return null;
+  });
+  if (!running) {
+    // Nothing runs without a reservation: the tree that was just started stops again.
+    onEvent({
+      type: 'lease_lost',
+      leaseId,
+    });
+    let cleanup = await cleanupTree(tree, readTable, cleanupGraceMs, Date.now());
+    if (!cleanup.remaining) await exited;
+    if (refused) {
+      await operations.release(leaseId, { exitReason: 'cancelled' }, holder).catch(() => null);
+      throw refused;
+    }
+    return {
+      ...emptyResult(leaseId, 'lease_lost'),
+      exitCode: EXIT_CANCELLED,
+      cleanup,
+      adopted,
+    };
+  }
   onEvent({
     type: 'started',
     leaseId,

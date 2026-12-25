@@ -139,6 +139,13 @@ export async function inlineAttempt(context, adapter, record, { operations, dir,
     execMs: run.execMs,
     isolation,
   };
+  if (run.stop === 'lease_lost') {
+    return {
+      ...base,
+      status: 'failed',
+      error: 'The operation lease was lost; nothing runs without a reservation.',
+    };
+  }
   if (run.stop) {
     return {
       ...base,

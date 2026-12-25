@@ -52,7 +52,9 @@ export function identityLost(holder, writtenAt, { table, pidExists }) {
  * @returns {string|null}
  */
 function holderLost(lease, context) {
-  let expired = context.now - (lease.heartbeatAt ?? lease.requestedAt) > context.policy.heartbeatMs * HEARTBEAT_EXPIRY_PERIODS;
+  // A run inside a busy holder may miss heartbeats; the process itself still answers for it.
+  let held = context.now < (lease.heldUntil ?? 0);
+  let expired = !held && context.now - (lease.heartbeatAt ?? lease.requestedAt) > context.policy.heartbeatMs * HEARTBEAT_EXPIRY_PERIODS;
   if (expired) return 'heartbeat expired';
   if (lease.host && lease.host !== context.host) return null;
   return identityLost(lease.holder, lease.updatedAt ?? lease.requestedAt, context);
