@@ -14,7 +14,7 @@ import os from 'node:os';
 import { hostSignalReader, parseDarwinVmStatAvailableBytes } from '../operations/host-signals.js';
 import { memoryConstraint } from '../operations/lease-scheduler.js';
 import { agentAdmissionMode, readHostResourcesPolicy } from '../operations/profiles.js';
-import { ERROR_TEXT, OVERLOADED, recordProviderObservation } from './provider-availability.js';
+import { ERROR_TEXT, LONGEST_WAIT_MS, OVERLOADED, recordProviderObservation } from './provider-availability.js';
 
 export { parseDarwinVmStatAvailableBytes };
 
@@ -464,19 +464,22 @@ const QUOTA_ERROR = /\b(?:too many requests|resource[ _]exhausted|quota[ _](?:ex
 const RATE_LIMIT_STATUS = /^(?:error:\s*)?rate[ _-]?limit[.!]?\s*$/im;
 const HTTP_OVERLOAD = new RegExp(HTTP_THROTTLE.source.replace('429', '529'), 'im');
 const OVERLOAD_ERROR = /\boverloaded_error\b|\b529 overloaded\b/i;
-const OUT_OF_CREDITS = /\bout of credits\b|\bcredit balance is too low\b|\binsufficient[ _](?:quota|credits|balance)\b|\bexceeded your current quota\b/i;
+const OUT_OF_CREDITS = /\bout of (?:usage )?credits\b|\bcredit balance is too low\b|\binsufficient[ _](?:quota|credits|balance)\b|\bexceeded your current quota\b/i;
 // A limit with one of these ends by itself, also when its text speaks of the plan and the billing.
 const ENDS_BY_ITSELF = /\bresource[ _]exhausted\b|\bresets?(?:_at)?\b|retry[ _-]?(?:delay(?:ms)?|after)[:"'\s\\]*(?:\d|[a-z]{3}, \d)|\b(?:re)?try(?: again)?\s+(?:in|at|on)\s+(?:an?\b|\d|\w+ \d)/i;
 const LOG_PREFIX = /^(?:\d{4}-\d\d-\d\dT\S+\s+)?(?:ERROR\s+[\w:.]+:\s+|\[error\]\s*)?/i;
 const OWN_PREFIX = /^(?:(?:(?:api|llm|provider|http) ?)?error(?: code)?(?::\s*|\s+(?=\d{3}\b))|llm request failed:\s*)+/i;
-const OWN_ERROR = /^(?:\{|http\b|status\b|429\b|529\b|you(?:['’]ve hit| have (?:hit|exceeded|no|run out)|['’]re out| are out| exceeded)\b|your (?:workspace|organization|account|plan|credit|quota|usage)\b|credit balance\b|(?:rate|usage)[ _-]limit|quota\b|resource[ _]exhausted|too many requests|insufficient|overloaded)/i;
-const QUOTED_FAILURE = /\b(?:tests?|expected|assert\w*|command failed)\b/i;
-const NOTICE = /^(?:npm (?:notice|warn)\b|\(node:\d+\)|\(Use `node --trace)/i;
+const OWN_ERROR = /^(?:\{|http\b|status\b|429\b|529\b|you(?:['’]ve hit| have (?:hit|exceeded|no|run out)|['’]re out| are out| exceeded)\b|your (?:workspace|organization|account|plan|credit|quota|usage)\b|credit balance\b|(?:claude (?:ai )?)?usage limit|rate[ _-]limit|(?:\d+-hour|daily|weekly|monthly|session) limit reached|out of (?:usage credits|credits|extra usage)\b|quota\b|resource[ _]exhausted|too many requests|insufficient|overloaded)/i;
+const QUOTED_FAILURE = /\bcommand failed\b|\bassert\w*|\bexpected (?:\d|status|to\b)|\b(?:npm|pnpm|yarn|npx) (?:run )?test|\btests? (?:log|output|run|suite|case|failed)\b/i;
+const NOTICE = /^(?:npm (?:notice|warn)\b|\(node:\d+\)|\(Use `node --trace|(?:an? )?(?:new )?(?:update|version)\b.*\bavailable\b|(?:checking for|downloading|installing) ?(?:updates?)?\s*(?:\.{3}|…))/i;
 const DEFAULT_RATE_LIMIT_MS = 60_000;
 const MAX_TEXT_WAIT_MS = 15 * 60_000;
-const USAGE_LIMIT = /\busage limit\b|\bhit your (?:[\w-]+ ){0,3}limit\b/i;
+const USAGE_LIMIT = /\busage limit\b|\bhit your (?:[\w'’-]+ ){0,3}limit\b|\b(?:\d+-hour|daily|weekly|monthly|session) limit reached\b|\bout of extra usage\b/i;
 const RELATIVE_RESET = /(?:resets?|(?:re)?try(?: again)?)\s+in\s+(?:(\d+)\s*d[a-z]*)?[\s,]*(?:(\d+)\s*h[a-z]*)?[\s,]*(?:(\d+)\s*m(?!s)[a-z]*)?[\s,]*(?:(\d+(?:\.\d+)?)\s*s[a-z]*)?/i;
 const CLOCK_RESET = /try again at (?:([a-z]{3,9} \d{1,2})(?:st|nd|rd|th)?,? (\d{4}),? )?((\d{1,2}):(\d{2})\s*([AP])M)/i;
+// Only a bare time, alone or with its zone: a day or an abbreviation behind it names another moment.
+const DAY_RESET = /\bresets?(?: at)? (\d{1,2})(?::(\d{2}))?\s*([ap])m(?=\s*(?:\(([^)]*)\)|[.;·∙•|"\n]|$))/i;
+const ZONE = /^(?:UTC|[A-Z][A-Za-z]+(?:\/[\w+-]+)+)$/;
 const DAY_MINUTES = 24 * 60;
 const RECENT_MINUTES = 60;
 // A clock time names a whole minute: wait until it is over, and a little longer.
@@ -525,6 +528,35 @@ function clockWaitMs([, day, year, clock, hour, minute, half], now) {
   return wait > 0 ? wait : DEFAULT_RATE_LIMIT_MS;
 }
 
+function minutesOfDay(at, timeZone) {
+  let parts = new Intl.DateTimeFormat('en-US', { timeZone, hour: 'numeric', minute: 'numeric', hourCycle: 'h23' }).formatToParts(at);
+  let read = type => Number(parts.find(part => part.type === type).value);
+  return read('hour') * 60 + read('minute');
+}
+
+/**
+ * The wait until the next time of day a text such as "resets 3:30pm (Europe/Berlin)" names. Null when that is not
+ * certain: no such time or zone, a clock change on the way, or a time that has just passed, so the text is old.
+ *
+ * @param {string} text
+ * @param {number} now
+ * @returns {number|null}
+ */
+function dayResetWaitMs(text, now) {
+  let [, hour, minute = '0', half, zone] = text.match(DAY_RESET) ?? [];
+  if (!hour || Number(hour) < 1 || Number(hour) > 12 || Number(minute) > 59 || (zone !== undefined && !ZONE.test(zone))) return null;
+  let named = (Number(hour) % 12 + (half.toLowerCase() === 'p' ? 12 : 0)) * 60 + Number(minute);
+  try {
+    let ahead = (named - minutesOfDay(now, zone) + DAY_MINUTES) % DAY_MINUTES;
+    let at = now - now % 60_000 + ahead * 60_000;
+    if (ahead >= DAY_MINUTES - RECENT_MINUTES || minutesOfDay(at, zone) !== named) return null;
+    return at + CLOCK_MARGIN_MS - now;
+  } catch (error) {
+    if (error instanceof RangeError) return null;
+    throw error;
+  }
+}
+
 /**
  * @param {string} text
  * @param {number} [now]
@@ -548,7 +580,9 @@ export function parseRetryDelayMs(text, now = Date.now()) {
     let wait = clockWaitMs(clock, now);
     if (wait > 0) return wait;
   }
-  let reset = text.match(/reset(?:s|_at|s_at)?[^0-9]{0,12}(\d{10,13})\b/i);
+  let dayReset = dayResetWaitMs(text, now);
+  if (dayReset !== null) return dayReset;
+  let reset = text.match(/reset(?:s|_at|s_at)?[^0-9]{0,12}(\d{10,13})\b/i) ?? text.match(/\blimit reached\|(\d{10,13})\b/i);
   if (!reset) return null;
   let raw = Number(reset[1]);
   let at = raw < 1e12 ? raw * 1000 : raw;
@@ -569,7 +603,7 @@ function limitOf(text) {
   if (isOutOfCredits(text)) return { until: null, kind: 'credits' };
   if (isOverloadDiagnostic(text) || !(isRateLimitDiagnostic(text) || OUT_OF_CREDITS.test(text))) return undefined;
   let waitMs = parseRetryDelayMs(text);
-  return { until: waitMs === null ? null : Date.now() + waitMs };
+  return { until: waitMs > 0 && waitMs < LONGEST_WAIT_MS ? Date.now() + waitMs : null };
 }
 
 /**
@@ -584,6 +618,14 @@ export function ownError(text) {
   let last = String(text ?? '').trimEnd().split(/\r?\n(?=\S)/).findLast(entry => !NOTICE.test(entry)) ?? '';
   last = last.replace(LOG_PREFIX, '');
   return OWN_ERROR.test(last.replace(OWN_PREFIX, '')) && !QUOTED_FAILURE.test(last.split('\n')[0]) ? last : '';
+}
+
+/**
+ * @param {string} text
+ * @returns {boolean} whether each line is a notice of the CLI or its tools about themselves
+ */
+export function isNotice(text) {
+  return text.split('\n').every(line => !line.trim() || NOTICE.test(line.trim()));
 }
 
 /**

@@ -10,22 +10,25 @@ import { isOutOfCredits, isRateLimitDiagnostic } from '../runner/process-manager
  * Classify error text and return a retry hint for the calling agent.
  * @param {string} errorText
  * @param {string|null} [provider] CLI used by the failed attempt
- * @param {boolean} [hasNextProfile] whether the resource group has a profile that was not tried
+ * @param {object} [run]
+ * @param {boolean} [run.hasNextProfile] whether the resource group has a profile that was not tried
+ * @param {import('../runner/process-manager.js').ProviderLimitReport} [run.providerLimit] the limit the run ended on: it comes before the text
  * @returns {string} Retry instruction
  */
-export function classifyError(errorText, provider = null, hasNextProfile = false) {
+export function classifyError(errorText, provider = null, { hasNextProfile = false, providerLimit } = {}) {
   let lower = errorText.toLowerCase();
 
-  if (lower.includes('bootstrap stalled') || lower.includes('no substantive jsonl event')) {
-    return '🔄 **Bootstrap stalled.** Retry the task; if it repeats, inspect Codex CLI auth, stale session state, and the runner stderr.';
-  }
-  if (isOutOfCredits(errorText)) {
+  if (providerLimit ? providerLimit.kind === 'credits' : isOutOfCredits(errorText)) {
     return hasNextProfile
       ? 'The provider account has no credits left, and this run was not moved to the next profile of its resource group by itself. Check what it did, then continue with that profile.'
       : 'The provider account has no credits left and no profile of the resource group could take the work. A person must add credits or choose another provider; waiting does not help.';
   }
-  if (isRateLimitDiagnostic(errorText)) {
-    return '🔄 **Rate limited.** Check the provider reset time and task status before retrying.';
+  if (providerLimit || isRateLimitDiagnostic(errorText)) {
+    let end = providerLimit?.until ? ` The provider is held back until ${new Date(providerLimit.until).toISOString()}.` : '';
+    return `🔄 **Rate limited.**${end} Check the provider reset time and task status before retrying.`;
+  }
+  if (lower.includes('bootstrap stalled') || lower.includes('no substantive jsonl event')) {
+    return '🔄 **Bootstrap stalled.** Retry the task; if it repeats, inspect Codex CLI auth, stale session state, and the runner stderr.';
   }
   if (lower.includes('network') || lower.includes('econnrefused') || lower.includes('econnreset') || lower.includes('etimedout') || lower.includes('fetch failed') || lower.includes('socket hang up')) {
     return '🔄 **Network error.** Check connectivity and retry the task. This is usually transient.';

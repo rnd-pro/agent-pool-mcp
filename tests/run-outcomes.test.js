@@ -616,7 +616,19 @@ describe('the end of a run', () => {
   );
   let RESET = 'HTTP 429 Too Many Requests, Retry-After: 7200';
   let QUOTA = 'You exceeded your current quota, please check your plan and billing details.';
+  let IN_THREE_HOURS = new Date(Date.now() + 3 * 3_600_000);
+  let CLOCK = IN_THREE_HOURS.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }).replace(/\s/, '').toLowerCase();
   const LIMITS = [
+    ...['5-hour limit reached', 'weekly limit reached', 'session limit reached', 'Claude usage limit reached',
+      "You're out of extra usage", "You've hit your monthly spend limit · /usage-credits to raise it",
+      'Claude AI usage limit reached|1700000000', '5-hour limit reached ∙ resets Dec 28 at 3pm',
+    ].map(text => ['claude', refused(text), 'limit']),
+    ['claude', refused(`Claude AI usage limit reached|${Math.floor(IN_THREE_HOURS / 1000)}`), 'clock'],
+    ['claude', refused(`5-hour limit reached ∙ resets ${CLOCK}`), 'clock'],
+    ['claude', refused(`You've hit your session limit · resets ${CLOCK} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`), 'clock'],
+    ['claude', stderr(`Claude usage limit reached. Your limit will reset at ${CLOCK}.`), 'clock'],
+    ...["You're out of usage credits. Run /usage-credits to keep going", 'Your organization is out of usage credits.', 'Error: out of credits',
+    ].map(text => ['claude', refused(text), 'credits']),
     ['claude', refused("You've hit your session limit"), 'limit'],
     ['claude', refused('API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Rate limit exceeded"}}'), 'limit'],
     ['claude', refused(`API Error: 429 ${RESET}`), 'reset'],
@@ -655,6 +667,7 @@ describe('the end of a run', () => {
       let minutes = (refusal.until - Date.now()) / 60_000;
       let [least, most] = {
         reset: [118, 120],
+        clock: [175, 182],
         limit: [4, 5],
         short: [0.3, 0.65],
       }[expected];
@@ -675,7 +688,9 @@ describe('the end of a run', () => {
   });
 
   it('records no limit that an answer or the output of a tool only mentions', async () => {
-    let text = 'The test log says: HTTP 429 Too Many Requests, rate limit exceeded, out of credits';
+    let text = `The test log says: HTTP 429 Too Many Requests, rate limit exceeded, out of credits. 5-hour limit reached ∙ resets 3pm
+weekly limit reached, session limit reached, Claude AI usage limit reached|${Math.floor(IN_THREE_HOURS / 1000)}
+You're out of extra usage. You've hit your monthly spend limit. You're out of usage credits`;
     let quoting = {
       codex: print(
         { type: 'turn.started' },
@@ -768,6 +783,22 @@ describe('the end of a run', () => {
       assert.match(await hint(refusedNext.taskId), /A person must add credits/);
     } finally {
       process.env.PATH = PATH;
+    }
+    fs.rmSync(AVAILABILITY, { force: true });
+  });
+
+  it('names the limit of a failed run in its hint, whatever its text says', async () => {
+    let quota = { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: Math.floor(IN_THREE_HOURS / 1000), rateLimitType: 'five_hour' } };
+    for (let body of [print(quota) + refused('Something else'), refused('weekly limit reached')]) {
+      fs.rmSync(AVAILABILITY, { force: true });
+      stub('claude', `${body} process.exitCode = 1;`);
+      let taskId = await start(CLAUDE);
+      let task = getTask(taskId);
+      await until(() => task.status !== 'running', 'the task ended');
+      assert.ok(task.result.providerLimit.until > Date.now(), body);
+      let hint = (await call('get_task_result', { task_id: taskId })).content[0].text;
+      assert.match(hint, /Rate limited/);
+      assert.doesNotMatch(hint, /You can retry the task/);
     }
     fs.rmSync(AVAILABILITY, { force: true });
   });

@@ -170,6 +170,8 @@ describe('provider waits of a failed run', () => {
       'LLM request failed: 429 Too Many Requests',
       'Error: 429 {"error":{"type":"rate_limit_error"}}',
       "You've hit your usage limit.",
+      'Error: Rate limit exceeded, test the connection later',
+      '5-hour limit reached',
     ]) assert.equal(named(text), true, text);
     for (let text of [
       'Error: Command failed: npm test: got HTTP 429 Too Many Requests',
@@ -178,6 +180,24 @@ describe('provider waits of a failed run', () => {
       'Error: connection lost\nHTTP 429 Too Many Requests (from test log)',
       'AssertionError: rate limit exceeded should answer 429',
     ]) assert.equal(named(text), false, text);
+  });
+
+  it('reads a time of day only where it is certain', () => {
+    let at = Date.parse('2026-06-15T12:10:00Z');
+    let minutes = text => {
+      let wait = parseRetryDelayMs(text, at);
+      return wait === null ? null : Math.floor(wait / 60_000);
+    };
+    assert.equal(minutes('resets 3pm (UTC)'), 171);
+    assert.equal(minutes('resets 3:30pm (UTC)'), 201);
+    assert.equal(minutes('Your limit will reset at 3pm (Europe/Berlin).'), 51);
+    assert.equal(minutes('resets 1am (UTC)'), 771);
+    for (let text of ['resets 12pm (UTC)', 'resets 13pm (UTC)', 'resets 3:75pm (UTC)', 'resets 3pm (PST)', 'resets 3pm (Mars/Base)',
+      'resets 3pm EST', 'resets Jun 18 at 3pm', 'resets 3pm Monday', 'limit reached|1700000000']) assert.equal(minutes(text), null, text);
+    // A clock change on the way: 2:30 does not exist on that night.
+    assert.equal(parseRetryDelayMs('resets 2:30am (America/New_York)', Date.parse('2026-03-08T05:00:00Z')), null);
+    let far = Math.floor(Date.now() / 1000) + 9 * 86_400;
+    assert.deepEqual(reportedLimit([], ownError(`Claude AI usage limit reached|${far}`)), { until: null });
   });
 
   it('takes no reset from an error the run recovered from', () => {
