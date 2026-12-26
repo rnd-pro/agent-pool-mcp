@@ -6,6 +6,7 @@
  */
 
 import { listChildrenForTask } from '../runner/process-manager.js';
+import { recordStopProof } from '../runner/result-store.js';
 import {
   groupAlive,
   processEnd,
@@ -101,9 +102,19 @@ export async function proveStop(snapshot, {
  */
 export async function stopTaskWithProof(taskId, stop, options = {}, deps = {}) {
   let snapshot = snapshotStopTargets(taskId, deps);
+  let stoppedIds = taskTree(taskId);
   let result = stop(taskId, options);
   let proof = await proveStop(snapshot, deps);
   if (proof.ended) unprovenTargets.delete(taskId);
   else unprovenTargets.set(taskId, snapshot.targets);
+  try {
+    for (let id of stoppedIds) {
+      recordStopProof(id, proof);
+      let entry = taskStore.get(id);
+      if (entry?.status === 'cancelled' && entry.result) entry.result.stop = proof;
+    }
+  } catch (error) {
+    console.error(`[agent-pool] Could not record the stop proof of ${taskId}: ${error.message}`);
+  }
   return { ...result, structuredContent: { stop: proof } };
 }

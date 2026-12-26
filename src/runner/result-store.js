@@ -62,6 +62,18 @@ export function recordSlotRelease(taskId, releasedAt, { dir = getSlotLedger().di
 }
 
 /**
+ * Add what is known about the processes of a stopped task to its record. A removed record is not recreated.
+ * @param {string} taskId
+ * @param {{ended: boolean, reason: string|null, processes: object[]}} stop
+ * @param {{dir?: string}} [options]
+ */
+export function recordStopProof(taskId, stop, { dir = getSlotLedger().dir } = {}) {
+  let record = readTaskResult(taskId, { dir });
+  if (record?.status !== 'cancelled') return;
+  writeRecord(dir, { ...record, result: { ...record.result, stop } });
+}
+
+/**
  * @param {string} taskId
  * @param {{dir?: string}} [options]
  * @returns {object|null} the persisted record, or null
