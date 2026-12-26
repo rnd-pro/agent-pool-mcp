@@ -292,12 +292,20 @@ function stripCompletedTurnTracing(stderr, warnings) {
 // An unknown transport error, an unproven echo or a failed turn remains fatal.
 function foldScopedToolFailures(stderr, records, startedAt, warnings) {
   let echoes = new Map();
+  let truncatedGuardEchoes = [];
   for (let { type, timestamp, payload } of records) {
     if (type !== "response_item" || !(Date.parse(timestamp) >= startedAt)) continue;
     if (!["custom_tool_call_output", "function_call_output"].includes(payload?.type)) continue;
     for (let part of Array.isArray(payload.output) ? payload.output : [payload.output]) {
       let text = typeof part === "string" ? part : part?.text;
-      if (typeof text !== "string" || !text.startsWith("Script error:\n")) continue;
+      if (typeof text !== "string") continue;
+      // The Code Mode result can be truncated to exactly 100 characters.
+      // Only the known orchestration guard, with matching same-turn evidence
+      // and a near-identical timestamp, can use this fallback.
+      if (text.length === 100 && text.startsWith("Command blocked by PreToolUse hook: [agent-pool run guard] The orchestrate stage plans and delegates")) {
+        truncatedGuardEchoes.push({ text, at: Date.parse(timestamp) });
+      }
+      if (!text.startsWith("Script error:\n")) continue;
       let diagnostic = text.slice("Script error:\n".length);
       if (diagnostic.includes("\n")) continue;
       let kind = /^exec_command failed: CreateProcess \{ message: /s.test(diagnostic) ? "tool" :
@@ -307,8 +315,18 @@ function foldScopedToolFailures(stderr, records, startedAt, warnings) {
   }
   return stderr.split("\n").filter(line => {
     let match = /^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+code_mode\.grpc\.callback\{[^\n]+\}:code_mode\.broker\.invoke_tool\{[^\n]*\btool_name="exec_command"\}: codex_core::tools::router: error=(.+)$/.exec(line.trim());
-    if (!match || !echoes.has(match[1])) return true;
-    warnings.add(echoes.get(match[1]) === "guard" ? GUARD_NOTICE : "A tool request failed and was reported to Codex; the turn completed. Inspect the tool result and follow-up.");
+    if (!match) return true;
+    let kind = echoes.get(match[1]);
+    if (!kind && /^Command blocked by PreToolUse hook: \[agent-pool run guard\] The orchestrate stage plans and delegates; it does not execute\. Only read-only shell commands run here\..+\. Command: .+$/.test(match[1])) {
+      let at = Date.parse(line.trim().split(/\s+/)[0]);
+      let index = truncatedGuardEchoes.findIndex(echo => match[1].startsWith(echo.text) && echo.at >= at && echo.at - at <= 1000);
+      if (index >= 0) {
+        truncatedGuardEchoes.splice(index, 1);
+        kind = "guard";
+      }
+    }
+    if (!kind) return true;
+    warnings.add(kind === "guard" ? GUARD_NOTICE : "A tool request failed and was reported to Codex; the turn completed. Inspect the tool result and follow-up.");
     return false;
   }).join("\n");
 }

@@ -509,6 +509,26 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     assert.ok(codexTurnDiagnostics(events.slice(0,1), stderr, 0, records, started).errors.length);
   });
 
+  it("recognizes only time-correlated truncated orchestration guard proof in a completed turn", () => {
+    let timestamp = "2026-12-26T04:25:17.174Z";
+    let denial = "Command blocked by PreToolUse hook: [agent-pool run guard] The orchestrate stage plans and delegates; it does not execute. Only read-only shell commands run here. Put the plan in your answer.. Command: git worktree list";
+    let header = timestamp + " ERROR code_mode.grpc.callback{session.id=test}:code_mode.broker.invoke_tool{tool_name=\"exec_command\"}: codex_core::tools::router: error=";
+    let stderr = header + denial;
+    let records = [{ type: "response_item", timestamp: "2026-12-26T04:25:17.175Z", payload: { type: "custom_tool_call_output", output: [{type: "input_text", text: denial.slice(0,100)}] } }];
+    let events = [{ type: "item.completed", item: { type: "agent_message", text: "WORKFLOW_RESULT: completed" } }, { type: "turn.completed" }];
+    let started = Date.parse(timestamp);
+    let good = codexTurnDiagnostics(events, stderr, 0, records, started);
+    assert.deepEqual(good.errors, []);
+    assert.match(good.warnings[0], /run guard blocked/);
+    const unrelated = [{...records[0],timestamp:"2026-12-26T04:25:19.000Z"}];
+    assert.ok(codexTurnDiagnostics(events, stderr, 0, unrelated, started).errors.length);
+    assert.ok(codexTurnDiagnostics(events, stderr, 0, [], started).errors.length);
+    assert.ok(codexTurnDiagnostics(events, stderr, 1, records, started).errors.length);
+    assert.ok(codexTurnDiagnostics(events, stderr+"\n"+timestamp+" ERROR transport: fatal", 0, records, started).errors.length);
+    assert.ok(codexTurnDiagnostics(events, stderr+"\n"+stderr, 0, records, started).errors.length);
+    assert.ok(codexTurnDiagnostics(events.slice(0,1), stderr, 0, records, started).errors.length);
+  });
+
   it('accepts a completed follow-up plan after the orchestrate guard denies a command', async () => {
     process.env.CODEX_RUNNER_MODE = 'follow-up-plan';
     let guardError = '2026-12-17T00:29:09.120709Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: [agent-pool run guard] The orchestrate stage plans and delegates; it does not execute. Only read-only shell commands run here.';
