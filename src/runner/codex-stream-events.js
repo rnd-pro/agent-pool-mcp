@@ -3,6 +3,7 @@
  * @module agent-pool/runner/codex-stream-events
  */
 import { reportedLimit } from './process-manager.js';
+import { sessionDiagnostics } from './session-stream.js';
 import { codexBilling, readTurnRecords, responseTokens } from './codex-turn.js';
 import { privateSessionField } from '../tools/session-fields.js';
 import { classifyDiagnostics } from './codex-diagnostics.js';
@@ -94,7 +95,7 @@ function workflowMarker(text) {
 }
 
 function settlement(events, records, startedAt, threadId, exit, tools) {
-  let { code, signal = null, timeout = null, stderrData = '' } = exit;
+  let { code, signal = null, timeout = null, stderrData = '', taskSecret } = exit;
   let evidence = invocationEvidence(records, startedAt, threadId);
   let turn = finalTurn(events);
   if (evidence.turnId) turn.id = evidence.turnId;
@@ -109,7 +110,7 @@ function settlement(events, records, startedAt, threadId, exit, tools) {
     errors.push('Codex did not complete a turn with a final assistant response.');
   }
   let diagnostics = classifyDiagnostics(stderrData, evidence, clean && !errors.length);
-  errors.push(...diagnostics.errors);
+  errors.push(...sessionDiagnostics(diagnostics.errors.join('\n'), code, taskSecret));
   if (!clean && !errors.length) {
     errors.push(`Codex exited with code ${code}. Check the CLI configuration.`);
   }
@@ -128,7 +129,7 @@ function settlement(events, records, startedAt, threadId, exit, tools) {
  * @param {object[]} events
  * @param {number} startedAt
  * @param {string|null} sessionId
- * @param {{stderrData?: string, code: number|null, signal?: string|null, timeout?: string|null}} [exit]
+ * @param {{stderrData?: string, code: number|null, signal?: string|null, timeout?: string|null, taskSecret?: string|null}} [exit]
  * @returns {object}
  */
 export function codexSnapshot(events, startedAt, sessionId, exit) {

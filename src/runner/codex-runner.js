@@ -248,7 +248,7 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
 
       let seconds = Number(config.limits.bootstrapTimeout ?? 120);
       let snapshot = codexSnapshot(events, startedAt, sessionId, {
-        code: null, timeout: 'bootstrap', stderrData,
+        code: null, timeout: 'bootstrap', stderrData, taskSecret,
       });
       let nothingStarted = !buffer.trim() && !snapshot.outcome.turn.id && !snapshot.outcome.tools.length
         && events.every(event => event.type === 'session_meta');
@@ -356,7 +356,7 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
       receiveLine(buffer);
 
       let snapshot = codexSnapshot(events, startedAt, sessionId, {
-        stderrData, code, signal, timeout: watchdog?.stopped?.reason,
+        stderrData, taskSecret, code, signal, timeout: watchdog?.stopped?.reason,
       });
       let result = {
         ...snapshot,

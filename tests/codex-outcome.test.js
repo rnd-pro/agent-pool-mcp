@@ -236,3 +236,12 @@ it('retains distinct equal commands and keeps a blocked business result separate
   assert.deepEqual(result.outcome.tools.map(tool => tool.callId), ['a', 'b']);
   assert.ok(result.outcome.tools.every(tool => tool.status === 'failed'));
 });
+
+it('shortens stderr texts and takes the task secret out of them', () => {
+  let secret = 'task-secret-value';
+  let result = snapshot(`Error: refused ${secret}\n${'Error: transport failed\n'.repeat(500)}`, { taskSecret: secret });
+  failed(result);
+  assert.match(result.errors[0], /^Error: refused \[redacted\]\n/);
+  assert.ok(result.errors.join('').length <= 2000);
+  assert.doesNotMatch(JSON.stringify(result), new RegExp(secret));
+});
