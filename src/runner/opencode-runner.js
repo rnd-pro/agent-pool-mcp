@@ -278,7 +278,7 @@ function runOpencodeAttempt({
     let resolved = false;
     let detectedSessionId = null;
     let stepCount = 0;
-    let isStepLimit = false;
+    let limitSteps = null;
 
     let watchdog = createProcessWatchdog(timeoutMs, () => {
       resolved = true;
@@ -331,7 +331,7 @@ function runOpencodeAttempt({
         stepCount++;
         if (stepCount >= config.limits.maxSteps && child.exitCode === null) {
           console.error(`[opencode-runner] Max steps reached. Stopping PID ${child.pid}`);
-          isStepLimit = true;
+          limitSteps = config.limits.maxSteps;
           killGroup(child.pid);
         }
       }
@@ -370,7 +370,7 @@ function runOpencodeAttempt({
         providerLimit: reportedLimit(events),
         totalEvents: events.length,
         // Only the last step of an answer finishes with this reason.
-        ...runLimitRecord(watchdog, signal, events.at(-1)?.part?.reason === 'stop', isStepLimit),
+        ...runLimitRecord(watchdog, signal, events.at(-1)?.part?.reason === 'stop', limitSteps),
       };
 
       if (resolved) {

@@ -3,9 +3,10 @@ import { runCeilingSeconds } from './config.js';
 
 /**
  * @typedef {object} RunLimitStop
- * @property {'inactivity'|'ceiling'} reason the limit that stopped the run
- * @property {number} limitSeconds the limit that was reached
- * @property {number} elapsedSeconds time from the start of the process to the stop
+ * @property {'inactivity'|'ceiling'|'steps'} reason the limit that stopped the run
+ * @property {number} [limitSeconds] the time limit that was reached
+ * @property {number} [elapsedSeconds] time from the start of the process to the stop at a time limit
+ * @property {number} [limitSteps] the step limit that was reached
  */
 
 /**
@@ -33,15 +34,15 @@ export function createProcessWatchdog(timeoutMs, onSoftTimeout, config, child) {
   let ceilingMs = runCeilingSeconds(config.limits.hardTimeoutMax, config) * 1000;
 
   function stopRun(reason, limitMs, elapsedMs) {
+    // It ended by itself; only a descendant still holds its output.
+    if (child.exitCode !== null) return;
     stopped = {
       reason,
       limitSeconds: limitMs / 1000,
       elapsedSeconds: Math.round(elapsedMs / 1000),
     };
-    if (child.exitCode === null) {
-      console.error(`[timeout-manager] RUN LIMIT (${reason}): stopping PID ${child.pid} after ${stopped.elapsedSeconds}s`);
-      killGroup(child.pid);
-    }
+    console.error(`[timeout-manager] RUN LIMIT (${reason}): stopping PID ${child.pid} after ${stopped.elapsedSeconds}s`);
+    killGroup(child.pid);
   }
 
   function checkRunLimit() {
@@ -90,6 +91,7 @@ export function createProcessWatchdog(timeoutMs, onSoftTimeout, config, child) {
  * @returns {string}
  */
 export function describeRunLimit(stop) {
+  if (stop.reason === 'steps') return `The run was stopped at its limit of ${stop.limitSteps} steps.`;
   return stop.reason === 'ceiling'
     ? `The run was stopped at its ${stop.limitSeconds}s ceiling after ${stop.elapsedSeconds}s.`
     : `The run was stopped after ${stop.limitSeconds}s without output (${stop.elapsedSeconds}s in total).`;
@@ -102,14 +104,14 @@ export function describeRunLimit(stop) {
  * @param {{stopped: RunLimitStop|null}|null} watchdog
  * @param {string|null} signal
  * @param {boolean} isAnswered the stream ended with the end of an answered turn
- * @param {boolean} [isStepLimit] the pool stopped the process at its step limit
+ * @param {number|null} [limitSteps] the step limit at which the pool stopped the process
  * @returns {{stopped?: RunLimitStop, signal?: string, answeredBeforeStop?: boolean}}
  */
-export function runLimitRecord(watchdog, signal, isAnswered, isStepLimit = false) {
-  let stopped = watchdog?.stopped;
+export function runLimitRecord(watchdog, signal, isAnswered, limitSteps = null) {
+  let stopped = limitSteps ? { reason: 'steps', limitSteps } : watchdog?.stopped;
   return {
     ...(stopped ? { stopped } : {}),
     ...(signal ? { signal } : {}),
-    ...(isAnswered && (stopped || isStepLimit) ? { answeredBeforeStop: true } : {}),
+    ...(isAnswered && stopped ? { answeredBeforeStop: true } : {}),
   };
 }

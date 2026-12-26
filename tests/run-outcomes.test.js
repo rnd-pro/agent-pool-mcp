@@ -29,6 +29,7 @@ const PREVIOUS = {
 
 const print = (...events) => events.map(event => `console.log(${JSON.stringify(JSON.stringify(event))});`).join('\n');
 const HOLD = 'setInterval(() => {}, 1000);';
+const POLITE = "process.on('SIGTERM', () => process.exit(0));";
 const KILLED = "setTimeout(() => process.kill(process.pid, 'SIGKILL'), 50);";
 
 function stub(name, body) {
@@ -197,6 +198,16 @@ describe('the end of a run', () => {
       assert.equal(answered.result.response, 'Answer');
     });
 
+    it(`${profile.provider}: a run limit before the answer is no success when the CLI exits with 0`, async () => {
+      loadConfig().limits.hardTimeoutMultiplier = 0.001;
+      stub(name, POLITE + PARTIAL[name] + HOLD);
+      let cut = await run(profile);
+      assert.equal(cut.status, 'error');
+      assert.match(cut.error, /The run was stopped/);
+      stub(name, POLITE + ANSWERED[name] + HOLD);
+      assert.equal((await run(profile)).status, 'done');
+    });
+
     it(`${profile.provider}: a cancelled run stays cancelled`, async () => {
       stub(name, PARTIAL[name] + HOLD);
       for (let stop of ['cancel_task', 'finish_task']) {
@@ -216,8 +227,15 @@ describe('the end of a run', () => {
       stub(name, ANSWERED[name] + HOLD);
       let task = await run(PROFILES[name]);
       assert.equal(task.status, 'done', task.error);
-      stub(name, PARTIAL[name] + HOLD);
-      assert.equal((await run(PROFILES[name])).status, 'error');
+      assert.equal(task.result.stopped?.reason, 'steps');
+      for (let body of [PARTIAL[name] + HOLD, POLITE + PARTIAL[name] + HOLD]) {
+        stub(name, body);
+        let cut = await run(PROFILES[name], { provider: 'mock' });
+        assert.equal(cut.status, 'error');
+        assert.equal(cut.error, 'The run was stopped at its limit of 1 steps.');
+        assert.deepEqual(cut.result.stopped, { reason: 'steps', limitSteps: 1 });
+        assert.equal(fallbacks(cut), 0);
+      }
     }
   });
 
@@ -243,6 +261,15 @@ describe('the end of a run', () => {
     }
     // The reported limit must not hold back the runs of the other tests.
     recordProviderObservation('codex', { rateLimit: { status: 'allowed', rateLimitType: 'usage_limit' } });
+  });
+
+  it('does not count a limit against a run that had ended by itself', async () => {
+    loadConfig().limits.hardTimeoutMultiplier = 0.001;
+    stub('kimi', `require('node:child_process').spawn('sleep', ['1.5'], { stdio: ['ignore', 'inherit', 'ignore'] }).unref();
+      ${PARTIAL.kimi}`);
+    let task = await run(PROFILES.kimi);
+    assert.equal(task.status, 'done', task.error);
+    assert.equal(task.result.stopped, undefined);
   });
 
   // Silent until it is stopped: the soft timeout comes first, the run limit directly after it.

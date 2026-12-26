@@ -389,7 +389,7 @@ export function runAntigravityStreaming({
     let resolved = false;
     let hasReceivedData = false;
     let stepCount = 0;
-    let isStepLimit = false;
+    let limitSteps = null;
     let normalizeEvent = createAntigravityStreamNormalizer();
     let pendingFailure = null;
     let violation = null;
@@ -441,7 +441,7 @@ export function runAntigravityStreaming({
         stepCount++;
         if (stepCount >= config.limits.maxSteps && child.exitCode === null) {
           console.error(`[antigravity-runner] MAX STEPS (${config.limits.maxSteps}) reached — killing PID ${child.pid}`);
-          isStepLimit = true;
+          limitSteps = config.limits.maxSteps;
           killGroup(child.pid);
         }
       }
@@ -587,7 +587,7 @@ export function runAntigravityStreaming({
         resumed: Boolean(sessionId),
         violation,
         suspended,
-        end: runLimitRecord(watchdog, signal, events.at(-1)?.type === 'result', isStepLimit),
+        end: runLimitRecord(watchdog, signal, events.at(-1)?.type === 'result', limitSteps),
       });
       if (exitedAt !== null) result.exitedAt = exitedAt;
       if (!resolved && startFreshSessionOnMissing({

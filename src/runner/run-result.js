@@ -9,6 +9,8 @@ export function isFailedRunResult(result) {
   if (result.softTimeout) return false;
   if (Array.isArray(result.errors) && result.errors.length > 0) return true;
   if (result.answeredBeforeStop && result.response) return false;
+  // A CLI can handle the stop at a limit and still exit with code 0.
+  if (result.stopped && !result.answeredBeforeStop && !result.suspended) return true;
   if ((result.signal || result.exitCode === null) && !result.suspended) return true;
   if (result.outcome) {
     let { process, turn } = result.outcome;
