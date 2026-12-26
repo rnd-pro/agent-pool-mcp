@@ -1436,7 +1436,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       // The caller's retry cap skips a run that ended here: only a limit the provider reported and the pool keeps.
       if (result) result.providerLimit = limited && refusal.reported ? { until: refusal.until } : undefined;
       let unsafeRetry = task?.status !== 'running' || (taskOpts.sessionId && task.pid)
-        || result?.stopped || result?.suspended || (result?.response && !limited)
+        || result?.stopped || result?.suspended || result?.unpackFailed || (result?.response && !limited)
         || result?.toolCalls?.length || result?.toolResults?.length;
       if (unsafeRetry || !isFailedRunResult(result) || index >= routedProfiles.length - 1) {
         return result;

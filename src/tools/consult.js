@@ -479,6 +479,10 @@ export async function consultPeer(args, defaultCwd, { guardProvider, selectRunne
         failTask(taskId, routeCheck.message ?? result.routeViolation.message, result);
         return;
       }
+      if (result?.unpackFailed) {
+        failTask(taskId, result.errors[0], result);
+        return;
+      }
       completeTask(taskId, { ...result, consultationGrant: grantKey });
       if (parentId) recordConsultation(parentId, taskId, result?.stats);
     })
