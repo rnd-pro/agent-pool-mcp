@@ -4,14 +4,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { getSlotLedger } from '../src/runner/slot-ledger.js';
 import {
   completeTask,
   createTask,
   failTask,
   finishTask,
-  getTask,
   formatTaskResult,
   getActiveTasks,
+  getTask,
   listAllTasks,
   listTaskState,
   pushTaskEvent,
@@ -296,6 +297,37 @@ describe('task results', () => {
       errors: [],
     });
     assert.equal(getTask('soft-finished-task').status, 'done');
+  });
+
+  it('reads a stored record of a version without outcome fields', () => {
+    let results = path.join(getSlotLedger().dir, 'results');
+    fs.mkdirSync(results, { recursive: true });
+    for (let [status, isError] of [['done', undefined], ['error', true]]) {
+      let taskId = `stored-${status}`;
+      fs.writeFileSync(path.join(results, `${taskId}.json`), JSON.stringify({
+        taskId,
+        status,
+        result: {
+          sessionId: 'old-session',
+          response: 'Old answer',
+          stats: null,
+          toolCalls: [],
+          toolResults: [],
+          errors: [],
+          exitCode: status === 'done' ? 0 : 1,
+          totalEvents: 3,
+        },
+        error: status === 'done' ? null : 'old failure',
+        completedAt: 1,
+      }));
+      let { structuredContent } = formatTaskResult(taskId, { structured: true });
+      assert.equal(structuredContent.status, status);
+      assert.equal(structuredContent.result.response, 'Old answer');
+      assert.equal('outcome' in structuredContent.result, false);
+      let text = formatTaskResult(taskId);
+      assert.equal(text.isError, isError);
+      assert.match(text.content[0].text, status === 'done' ? /Old answer/ : /old failure/);
+    }
   });
 
   it('persists the late result of a soft-timed-out task', () => {
