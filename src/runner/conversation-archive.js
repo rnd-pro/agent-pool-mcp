@@ -17,7 +17,7 @@ import {
   areUnchanged, beginsWith, findConversation, hasRoomFor, ignoreMissing, keepBeside, listLeftovers, moveAside, placeFile,
   putBack, readFiles, readStart, removeAside, SESSION_ID, startOf, syncFile, takeLock,
 } from './conversation-files.js';
-import { currentArchive, dropArchive, listArchives, publishArchive } from './conversation-records.js';
+import { currentArchive, dropArchive, listArchives, newestArchive, publishArchive } from './conversation-records.js';
 import { readTar, writeTar } from './tar-stream.js';
 
 export { conversationFolders, hasRoomFor, listConversations, listLeftovers } from './conversation-files.js';
@@ -166,13 +166,25 @@ async function checkArchive(archive, files, store = (_name, content) => readThro
 /**
  * @typedef {object} PackResult
  * @property {boolean} packed
- * @property {'in_use'|'changed'|'refused'|'no_space'} [reason]
+ * @property {'in_use'|'changed'|'refused'|'no_space'|'unproven'} [reason] `unproven`: the last archive cannot be used, and
+ *   the conversation in its place can lack turns of it
  * @property {number} [bytes]
  * @property {number} [packedBytes]
  */
 
 function replaced(kept) {
   return `it was written again while it was out of its place; the other files are in "${kept}" of its project folder`;
+}
+
+/**
+ * Whether a conversation file holds every turn that was packed, also when lines were added since. Only a readable record
+ * can prove it; the archive itself is not needed.
+ *
+ * @param {string} main
+ * @param {Archive} archive
+ */
+async function holdsAll(main, { sessionId, manifest }) {
+  return Boolean(manifest) && beginsWith(main, manifest.files.find(file => file.name === `${sessionId}.jsonl`));
 }
 
 /**
@@ -209,10 +221,11 @@ export async function packConversation(folders, { sessionId, project, mtimeMs },
     let bytes = before.reduce((sum, file) => sum + file.size, 0);
     if (!await hasRoomFor(folders.archive, bytes, freeBytes)) return kept('no_space');
     let archives = await listArchives(folders.archive, sessionId);
+    let current = newestArchive(archives);
+    if (current?.problem && !await holdsAll(path.join(folder, main), current)) return kept('unproven');
     // Left by a packer that was stopped before its archive had a name.
     for (let archive of archives) if (!archive.isThere) await dropArchive(archive);
     let usable = archives.filter(({ problem }) => !problem);
-    let current = currentArchive(archives);
     let start = await startOf(path.join(folder, main), before[0].size);
     let isFragment = Boolean(current) && !await beginsWith(path.join(folder, main), current.manifest.start);
     let { files, lost } = await writeArchive(folder, before, partial, usable);
@@ -353,14 +366,16 @@ async function unpackConversation(folders, { file: archive, manifest }, fragment
 /**
  * Makes sure that a packed conversation can be resumed. One that is in its place gets a new time, which makes a
  * packer that is just working on it keep it. A fragment in its place, written after it was packed, makes way for the
- * packed one. The archive always stays.
+ * packed one. The archive always stays. When the last archive cannot be used, only a conversation in its place that holds
+ * every packed turn goes on.
  *
  * @param {Folders} folders
  * @param {string} sessionId
  * @param {number} [waitMs]
  * @param {(notice: string) => void} [say] told what the run may lack
  * @returns {Promise<'present'|'diverged'|'absent'|'restored'>} `diverged`: a conversation is in its place that lacks
- *   turns of the packed one. Rejects when there was an archive and it cannot be used
+ *   turns of the packed one. Rejects when a run would lack turns of the packed one; `isArchiveThere` of the error tells
+ *   whether its archive file is
  */
 export async function restoreConversation(folders, sessionId, waitMs = LOCK_WAIT_MS, say = () => {}) {
   if (!SESSION_ID.test(sessionId) || !existsSync(folders.archive)) return 'absent';
@@ -372,30 +387,28 @@ export async function restoreConversation(folders, sessionId, waitMs = LOCK_WAIT
   };
   await touch();
   let release = await waitForLock(folders, sessionId, waitMs);
+  let current;
   try {
     for (let { sessionId: left, kind, dir } of await listLeftovers(folders)) {
       let kept = left === sessionId && kind === 'aside' ? await putBack(dir, sessionId) : null;
       if (kept) say(replaced(kept));
     }
     let folder = await touch();
-    let archives = await listArchives(folders.archive, sessionId);
-    let current = currentArchive(archives);
-    let unusable = archives.findLast(archive => archive.problem && (archive.isThere || !folder)
-      && archive.stamp > (current?.stamp ?? 0));
-    if (!current) {
-      if (!folder && unusable) throw new Error(unusable.problem);
-      if (unusable) say(`it is used as it is in its place, without a comparison with the packed one: ${unusable.problem}`);
-      return folder ? 'present' : 'absent';
-    }
-    if (unusable) say(`a later archive of it cannot be used: ${unusable.problem}`);
+    current = newestArchive(await listArchives(folders.archive, sessionId));
+    if (!current) return folder ? 'present' : 'absent';
     let main = folder && path.join(folder, `${sessionId}.jsonl`);
-    if (main && await beginsWith(main, current.manifest.start)) {
-      return await beginsWith(main, current.manifest.files.find(file => file.name === `${sessionId}.jsonl`)) ? 'present' : 'diverged';
+    if (main && await holdsAll(main, current)) return 'present';
+    if (current.problem) {
+      throw new Error(`${current.problem}${main ? '; the one in its place may lack turns' : ''}`);
     }
+    if (main && await beginsWith(main, current.manifest.start)) return 'diverged';
     if (!canPackConversations()) throw new Error('this Node.js version cannot open the archive');
     let kept = await unpackConversation(folders, current, folder);
     if (kept.length) say(`what was written after it was packed is not part of this run; it is in "${kept.join('", "')}" of its project folder`);
     return 'restored';
+  } catch (error) {
+    error.isArchiveThere = Boolean(current?.isThere);
+    throw error;
   } finally {
     release();
   }

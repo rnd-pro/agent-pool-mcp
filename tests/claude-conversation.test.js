@@ -107,6 +107,16 @@ console.log(JSON.stringify(resumed && !found
     assert.deepEqual(fs.readdirSync(dir), before);
   });
 
+  it('starts nothing when only a late line is in its place, and does not name an archive that is gone', async () => {
+    fs.writeFileSync(transcript, '{"turn":"late"}\n');
+    let dir = getPortalStatePath('conversation-archive');
+    fs.rmSync(path.join(dir, fs.readdirSync(dir).find(name => name.endsWith('.tar.zst'))));
+    let result = await run();
+    assert.deepEqual(started(), []);
+    assert.match(result.errors[0], /archive file is missing.*may lack turns/);
+    assert.doesNotMatch(result.errors[0], /is kept/);
+  });
+
   it('ends a delegated run without another profile, and goes on with the conversation once the archive is repaired', async () => {
     let { createServer } = await import('../src/server.js');
     let handler = createServer()._requestHandlers.get('tools/call');
@@ -153,7 +163,7 @@ console.log(JSON.stringify(resumed && !found
     fs.writeFileSync(archive, 'damaged');
     let failed = await delegate();
     assert.equal(failed.status, 'error');
-    assert.match(failed.error, /^Nothing was started: .* could not be unpacked\. Its archive is kept\./);
+    assert.match(failed.error, /^Nothing was started: .* could not be unpacked: .* Its archive is kept\.$/);
     assert.equal(failed.sessionId, SESSION);
     assert.deepEqual(started(), []);
     assert.deepEqual(failed.liveEvents.filter(event => event.type === 'provider_fallback'), []);
@@ -166,6 +176,31 @@ console.log(JSON.stringify(resumed && !found
       resumed: true,
       found: true,
     }]);
+  });
+
+  it('fails a consultation in the session instead of ending it with an empty answer', async () => {
+    let { consultPeer } = await import('../src/tools/consult.js');
+    let dir = getPortalStatePath('conversation-archive');
+    let consult = goOn => consultPeer({
+      context: 'Shop',
+      proposal: 'Pack the orders',
+      provider: 'claude',
+      parent_task_id: TASK,
+      wait: true,
+      ...goOn,
+    }, root);
+    let first = (await consult()).structuredContent;
+    assert.deepEqual([first.status, first.response], ['done', 'fresh']);
+    for (let name of fs.readdirSync(dir)) if (name.endsWith('.tar.zst')) fs.writeFileSync(path.join(dir, name), 'damaged');
+    let second = await consult({
+      session_id: SESSION,
+      consultation_grant: first.consultationGrant,
+    });
+    assert.equal(second.isError, true);
+    assert.equal(second.structuredContent.status, 'error');
+    assert.match(second.structuredContent.error, /could not be unpacked/);
+    assert.equal(getTask(second.structuredContent.taskId).result.unpackFailed, true);
+    assert.equal(started().length, 1);
   });
 
   it('goes on with the packed one when a fragment is in its place, and says so', async () => {

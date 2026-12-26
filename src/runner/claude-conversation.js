@@ -40,7 +40,7 @@ export async function runClaudeConversation(options) {
       say(`The saved conversation of Claude session ${sessionId} lacks turns that are in another archive or were packed before, so they can be missing in this run. Both are kept.`);
     }
   } catch (error) {
-    let reason = `Nothing was started: the packed conversation of Claude session ${sessionId} could not be unpacked. Its archive is kept. ${error.message}`;
+    let reason = `Nothing was started: the packed conversation of Claude session ${sessionId} could not be unpacked: ${error.message}.${error.isArchiveThere ? ' Its archive is kept.' : ''}`;
     console.error(`[agent-pool] ${reason}`);
     say(reason);
     return {

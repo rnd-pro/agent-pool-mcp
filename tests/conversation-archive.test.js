@@ -273,15 +273,94 @@ describe('conversation archive', () => {
     assert.equal(archivedTexts().some(text => text.includes('{"sub":1}')), true, 'the earlier side file is kept');
   });
 
-  it('resumes and packs a conversation in its place when the record of its archive is damaged', async () => {
-    await archiveModule.packConversation(folders, await conversation());
-    await archiveModule.restoreConversation(folders, SESSION);
-    let damaged = archiveFile();
-    fs.writeFileSync(recordFile(), '{"session');
-    assert.equal(await archiveModule.restoreConversation(folders, SESSION), 'present');
-    assert.equal((await archiveModule.packConversation(folders, await conversation())).packed, true);
-    assert.equal(fs.existsSync(damaged), true);
-    assert.equal(await archiveModule.restoreConversation(folders, SESSION), 'restored');
+  describe('when the last archive cannot be used', () => {
+    let main;
+    let whole;
+
+    beforeEach(() => {
+      main = path.join(project, `${SESSION}.jsonl`);
+      whole = fs.readFileSync(main, 'utf8');
+    });
+
+    let breakRecord = () => fs.writeFileSync(recordFile(), '{"session');
+    let damages = {
+      'the archive is cut off': () => fs.truncateSync(archiveFile(), 20),
+      'the record is not valid': breakRecord,
+      'the record is gone': () => fs.rmSync(recordFile()),
+      'the archive file is gone': () => fs.rmSync(archiveFile()),
+    };
+
+    function onDisk() {
+      return [folders.archive, project].map(dir => fs.readdirSync(dir).sort()
+        .map(name => [name, fs.statSync(path.join(dir, name)).isFile() ? sha256(path.join(dir, name)) : null]));
+    }
+
+    async function assertStopped() {
+      let before = onDisk();
+      await assert.rejects(archiveModule.restoreConversation(folders, SESSION));
+      let found = await conversation();
+      if (found) assert.deepEqual(await archiveModule.packConversation(folders, found), {
+        packed: false,
+        reason: 'unproven',
+      });
+      assert.deepEqual(onDisk(), before);
+    }
+
+    // An older archive with other side files stays beside the later one.
+    async function packTwice() {
+      await archiveModule.packConversation(folders, await conversation());
+      await archiveModule.restoreConversation(folders, SESSION);
+      write(`${SESSION}/subagents/agent-1.jsonl`, '{"rewritten":1}\n');
+      fs.appendFileSync(main, '{"second":1}\n');
+      await archiveModule.packConversation(folders, await conversation());
+      assert.equal(archived('.tar.zst').length, 2);
+    }
+
+    for (let [name, damage] of Object.entries(damages)) {
+      it(`stops and changes nothing with only a late line in its place and ${name}`, async () => {
+        await archiveModule.packConversation(folders, await conversation());
+        damage();
+        fs.writeFileSync(main, '{"late":1}\n');
+        await assertStopped();
+      });
+
+      it(`takes no older archive instead when ${name}`, async () => {
+        await packTwice();
+        damage();
+        await assertStopped();
+        fs.writeFileSync(main, whole);
+        await assertStopped();
+      });
+    }
+
+    for (let name of ['the archive is cut off', 'the archive file is gone']) {
+      it(`goes on with a conversation that the record proves whole, also with lines added, when ${name}`, async () => {
+        await archiveModule.packConversation(folders, await conversation());
+        await archiveModule.restoreConversation(folders, SESSION);
+        damages[name]();
+        assert.equal(await archiveModule.restoreConversation(folders, SESSION), 'present');
+        fs.appendFileSync(main, '{"more":1}\n');
+        assert.equal(await archiveModule.restoreConversation(folders, SESSION), 'present');
+        assert.equal((await archiveModule.packConversation(folders, await conversation())).packed, true);
+        assert.equal(await archiveModule.restoreConversation(folders, SESSION), 'restored');
+        assert.equal(fs.readFileSync(main, 'utf8'), `${whole}{"more":1}\n`);
+      });
+    }
+
+    it('stops a conversation in its place without a readable record', async () => {
+      await archiveModule.packConversation(folders, await conversation());
+      await archiveModule.restoreConversation(folders, SESSION);
+      breakRecord();
+      await assertStopped();
+      assert.equal(fs.readFileSync(main, 'utf8'), whole);
+    });
+
+    it('does not stop a conversation that goes on after the unpacking of a good archive', async () => {
+      await packTwice();
+      await archiveModule.restoreConversation(folders, SESSION);
+      fs.appendFileSync(main, '{"third":1}\n');
+      assert.equal(await archiveModule.restoreConversation(folders, SESSION), 'present');
+    });
   });
 
   it('keeps an archive that is there when the record of the next one cannot be written', async (t) => {

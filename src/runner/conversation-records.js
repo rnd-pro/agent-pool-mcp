@@ -110,6 +110,16 @@ export function currentArchive(archives) {
 }
 
 /**
+ * An older archive never takes the place of this one: when it cannot be used, turns are missing.
+ *
+ * @param {Archive[]} archives of one session
+ * @returns {Archive|undefined} the last one that is not known to hold a fragment
+ */
+export function newestArchive(archives) {
+  return archives.findLast(({ manifest }) => !manifest?.isFragment);
+}
+
+/**
  * Gives a finished archive its name, beside those that are there.
  *
  * @param {string} dir
