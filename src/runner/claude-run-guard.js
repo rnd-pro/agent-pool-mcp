@@ -101,6 +101,7 @@ import { consultationBuiltInTools, decideConsultationTool } from './consultation
 import { SINGLE_WRAPPED_CHECK, operationGuardRefusal } from '../operations/command-classes.js';
 import { readPortalConfig, readProjectsRoot } from '../runtime/paths.js';
 import { broadSearchRefusal, searchToolStarts } from './broad-search-guard.js';
+import { claudeShellEnv } from './shell-environment.js';
 import { processStopRefusal, readProtectedProcesses } from './process-guard.js';
 import { takeWakes } from './run-wakes.js';
 import { FOLDER_TOOLS, handedFolderRefusal, READ_DIRS_PROVIDER, readDirRules } from './read-dirs.js';
@@ -376,6 +377,8 @@ export function claudeRunControls(guard, {
 } = {}) {
   let env = {
     ...accessEnv(guard.access, slotDir),
+    // The guard names the run's suspension file, which is in the state folder.
+    ...claudeShellEnv([RUN_GUARD_ENV]),
     [RUN_GUARD_ENV]: JSON.stringify({
       ...guard,
       slotDir,

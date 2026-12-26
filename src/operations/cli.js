@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { SlotLedger } from '../runner/slot-ledger.js';
 import { getPortalStatePath } from '../runtime/paths.js';
 import { priorityOrdinal } from '../runner/priority.js';
+import { adoptRunHost } from '../runner/shell-environment.js';
 import { commandWorkers, limitWorkers } from './command-classes.js';
 import { OperationLedger } from './operation-ledger.js';
 import { runOperation } from './operation-runner.js';
@@ -192,9 +193,10 @@ function commandParallelism(flags, command, operations) {
 /**
  * @param {Record<string, string|boolean>} flags
  * @param {string[]} command
+ * @param {NodeJS.ProcessEnv} env
  * @returns {Promise<number>} exit status
  */
-async function runCommand(flags, command) {
+async function runCommand(flags, command, env) {
   if (!command.length) throw new Error('op run needs a command after --');
   let operations = ledgerFrom(flags);
   let controller = new AbortController();
@@ -213,6 +215,7 @@ async function runCommand(flags, command) {
   let result = await runOperation({
     argv,
     namedArgv: command,
+    env,
     profile: typeof flags.profile === 'string' ? flags.profile : 'light-test',
     overrides: {
       parallel,
@@ -318,7 +321,7 @@ async function printStatus(flags) {
  * @param {string[]} command
  * @returns {Promise<number>}
  */
-async function attachCommand(flags, positional, command) {
+async function attachCommand(flags, positional, command, env) {
   let shareKey = positional[0];
   if (!shareKey || !command.length) throw new Error('op attach needs a share key and a command after --');
   let controller = new AbortController();
@@ -328,6 +331,7 @@ async function attachCommand(flags, positional, command) {
   let result = await attachOperation({
     shareKey,
     argv: command,
+    env,
     operations: ledgerFrom(flags),
     readTable: () => readProcessTable(),
     taskId: typeof flags.task === 'string' ? flags.task : null,
@@ -373,17 +377,23 @@ async function cancelCommand(flags, positional) {
  */
 export async function runOpCli(args) {
   let [subcommand, ...rest] = args;
+  // The command gets the environment of the caller, without the paths this process adopts for the ledger.
+  let env = { ...process.env };
+  let release = () => {};
   try {
     let { flags, positional, command } = parseOpArgs(rest);
-    if (subcommand === 'run') return await runCommand(flags, command);
+    release = adoptRunHost();
+    if (subcommand === 'run') return await runCommand(flags, command, env);
     if (subcommand === 'status') return await printStatus(flags);
     if (subcommand === 'cancel') return await cancelCommand(flags, positional);
-    if (subcommand === 'attach') return await attachCommand(flags, positional, command);
+    if (subcommand === 'attach') return await attachCommand(flags, positional, command, env);
     process.stderr.write(`${USAGE}\n`);
     return subcommand === 'help' || subcommand === '--help' ? 0 : 2;
   } catch (error) {
     say(error.message);
     return 2;
+  } finally {
+    release();
   }
 }
 

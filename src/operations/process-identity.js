@@ -336,3 +336,37 @@ export function signalOwnedTree(tree, signal, table, { kill = (pid, sig) => proc
   }
   return result;
 }
+
+/**
+ * Is any member of the process group still alive? The group ID of a spawned process is its PID.
+ * @param {number} pid
+ * @returns {boolean}
+ */
+export function groupAlive(pid) {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+/**
+ * The end of one recorded process: ended, alive or unknown. A process that is only a zombie has ended.
+ * @param {{pid: number, identity: object|null, exists: boolean}} target
+ * @param {object} table
+ * @param {(pid: number) => boolean} isGroupAlive
+ * @returns {{pid: number, state: 'ended'|'alive'|'unknown', startedAt: number|null}}
+ */
+export function processEnd(target, table, isGroupAlive = groupAlive) {
+  let startedAt = target.identity?.startedAt ?? null;
+  let name = target.identity?.name ?? null;
+  if (!target.identity) {
+    return { pid: target.pid, state: target.exists ? 'unknown' : 'ended', startedAt, name };
+  }
+  let state = identityState(target.identity, table);
+  if (state === 'unknown') return { pid: target.pid, state: 'unknown', startedAt, name };
+  let rootEnded = state !== 'alive' || isDefunct(target.pid);
+  if (rootEnded) return { pid: target.pid, state: isGroupAlive(target.pid) ? 'alive' : 'ended', startedAt, name };
+  return { pid: target.pid, state: 'alive', startedAt, name };
+}
