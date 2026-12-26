@@ -5,6 +5,7 @@ import {
 } from '../tools/results.js';
 import { hasUnreadableLine, readSessionStream, sessionDiagnostics } from './session-stream.js';
 import { reportResumeFailure, runSessionAttempt } from './missing-session.js';
+import { onRunClosed } from './run-close.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import { createOpenCodeEnv, cleanupTmpConfig, createProviderRuntimeEnv } from './provider-config.js';
@@ -343,7 +344,7 @@ function runOpencodeAttempt({
       if (taskId && !text.startsWith('INFO ')) pushTaskStderr(taskId, text);
     });
 
-    child.on('close', (code, signal) => {
+    onRunClosed(child, { provider: 'opencode', taskId, sessionId, resolve }, (code, signal) => {
       if (watchdog) watchdog.stop();
       untrackChild(child.pid);
 

@@ -1,6 +1,7 @@
 // How delegated runs and consultations of every provider end, with stub CLIs through the MCP handler.
 import { after, before, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,10 +10,14 @@ import { processExists } from '../src/operations/process-identity.js';
 import { loadConfig, resetConfig } from '../src/runner/config.js';
 import { availabilityRefusal, recordProviderObservation } from '../src/runner/provider-availability.js';
 import { selectStreamingRunner } from '../src/runner/provider-runners.js';
+import { onRunClosed } from '../src/runner/run-close.js';
 import { createServer } from '../src/server.js';
 import { consultPeer } from '../src/tools/consult.js';
 import { createGroup } from '../src/tools/groups.js';
-import { completeTask, createTask, getTask, purgeExpiredTasks, removeTask } from '../src/tools/results.js';
+import { getBoardStore } from '../src/tools/board-store.js';
+import {
+  completeTask, createTask, failTask, getTask, purgeExpiredTasks, removeTask, setNotifyCallback,
+} from '../src/tools/results.js';
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'run-outcomes-'));
 const CODEX = {
@@ -499,6 +504,83 @@ describe('the end of a run', () => {
     // Without a session id in the output nothing is known.
     stub('claude', print({ type: 'assistant', message: { id: 'message', content: [] } }) + ANSWERED.claude);
     assert.equal((await resume('claude', 'requested-id')).result.sessionChange, undefined);
+  });
+
+  it('settles a late result also when it cannot be finished', async () => {
+    let notified = [];
+    setNotifyCallback((taskId, type, data) => notified.push([taskId, type, data]));
+    try {
+      for (let name of Object.keys(PROFILES)) {
+        let id = `unfinished-${name}`;
+        stub(name, `setTimeout(() => {\n${ANSWERED[name]}\n}, 1500);`);
+        createTask(id, 'go', null, 'yolo', ROOT);
+        let task = getTask(id);
+        completeTask(id, await selectStreamingRunner(PROFILES[name].provider, id)({
+          prompt: 'go',
+          cwd: ROOT,
+          taskId: id,
+          timeout: 1,
+        }));
+        task.onLateResult = () => {
+          throw new Error('settings are damaged');
+        };
+        await until(() => task.status !== 'running', name);
+        assert.equal(task.status, 'error');
+        assert.match(task.error, /could not be finished: settings are damaged/);
+        assert.equal(task.result.response, 'Answer');
+        assert.equal(notified.filter(([taskId, type]) => taskId === id && type === 'error').length, 1);
+        removeTask(id);
+      }
+    } finally {
+      setNotifyCallback(null);
+    }
+  });
+
+  it('fails a run whose end cannot be read, before and after its soft timeout', async () => {
+    let finish = () => {
+      throw new Error('settings are damaged');
+    };
+    createTask('unread', 'go', null, 'yolo', ROOT);
+    completeTask('unread', { softTimeout: true });
+    let child = new EventEmitter();
+    let result = await new Promise(resolve => {
+      onRunClosed(child, { provider: 'codex', taskId: 'unread', sessionId: 'asked', resolve }, finish);
+      child.emit('close', 0, null);
+    });
+    assert.deepEqual(result.errors, ['The end of the run could not be read: settings are damaged']);
+    assert.equal(result.mayHaveActed, true);
+    assert.equal(result.resumeFailure.evidence, 'uncertain');
+    assert.equal(getTask('unread').status, 'error');
+    assert.equal(getTask('unread').error, result.errors[0]);
+    removeTask('unread');
+  });
+
+  it('notifies the end of a task whose board file is damaged', () => {
+    let cwd = fs.mkdtempSync(path.join(ROOT, 'board-'));
+    let notified = [];
+    setNotifyCallback((taskId, type) => notified.push(type));
+    try {
+      for (let [id, finish] of [
+        ['board-done', () => completeTask('board-done', { response: 'Answer', errors: [], exitCode: 0 })],
+        ['board-error', () => failTask('board-error', 'broken')],
+      ]) {
+        createTask(id, 'go', null, 'yolo', cwd);
+        let store = getBoardStore(cwd);
+        store.updateNodeStatus = () => {
+          throw new Error('the board is damaged');
+        };
+        try {
+          finish();
+        } finally {
+          delete store.updateNodeStatus;
+        }
+        assert.notEqual(getTask(id).status, 'running');
+        removeTask(id);
+      }
+      assert.deepEqual(notified.filter(type => type !== 'created'), ['done', 'error']);
+    } finally {
+      setNotifyCallback(null);
+    }
   });
 
   it('completes the record of a late result and keeps the rate limit it reports', async () => {

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { trackChild, untrackChild } from './process-manager.js';
 import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
 import { reportResumeFailure } from './missing-session.js';
+import { onRunClosed } from './run-close.js';
 import { hasUnreadableLine } from './session-stream.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { createProcessWatchdog, describeRunLimit, runLimitRecord } from './timeout-manager.js';
@@ -355,7 +356,7 @@ export function runClaudeStreaming({
     child.once('exit', () => {
       exitedAt = Date.now();
     });
-    child.on('close', (code, signal) => {
+    onRunClosed(child, { provider: 'claude', taskId, sessionId, resolve }, (code, signal) => {
       if (watchdog) watchdog.stop();
       untrackChild(child.pid);
       if (hubTmpDir) {

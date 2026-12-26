@@ -6,6 +6,7 @@ import {
 } from '../tools/results.js';
 import { hasUnreadableLine, readSessionStream, sessionDiagnostics } from './session-stream.js';
 import { reportResumeFailure, runSessionAttempt } from './missing-session.js';
+import { onRunClosed } from './run-close.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import {
@@ -220,7 +221,7 @@ function runKimiAttempt({
       if (taskId) pushTaskStderr(taskId, text);
     });
 
-    child.on('close', (code, signal) => {
+    onRunClosed(child, { provider: 'kimi', taskId, sessionId, resolve }, (code, signal) => {
       if (watchdog) watchdog.stop();
       untrackChild(child.pid);
       if (kimiHomeDir) {

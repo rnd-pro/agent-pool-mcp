@@ -156,6 +156,15 @@ export function setTaskWaiting(taskId, refusal) {
   } : null;
 }
 
+// A damaged board must not keep a task from starting, ending or being reported.
+function updateBoard(taskId, entry, updates) {
+  try {
+    getBoardStore(entry.cwd).updateNodeStatus(taskId, updates);
+  } catch (error) {
+    console.error(`[agent-pool] Could not update the board for ${taskId}: ${error.message}`);
+  }
+}
+
 /**
  * Associate a PID with a task (called after spawn).
  *
@@ -167,7 +176,7 @@ export function setTaskPid(taskId, pid) {
   if (entry) {
     entry.pid = pid;
     ledgerRedeem(entry, taskId, pid);
-    getBoardStore(entry.cwd).updateNodeStatus(taskId, { status: 'running', startedAt: new Date().toISOString() });
+    updateBoard(taskId, entry, { status: 'running', startedAt: new Date().toISOString() });
     notifyTask(taskId, 'pid', { pid, meta: getTaskMeta(taskId) });
   }
 }
@@ -260,7 +269,7 @@ export function completeTask(taskId, result) {
 
   const cost = result?.stats?.cost;
   const tokens = result?.stats?.tokens?.total || result?.stats?.total_tokens;
-  getBoardStore(entry.cwd).updateNodeStatus(taskId, { status: 'done', completedAt: new Date().toISOString(), cost, tokens });
+  updateBoard(taskId, entry, { status: 'done', completedAt: new Date().toISOString(), cost, tokens });
   persistEntry(taskId, entry);
 
   notifyTask(taskId, 'done', { ...result, meta: getTaskMeta(taskId) });
@@ -281,7 +290,12 @@ export function updateTaskResult(taskId, result) {
   }
 
   if (entry.status !== 'running' || !entry.result?.softTimeout) return;
-  entry.onLateResult?.(result);
+  try {
+    entry.onLateResult?.(result);
+  } catch (error) {
+    failTask(taskId, `The late result could not be finished: ${error.message}`, result);
+    return;
+  }
   completeTask(taskId, result);
 }
 
@@ -307,7 +321,7 @@ export function failTask(taskId, errorMessage, result = null) {
     noteSlotRelease(taskId, entry);
     if (result?.sessionId) entry.sessionId = result.sessionId;
 
-    getBoardStore(entry.cwd).updateNodeStatus(taskId, { status: 'error', completedAt: new Date().toISOString() });
+    updateBoard(taskId, entry, { status: 'error', completedAt: new Date().toISOString() });
     persistEntry(taskId, entry);
 
     notifyTask(taskId, 'error', { error: errorMessage, result, meta: getTaskMeta(taskId) });

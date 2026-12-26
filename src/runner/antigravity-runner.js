@@ -11,6 +11,7 @@ import { resolvePortalUrl } from './url-resolver.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { withTeamInstructions } from './team-instructions.js';
 import { sessionDiagnostic, reportResumeFailure } from './missing-session.js';
+import { onRunClosed } from './run-close.js';
 import { createAntigravityStreamNormalizer } from './antigravity-stream.js';
 import { antigravityRunControls, countAntigravityGuardRefusals } from './antigravity-run-guard.js';
 import { readModelRouting } from './model-routing.js';
@@ -284,6 +285,8 @@ export function runAntigravityStreaming({
     let config = withRouteHardLimit(loadConfig(), hardTimeoutSeconds);
     let effectiveTimeout = timeout ?? config.limits.timeout;
     let timeoutMs = effectiveTimeout * 1000;
+    // Read once: a settings file that is damaged later must not break the reading of the output.
+    let routingPolicy = route?.model ? readModelRouting() : null;
 
     let spawnCmd;
     let spawnArgs;
@@ -404,7 +407,7 @@ export function runAntigravityStreaming({
       let verdict = observedModelVerdict(modelName, {
         route,
         subagentModel: null,
-        policy: readModelRouting(),
+        policy: routingPolicy,
       });
       if (verdict !== 'unauthorized') return;
       violation = {
@@ -556,7 +559,7 @@ export function runAntigravityStreaming({
     child.once('exit', () => {
       exitedAt = Date.now();
     });
-    child.on('close', (code, signal) => {
+    onRunClosed(child, { provider: 'antigravity', taskId, sessionId, resolve }, (code, signal) => {
       if (watchdog) watchdog.stop();
       if (child.pid) untrackChild(child.pid);
 

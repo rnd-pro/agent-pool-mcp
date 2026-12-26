@@ -4,6 +4,7 @@ import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTask
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { codexRunControls } from './codex-run-guard.js';
 import { sessionDiagnostic, reportResumeFailure } from './missing-session.js';
+import { onRunClosed } from './run-close.js';
 import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import { createProviderRuntimeEnv } from './provider-config.js';
 import { codexShellControls } from './shell-environment.js';
@@ -344,7 +345,7 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
       stderrData += chunk;
     });
 
-    child.on('close', (code, signal) => {
+    onRunClosed(child, { provider: 'codex', taskId, sessionId, resolve }, (code, signal) => {
       if (watchdog) watchdog.stop();
       stopBootstrapWatchdog();
       untrackChild(child.pid);
