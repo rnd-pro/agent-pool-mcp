@@ -65,6 +65,7 @@ import { handleResolveContext } from './tools/context-resolver.js';
 import { buildResolvedContextPackage } from './tools/context-package.js';
 import { buildDelegatePrompt } from './tools/delegate-prompt.js';
 import { createToolRouter } from './tools/toolRouter.js';
+import { stopTaskWithProof } from './tools/task-stop.js';
 import { getPortalConfigPath } from './runtime/paths.js';
 
 import { getToolDefinitions } from './tool-definitions.js';
@@ -708,11 +709,11 @@ function handleGetTaskResult(args) {
 }
 
 function handleCancelTask(args) {
-  return cancelTask(args.task_id);
+  return stopTaskWithProof(args.task_id, cancelTask);
 }
 
 function handleFinishTask(args) {
-  return finishTask(args.task_id, args);
+  return stopTaskWithProof(args.task_id, finishTask, args);
 }
 
 // An owner pause: the task stops at its next safe checkpoint (run-controls.js); a finished task is left as it is.
