@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { hasEnded, ownError, trackChild, killGroup, reportedLimit, untrackChild } from './process-manager.js';
+import { hasEnded, isNotice, ownError, trackChild, killGroup, reportedLimit, untrackChild } from './process-manager.js';
 import { getRunner, loadConfig, withRouteHardLimit } from './config.js';
 import { buildSshSpawn, parseRemotePid } from './ssh.js';
 import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
@@ -12,7 +12,7 @@ import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { withTeamInstructions } from './team-instructions.js';
 import { sessionDiagnostic, reportResumeFailure } from './missing-session.js';
 import { onRunClosed } from './run-close.js';
-import { isCutOffEvent } from './session-stream.js';
+import { isCutOffEvent, readEvent } from './session-stream.js';
 import { boundedProcessError } from './process-error.js';
 import { createAntigravityStreamNormalizer } from './antigravity-stream.js';
 import { antigravityRunControls, countAntigravityGuardRefusals } from './antigravity-run-guard.js';
@@ -138,17 +138,7 @@ function buildAntigravityArgs({
   return args;
 }
 
-function parseJsonEvent(line) {
-  let jsonStr = line.trim();
-  let braceIdx = jsonStr.indexOf('{');
-  if (braceIdx > 0) jsonStr = jsonStr.substring(braceIdx);
-  if (!jsonStr.startsWith('{')) return null;
-  try {
-    return JSON.parse(jsonStr);
-  } catch {
-    return null;
-  }
-}
+const isStreamEvent = event => typeof (event.event ?? event.type) === 'string';
 
 function extractResponse(events, plainText, deltaText) {
   let resultResponse = events.find((e) => e.type === 'result')?.response;
@@ -239,8 +229,8 @@ function buildRunResult({
     .filter((e) => e.type === 'error')
     .map((e) => e.message || JSON.stringify(e));
   if (stderrData && code !== 0) errors.push(stderrData);
-  // Text outside the event stream of a failed run is a notice of the CLI, not an answer.
-  let notice = code > 0 ? plainText.trim() : '';
+  // Other text outside the event stream can be an answer, also of a failed run.
+  let notice = code > 0 && isNotice(plainText) ? plainText.trim() : '';
 
   return {
     sessionId: initEvent?.session_id || resultEvent?.session_id || sessionId || null,
@@ -535,7 +525,7 @@ export function runAntigravityStreaming({
           }
         }
 
-        let parsed = parseJsonEvent(trimmed);
+        let parsed = readEvent(trimmed, isStreamEvent);
         if (parsed) {
           acceptLine(parsed);
           continue;
@@ -575,7 +565,7 @@ export function runAntigravityStreaming({
 
       let trimmed = buffer.trim();
       if (trimmed) {
-        let parsed = parseJsonEvent(trimmed);
+        let parsed = readEvent(trimmed, isStreamEvent);
         if (parsed) {
           acceptLine(parsed);
         } else {

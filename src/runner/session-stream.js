@@ -2,11 +2,30 @@ import { pushTaskEvent } from '../tools/results.js';
 import { boundedProcessError } from './process-error.js';
 
 /**
- * @param {string} line
- * @returns {boolean} whether a line that could not be read started as an event, so it can be the cut-off record of a tool
+ * @param {string} line that was not read as an event
+ * @returns {boolean} whether it holds the start of one, also behind other text: it can be the cut-off record of a tool
  */
 export function isCutOffEvent(line) {
-  return line.trimStart().startsWith('{');
+  return line.trimStart().startsWith('{') || line.includes('{"');
+}
+
+/**
+ * The event of one line, also when the CLI printed other text before it on that line.
+ *
+ * @param {string} line
+ * @param {(event: Record<string, any>) => boolean} isEvent
+ * @returns {Record<string, any>|null}
+ */
+export function readEvent(line, isEvent) {
+  for (let text of [line, line.slice(Math.max(0, line.indexOf('{"')))]) {
+    try {
+      let event = JSON.parse(text);
+      if (event && typeof event === 'object' && !Array.isArray(event) && isEvent(event)) return event;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+  }
+  return null;
 }
 
 /**
@@ -15,17 +34,11 @@ export function isCutOffEvent(line) {
  *
  * @param {string} line
  * @param {string} cli
- * @param {(event: object) => boolean} [isEvent]
+ * @param {(event: Record<string, any>) => boolean} isEvent
  * @returns {Record<string, any>}
  */
-export function parseEventLine(line, cli, isEvent = () => true) {
-  try {
-    let event = JSON.parse(line);
-    if (event && typeof event === 'object' && !Array.isArray(event) && isEvent(event)) return event;
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-  }
-  return {
+export function parseEventLine(line, cli, isEvent) {
+  return readEvent(line, isEvent) ?? {
     type: 'error',
     ...(isCutOffEvent(line) ? { unreadable: true } : { plainText: true }),
     message: `${cli} emitted an invalid JSON event. Check the CLI output format.`,
@@ -50,7 +63,7 @@ export function readSessionStream(stdout, { provider, taskId, watchdog }, receiv
   let connected = false;
   let buffer = '';
   let read = line => {
-    if (line.trim()) receive(parseEventLine(line, provider));
+    if (line.trim()) receive(parseEventLine(line, provider, event => typeof (event.type ?? event.role) === 'string'));
   };
   stdout.setEncoding('utf8').on('data', chunk => {
     watchdog?.kick();

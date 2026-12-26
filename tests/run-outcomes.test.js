@@ -803,6 +803,31 @@ You're out of extra usage. You've hit your monthly spend limit. You're out of us
     fs.rmSync(AVAILABILITY, { force: true });
   });
 
+  it('reads the record of a tool behind other text on its line, and starts no other profile after it or a cut one', async () => {
+    let tools = {
+      codex: { type: 'item.completed', item: { id: 'a', type: 'command_execution', command: 'x', aggregated_output: '', exit_code: 0 } },
+      claude: { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'a', name: 'Bash', input: {} }] } },
+      opencode: { type: 'tool_use', part: { type: 'tool', tool: 'bash', state: { status: 'completed', output: '' } } },
+      kimi: { role: 'assistant', tool_calls: [{ function: { name: 'bash', arguments: '{}' } }] },
+      agy: { event: 'step_update', step_update: { step_type: 'tool', step_index: 1, state: 'DONE', tool_name: 'run_command' } },
+    };
+    for (let [name, tool] of Object.entries(tools)) {
+      let line = JSON.stringify(tool);
+      for (let [text, read] of [[line, true], [line.slice(0, 30), false], ['{"config":1}', false]]) {
+        stub(name, `console.log(${JSON.stringify(`Downloading... ${text}`)}); process.exitCode = 1;`);
+        let task = await run(PROFILES[name], { provider: 'mock' });
+        assert.equal(fallbacks(task), 0, `${name}: ${text}`);
+        assert.equal(task.status, 'error', name);
+        if (read) assert.equal(task.result.toolCalls.length, 1, name);
+        else assert.equal(task.result.mayHaveActed, true, name);
+      }
+    }
+    stub('agy', "console.log('I changed the file as asked.'); process.exitCode = 1;");
+    let answered = await run(PROFILES.agy, { provider: 'mock' });
+    assert.equal(fallbacks(answered), 0);
+    assert.equal(answered.result.response, 'I changed the file as asked.');
+  });
+
   it('takes a plain line of the output for no work and no limit, in every runner', async () => {
     let banner = "console.log('Update available: 1.2.3');";
     for (let name of Object.keys(PROFILES)) {
