@@ -30,6 +30,7 @@ export const ROOT_MARKER = '.test-isolation.json';
 /**
  * @typedef {object} Consumer
  * @property {import('../operations/process-identity.js').ProcessIdentity} [identity]
+ * @property {number} [localPid] process-owned fixture, released by its creator without a host scan
  * @property {string} [leaseId] an operation lease (operation-ledger.js) that uses the environment
  * @property {string} [leaseDir] the ledger directory of that lease
  * @property {number} [attachedAt] set by the registry
@@ -159,9 +160,39 @@ export class TestEnvironmentRegistry {
       if (lease && ACTIVE_STATES.includes(lease.state)) return 'live';
       if (!consumer.leaseDir) return 'uncertain';
     }
+    if (consumer.localPid !== undefined) {
+      // No birth identity. Even PID reuse must keep this fixture until a later sweep proves absence.
+      let pid = consumer.localPid;
+      if (!Number.isSafeInteger(pid) || pid <= 0 || !consumer.attachedAt || consumer.attachedAt >= table.readAt) return 'uncertain';
+      return table.rows.has(pid) || processExists(pid) ? 'uncertain' : 'gone';
+    }
     if (!consumer.identity) return consumer.leaseId ? 'gone' : 'uncertain';
     if (identityLost(consumer.identity, consumer.attachedAt ?? 0, { table, pidExists: processExists })) return 'gone';
     return identityState(consumer.identity, table) === 'alive' ? 'live' : 'uncertain';
+  }
+
+  /**
+   * Release only our own fixture. Leave other holders for normal lease and identity reconciliation.
+   * Keep the last holder during cleanup so concurrent sweeps also preserve the in-flight root.
+   * @param {string} id
+   * @param {string} root
+   * @returns {ReturnType<TestEnvironmentRegistry['_cleanSync']>|null}
+   */
+  releaseOwnedSync(id, root) {
+    let entry = transactionSync(this.ledger, data => {
+      let current = data.testEnvironments?.[id];
+      if (current?.state !== 'active' || current.host !== this.host || current.root !== root) return null;
+      let index = current.consumers.findIndex(holder => holder.localPid === process.pid && !holder.leaseId && !holder.identity);
+      if (index < 0) return null;
+      if (current.consumers.length > 1) {
+        current.consumers.splice(index, 1);
+        return null;
+      }
+      current.state = 'cleaning';
+      current.cleaningAt = Date.now();
+      return structuredClone(current);
+    });
+    return entry ? this._cleanSync(entry) : null;
   }
 
   /**
