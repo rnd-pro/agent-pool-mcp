@@ -159,7 +159,8 @@ export function codexTurnDiagnostics(events, stderrData, code, records = [], sta
   }
   if (code === 0 && completed && !errors.length) {
     let warnings = new Set();
-    let recoveredStderr = foldToolEchoes(stripCompletedTurnTracing(stderrData), records, startedAt, warnings);
+    let recoveredStderr = foldToolEchoes(stripCompletedTurnTracing(stderrData, warnings), records, startedAt, warnings);
+    recoveredStderr = foldScopedToolFailures(recoveredStderr, records, startedAt, warnings);
     if (isRecoveredStderr(recoveredStderr, warnings)) {
       return warnings.size ? { errors, warnings: [...warnings] } : { errors };
     }
@@ -248,7 +249,7 @@ const TRACE_HEADER = /^\d{4}-\d\d-\d\dT\S+\s+(TRACE|DEBUG|INFO|WARN|ERROR)\s+([\
 const MULTILINE_TRACE_TARGETS = new Set(['session_loop', 'code_mode.grpc.callback']);
 const TRACE_FOOTER = /\bterminal\.type=\S+\s+model=\S+\s+slug=\S+\s*$/;
 
-function stripCompletedTurnTracing(stderr) {
+function stripCompletedTurnTracing(stderr, warnings) {
   let lines = stderr.split('\n');
   let kept = [];
   for (let i = 0; i < lines.length; i++) {
@@ -256,6 +257,23 @@ function stripCompletedTurnTracing(stderr) {
     if (!header || header[1] === 'ERROR') {
       kept.push(lines[i]);
       continue;
+    }
+    // Analytics reports an HTTP error body as a separate JSON block. It is
+    // not a failed model turn. Consume only a complete, parsed error body.
+    let analytics = /^\d{4}-\d\d-\d\dT\S+\s+WARN\s+codex_analytics::client: events failed with status \d{3} [^:\n]+: (\{.*)$/.exec(lines[i].trim());
+    if (analytics) {
+      let body = analytics[1];
+      for (let j = i + 1; j < lines.length && !TRACE_HEADER.test(lines[j].trim()); j++) {
+        body += "\n" + lines[j];
+        try {
+          let parsed = JSON.parse(body);
+          if (parsed && typeof parsed.error?.message === "string" && typeof parsed.error?.type === "string") {
+            i = j;
+            warnings.add("Codex analytics telemetry failed; the model turn completed.");
+          }
+          break;
+        } catch {}
+      }
     }
     if (MULTILINE_TRACE_TARGETS.has(header[2]) && !TRACE_FOOTER.test(lines[i])) {
       for (let j = i + 1; j < lines.length && !TRACE_HEADER.test(lines[j].trim()); j++) {
@@ -267,6 +285,29 @@ function stripCompletedTurnTracing(stderr) {
     }
   }
   return kept.join('\n');
+}
+
+// A Code Mode wrapper can echo a failed tool call as an ERROR-level tracing event.
+// Only remove the exact tool failure already delivered to this completed turn.
+// An unknown transport error, an unproven echo or a failed turn remains fatal.
+function foldScopedToolFailures(stderr, records, startedAt, warnings) {
+  let echoes = new Set();
+  for (let { type, timestamp, payload } of records) {
+    if (type !== "response_item" || !(Date.parse(timestamp) >= startedAt)) continue;
+    if (!["custom_tool_call_output", "function_call_output"].includes(payload?.type)) continue;
+    for (let part of Array.isArray(payload.output) ? payload.output : [payload.output]) {
+      let text = typeof part === "string" ? part : part?.text;
+      if (typeof text !== "string" || !text.startsWith("Script error:\n")) continue;
+      let diagnostic = text.slice("Script error:\n".length);
+      if (/^exec_command failed: CreateProcess \{ message: /s.test(diagnostic) && !diagnostic.includes("\n")) echoes.add(diagnostic);
+    }
+  }
+  return stderr.split("\n").filter(line => {
+    let match = /^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+code_mode\.grpc\.callback\{[^\n]+\}:code_mode\.broker\.invoke_tool\{[^\n]*\btool_name="exec_command"\}: codex_core::tools::router: error=(.+)$/.exec(line.trim());
+    if (!match || !echoes.has(match[1])) return true;
+    warnings.add("A tool request failed and was reported to Codex; the turn completed. Inspect the tool result and follow-up.");
+    return false;
+  }).join("\n");
 }
 
 function isRecoveredStderr(stderrData, warnings) {
