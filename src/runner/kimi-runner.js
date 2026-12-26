@@ -13,6 +13,7 @@ import {
   cleanupTmpConfig,
   createProviderRuntimeEnv,
 } from './provider-config.js';
+import { shellEnvironment } from './shell-environment.js';
 import { resolvePortalUrl } from './url-resolver.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
 
@@ -130,7 +131,7 @@ function runKimiAttempt({
     let child = spawn('kimi', args, {
       cwd: cwd ?? process.cwd(),
       env: createProviderRuntimeEnv({
-        ...process.env,
+        ...shellEnvironment(),
         TERM: 'dumb',
         CI: '1',
         KIMI_CODE_HOME: kimiHomeDir,

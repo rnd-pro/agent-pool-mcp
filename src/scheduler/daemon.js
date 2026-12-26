@@ -21,6 +21,7 @@ import { buildSshSpawn } from '../runner/ssh.js';
 import { killGroup } from '../runner/process-manager.js';
 import { consumeSignals, deleteSignals } from './run-signals.js';
 import { CLAUDE_DIRECT_ENV, CLAUDE_DIRECT_ENV_KEYS, createClaudeDirectEnv } from '../runner/provider-config.js';
+import { codexShellControls, shellEnvironment } from '../runner/shell-environment.js';
 import { providerBinary } from '../runner/provider-registry.js';
 import { boundedProcessError } from '../runner/process-error.js';
 import { getProjectStatePath, getTeamMemoryPath } from '../runtime/paths.js';
@@ -73,6 +74,12 @@ function claudePermissionMode(approvalMode) {
 }
 
 function createProviderEnv(provider, env) {
+  if (provider === 'codex') {
+    return {
+      ...env,
+      ...codexShellControls(env).env,
+    };
+  }
   return provider === 'claude' ? createClaudeDirectEnv(env) : env;
 }
 
@@ -175,7 +182,7 @@ function buildCliArgs(provider, prompt, opts = {}) {
   if (serviceTier) {
     args.push('-c', `service_tier=${JSON.stringify(serviceTier)}`);
   }
-  args.push(prompt);
+  args.push(...codexShellControls().args, prompt);
   return args;
 }
 
@@ -709,7 +716,7 @@ function spawnStep(stepDef, run, runId, bounceReason) {
       spawnOpts = {
         cwd: run.cwd || cwd,
         env: {
-          ...process.env,
+          ...shellEnvironment(),
           PIPELINE_RUN_ID: runId,
           PIPELINE_STEP: stepDef.name
         },
