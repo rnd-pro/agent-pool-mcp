@@ -615,6 +615,7 @@ describe('the end of a run', () => {
     { type: 'result', subtype: 'success', is_error: true, num_turns: 1, result: text },
   );
   let RESET = 'HTTP 429 Too Many Requests, Retry-After: 7200';
+  let QUOTA = 'You exceeded your current quota, please check your plan and billing details.';
   const LIMITS = [
     ['claude', refused("You've hit your session limit"), 'limit'],
     ['claude', refused('API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Rate limit exceeded"}}'), 'limit'],
@@ -624,7 +625,14 @@ describe('the end of a run', () => {
     ['codex', print({ type: 'turn.started' }, { type: 'turn.failed', error: { message: 'Your workspace is out of credits.' } }), 'credits'],
     ['codex', stderr('429 Too Many Requests'), 'limit'],
     ['codex', stderr('2026-12-26T04:25:17.174Z ERROR codex_core::session: ' + RESET), 'reset'],
+    ['codex', stderr(`Error: ${RESET}\n    at request (cli.js:1:1)`), 'reset'],
     ['kimi', stderr(`Error: ${RESET}`), 'reset'],
+    ['kimi', stderr(`LLM request failed: ${RESET}\nnpm notice New version available`), 'reset'],
+    ['kimi', stderr(`Error: ${QUOTA}`), 'credits'],
+    ['opencode', print({ type: 'error', error: { data: { message: `${QUOTA} Please retry in 38.5s.`, statusCode: 429 } } }), 'short'],
+    ['agy', print({ event: 'result', result: { status: 'ERROR', error: `${QUOTA} {"retryDelay":"38s"}` } }), 'short'],
+    ['agy', print({ event: 'result', result: { status: 'ERROR', error: `RESOURCE_EXHAUSTED: ${QUOTA}` } }), 'limit'],
+    ['agy', print({ event: 'result', result: { status: 'ERROR', error: QUOTA } }), 'credits'],
     ['opencode', stderr(`Error: ${RESET}\n    at request (cli.js:1:1)`), 'reset'],
     ['opencode', print({ type: 'error', error: { data: { message: 'Insufficient balance' } } }), 'credits'],
     ['agy', stderr(`Error: ${RESET}`), 'reset'],
@@ -645,7 +653,12 @@ describe('the end of a run', () => {
     } else {
       assert.deepEqual(result.providerLimit, { until: refusal.until }, label);
       let minutes = (refusal.until - Date.now()) / 60_000;
-      assert.ok(expected === 'reset' ? minutes > 118 : minutes > 4 && minutes <= 5, `${label}: ${minutes}`);
+      let [least, most] = {
+        reset: [118, 120],
+        limit: [4, 5],
+        short: [0.3, 0.65],
+      }[expected];
+      assert.ok(minutes > least && minutes <= most, `${label}: ${minutes}`);
     }
   }
 
@@ -696,14 +709,15 @@ describe('the end of a run', () => {
     fs.rmSync(AVAILABILITY, { force: true });
   });
 
-  it('starts another profile on a limit without work, and none without credits, on an overload or after work', async () => {
+  it('starts another profile on a limit without work, and none on an overload or after work', async () => {
     let limited = refused('API Error: 429 Rate limit exceeded');
     for (let [name, body, next] of [
       ['claude', limited, 1],
       ['claude', PARTIAL.claude + limited, 0],
-      ['claude', refused('Credit balance is too low'), 0],
+      ['claude', refused('Credit balance is too low'), 1],
+      ['claude', PARTIAL.claude + refused('Credit balance is too low'), 0],
       ['claude', refused('API Error: 529 Overloaded'), 0],
-      ['codex', print({ type: 'turn.failed', error: { message: 'Your workspace is out of credits.' } }), 0],
+      ['codex', print({ type: 'turn.failed', error: { message: 'Your workspace is out of credits.' } }), 1],
       ['opencode', PARTIAL.opencode + print({ type: 'error', error: { data: { message: 'HTTP 429' } } }), 0],
     ]) {
       fs.rmSync(AVAILABILITY, { force: true });
@@ -712,6 +726,73 @@ describe('the end of a run', () => {
       assert.equal(fallbacks(task), next, `${name}: ${body}`);
     }
     fs.rmSync(AVAILABILITY, { force: true });
+  });
+
+  it('moves a run without credits to the next profile of its group, else asks a person', async () => {
+    let credits = { until: null, kind: 'credits' };
+    let noCredits = refused('Credit balance is too low');
+    let hint = async taskId => (await call('get_task_result', { task_id: taskId })).content[0].text;
+    let settle = async (body, ...others) => {
+      fs.rmSync(AVAILABILITY, { force: true });
+      stub('claude', `${body} process.exitCode = 1;`);
+      let taskId = await start(CLAUDE, ...others);
+      let task = getTask(taskId);
+      await until(() => task.status !== 'running', 'the task ended');
+      return { task, taskId };
+    };
+
+    let { task: moved } = await settle(noCredits, { provider: 'mock' });
+    assert.equal(moved.status, 'done');
+    assert.equal(moved.result.providerLimit, undefined);
+    assert.deepEqual(moved.liveEvents.find(event => event.type === 'provider_fallback').providerLimit, credits);
+
+    let alone = await settle(noCredits);
+    assert.equal(alone.task.status, 'error');
+    assert.deepEqual(alone.task.result.providerLimit, credits);
+    assert.match(await hint(alone.taskId), /A person must add credits/);
+
+    let worked = await settle(PARTIAL.claude + noCredits, { provider: 'mock' });
+    assert.equal(worked.task.status, 'error');
+    assert.equal(fallbacks(worked.task), 0);
+    assert.deepEqual(worked.task.result.providerLimit, credits);
+    assert.match(await hint(worked.taskId), /Check what it did/);
+
+    // The next profile cannot start at all: the missing credits stay the reason.
+    fs.rmSync(path.join(ROOT, 'kimi'), { force: true });
+    let { PATH } = process.env;
+    process.env.PATH = ROOT;
+    try {
+      let refusedNext = await settle(noCredits, PROFILES.kimi);
+      assert.equal(refusedNext.task.status, 'error');
+      assert.deepEqual(refusedNext.task.result.providerLimit, credits);
+      assert.match(await hint(refusedNext.taskId), /A person must add credits/);
+    } finally {
+      process.env.PATH = PATH;
+    }
+    fs.rmSync(AVAILABILITY, { force: true });
+  });
+
+  it('takes a plain line of the output for no work and no limit, in every runner', async () => {
+    let banner = "console.log('Update available: 1.2.3');";
+    for (let name of Object.keys(PROFILES)) {
+      fs.rmSync(AVAILABILITY, { force: true });
+      stub(name, `${banner}${stderr(`Error: ${RESET}`)} process.exitCode = 1;`);
+      let task = await run(PROFILES[name]);
+      assert.equal(task.result.mayHaveActed, undefined, name);
+      assert.ok(task.result.providerLimit?.until > Date.now() + 118 * 60_000, name);
+      stub(name, `${banner} process.exitCode = 1;`);
+      fs.rmSync(AVAILABILITY, { force: true });
+      assert.equal(fallbacks(await run(PROFILES[name], { provider: 'mock' })), 1, name);
+      stub(name, `process.stdout.write('{"type":"tool_u');${stderr(`Error: ${RESET}`)} process.exitCode = 1;`);
+      let cut = await run(PROFILES[name], { provider: 'mock' });
+      assert.equal(fallbacks(cut), 0, name);
+      assert.equal(cut.result.mayHaveActed, true, name);
+      assert.ok(cut.result.providerLimit, name);
+    }
+    fs.rmSync(AVAILABILITY, { force: true });
+    loadConfig().limits.bootstrapTimeout = 0.5;
+    stub('codex', banner + HOLD);
+    assert.equal(fallbacks(await run(CODEX, { provider: 'mock' })), 1);
   });
 
   it('completes the record of a late result and keeps the rate limit it reports', async () => {

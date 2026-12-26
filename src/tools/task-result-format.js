@@ -64,7 +64,7 @@ export function formatTaskResult(taskId, { structured = false } = {}) {
 
   if (entry.status === 'error') {
     let errorText = entry.error ?? 'Unknown error';
-    let retryHint = classifyError(errorText, entry.result?.provider ?? entry.provider);
+    let retryHint = classifyError(errorText, entry.result?.provider ?? entry.provider, entry.hasNextProfile);
     return {
       content: [
         { type: 'text', text: `❌ Task failed: ${errorText}\n\n${retryHint}` },
@@ -251,7 +251,7 @@ function formatCompletedTaskResult(entry) {
       }
     }
     let signal = (result.errors ?? []).join(' ') || `exit code ${result.exitCode}`;
-    sections.push(`### Recovery\n\n${classifyError(signal, result.provider ?? entry.provider)}`);
+    sections.push(`### Recovery\n\n${classifyError(signal, result.provider ?? entry.provider, entry.hasNextProfile)}`);
   }
 
   if (result.response) {

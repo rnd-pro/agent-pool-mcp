@@ -1364,6 +1364,8 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
 
   async function runWithProfileFallback() {
     let lastResult = null;
+    // The attempt that ended without credits, while no later profile took the work or can take it after a wait.
+    let unpaid = null;
     for (let index = 0; index < routedProfiles.length; index++) {
       let profile = routedProfiles[index];
       let requirementError = providerRequirementError(profile.provider);
@@ -1447,6 +1449,10 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       }
 
       settleProviderLimit(result, profile, preflight.ok);
+      // A CLI that could not start, or stalled before its first step, took no work either.
+      let hasRun = started && (result?.exitCode !== -1 || (result.bootstrapStalled && !result.nothingStarted));
+      if (hasRun) unpaid = result?.providerLimit?.kind === 'credits' ? result : null;
+      else if (!requirementError && ['cooldown', 'quota'].includes(preflight.reason)) unpaid = null;
       lastResult = result;
       let task = getTask(taskId);
       // A limited provider answers with its limit text: that is not the work of a run.
@@ -1456,12 +1462,12 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       let unsafeRetry = task?.status !== 'running' || (started && (args.recovery_attempt === true || taskOpts.sessionId))
         || result?.resumeFailure || result?.routeViolation
         || result?.stopped || result?.suspended || (result?.response && !isLimitAnswer)
-        || result?.providerLimit?.kind === 'credits'
         || result?.toolCalls?.length || result?.toolResults?.length
         || result?.outcome?.tools.length || result?.mayHaveActed
         || result?.exitCode === null || (result?.bootstrapStalled && !result.nothingStarted);
       if (unsafeRetry || !isFailedRunResult(result) || index >= routedProfiles.length - 1) {
-        return result;
+        if (task) task.hasNextProfile = index < routedProfiles.length - 1;
+        return hasRun ? result : unpaid ?? result;
       }
 
       let nextProfile = routedProfiles[index + 1];
@@ -1471,6 +1477,8 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
         from: profile,
         to: nextProfile,
         reason: resultFailureReason(result),
+        // The result of the task is the one of its last attempt: the limit of this one is kept here.
+        ...(result.providerLimit ? { providerLimit: result.providerLimit } : {}),
         attempt: index + 2,
         total: routedProfiles.length,
       });
