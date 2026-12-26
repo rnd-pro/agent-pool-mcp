@@ -15,7 +15,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync, readdir
 import { spawn, execSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { matchesCron } from './cron.js';
-import { getGroup, getGroupNextProfile } from '../tools/groups.js';
+import { getGroup, getGroupNextProfile, groupProfiles } from '../tools/groups.js';
 import { getRunner } from '../runner/config.js';
 import { buildSshSpawn } from '../runner/ssh.js';
 import { killGroup } from '../runner/process-manager.js';
@@ -331,6 +331,22 @@ function updateSchedule(scheduleId, updates) {
 const scheduleRuns = new Set();
 
 /**
+ * Routed at every run: the enabled providers and the model routing policy may have changed since the
+ * schedule was stored, and an unset model must never reach the CLI default.
+ *
+ * @param {object} schedule
+ */
+function scheduleRoute(schedule) {
+  return resolveExecutionRoute({
+    source: `schedule ${schedule.id}`,
+    provider: schedule.provider,
+    stage: 'schedule',
+    model: schedule.model,
+    approvalMode: schedule.approvalMode || 'yolo',
+  });
+}
+
+/**
  * Run a CLI task and save the result.
  * @param {object} schedule
  */
@@ -341,15 +357,7 @@ function executeSchedule(schedule) {
   const resultFile = join(dir, `${schedule.id}_${timestamp}.json`);
   mkdirSync(dir, { recursive: true });
 
-  // Routed at every run: the enabled providers and the model routing policy may have changed since the
-  // schedule was stored, and an unset model must never reach the CLI default.
-  const route = resolveExecutionRoute({
-    source: `schedule ${schedule.id}`,
-    provider: schedule.provider,
-    stage: 'schedule',
-    model: schedule.model,
-    approvalMode: schedule.approvalMode || 'yolo',
-  });
+  const route = scheduleRoute(schedule);
   const provider = route.ok ? route.provider : (schedule.provider || null);
   let binary;
   try {
@@ -583,6 +591,31 @@ function applySignals(run, signals, pipeline) {
 }
 
 /**
+ * @param {object} stepDef
+ * @param {{provider?: string|null, model?: string|null}} groupProfile
+ */
+function stepRoute(stepDef, groupProfile) {
+  return resolveExecutionRoute({
+    source: `pipeline step ${stepDef.name}`,
+    provider: stepDef.provider || groupProfile.provider,
+    stage: 'pipeline',
+    model: stepDef.model || groupProfile.model,
+    approvalMode: stepDef.approvalMode || stepDef.approval_mode || 'yolo',
+  });
+}
+
+/**
+ * @param {object} stepDef
+ * @param {{provider?: string|null, model?: string|null}} groupProfile
+ */
+function stepLaunch(stepDef, groupProfile) {
+  return launchOf(stepRoute(stepDef, groupProfile), {
+    provider: stepDef.provider || groupProfile.provider,
+    model: stepDef.model || groupProfile.model,
+  });
+}
+
+/**
  * Spawn CLI agent(s) for a pipeline step.
  * @param {object} stepDef - Step definition from pipeline
  * @param {object} run - Current run state
@@ -602,20 +635,19 @@ function spawnStep(stepDef, run, runId, bounceReason) {
     groupConfig = getGroup(run.cwd || cwd, stepDef.group) || {};
   }
 
-  const groupProfile = stepDef.group ? getGroupNextProfile(run.cwd || cwd, stepDef.group, groupConfig) : { provider: null, model: null };
+  const host = stepHost(groupConfig);
+  // A rotating group passes over a profile that has to wait: the step was admitted for one that is free.
+  const isFree = profile => {
+    const { provider, model } = stepLaunch(stepDef, profile);
+    return !availabilityRefusal(provider, { model }) && !(host && availabilityRefusal(provider, { model, host }));
+  };
+  const groupProfile = stepDef.group ? getGroupNextProfile(run.cwd || cwd, stepDef.group, groupConfig, isFree) : { provider: null, model: null };
   const skill = stepDef.skill || groupConfig.skill;
   const policy = groupConfig.policy; // currently policy only from group
   // An execution_node step is a deterministic shell command: no provider, no model. Any other step is
   // routed now; a disabled or unknown provider or a refused model fails the step instead of spawning.
-  const route = stepDef.type === 'execution_node' ? null : resolveExecutionRoute({
-    source: `pipeline step ${stepDef.name}`,
-    provider: stepDef.provider || groupProfile.provider || groupConfig.provider,
-    stage: 'pipeline',
-    model: stepDef.model || groupProfile.model || groupConfig.model,
-    approvalMode: stepDef.approvalMode || stepDef.approval_mode || 'yolo',
-  });
+  const route = stepDef.type === 'execution_node' ? null : stepRoute(stepDef, groupProfile);
   const provider = route?.ok ? route.provider : null;
-  const host = stepHost(groupConfig);
   let binary = null;
   if (stepDef.type !== 'execution_node') {
     try {
@@ -846,57 +878,65 @@ function runningAgentCount(include = () => true) {
 }
 
 /**
+ * The provider and model a spawn will use. A refused route, or a shell step without one, keeps the
+ * stored names: the spawn reports the refusal.
+ *
+ * @param {ReturnType<typeof resolveExecutionRoute>|null} route
+ * @param {{provider?: string|null, model?: string|null}} stored the schedule or step
+ * @returns {{provider: string|null, model: string|null}}
+ */
+function launchOf(route, stored) {
+  if (route?.ok) return route;
+  let provider = stored.provider || defaultProvider();
+  return {
+    provider,
+    model: exactModel(provider, explicitModel(stored.model), readModelRouting()) || null,
+  };
+}
+
+/**
  * The shared host admission for a daemon spawn; a refusal defers the spawn to a later tick. A disabled
  * provider is not a wait: it is left to the spawn, whose route refusal fails the run or step.
  *
- * @param {string} [provider]
- * @param {string|null} [model] without one a limit of any model holds the spawn
+ * @param {{provider: string|null, model: string|null}} launch without a model a limit of any model holds the spawn
  */
-function hostAdmission(provider, model) {
-  let effective = provider || defaultProvider();
+function hostAdmission({ provider, model }) {
   // Its own runs plus the agents other launchers hold in the shared ledger (its gated steps are counted once).
   let ledger = getSlotLedger();
   let isOther = admissionId => !String(admissionId).startsWith('daemon:');
   return evaluateHostAdmission({
     runningTaskCount: runningAgentCount() + ledger.liveCountSync(isOther),
     launchingTaskCount: runningAgentCount(startedAt => isLaunching(startedAt)) + ledger.launchingCountSync(isOther),
-    provider: effective && isProviderEnabled(effective) ? effective : null,
-    model: exactModel(effective, explicitModel(model), readModelRouting()) || null,
+    provider: provider && isProviderEnabled(provider) ? provider : null,
+    model,
   });
 }
 
 /**
- * The model a step will start with, as `spawnStep` picks it. A rotating group picks at the start, so it has none here.
- *
- * @param {object} stepDef
- * @param {object} run
- * @returns {string|null}
- */
-function stepModel(stepDef, run) {
-  if (stepDef.model || !stepDef.group) return stepDef.model ?? null;
-  let groupConfig = getGroup(run.cwd || cwd, stepDef.group);
-  if (!groupConfig || groupConfig.rotation_mode === 'round_robin') return null;
-  return getGroupNextProfile(run.cwd || cwd, stepDef.group, groupConfig).model;
-}
-
-/**
- * Host admission of a pipeline step, and for a remote one also the usage window its host reported used up.
+ * Host admission of a pipeline step, and for a remote one also the usage window its host reported used up. A step of
+ * a rotating group is admitted when one of its profiles is free; the check takes no turn of the rotation.
  *
  * @param {object} stepDef
  * @param {object} run
  */
 function stepAdmission(stepDef, run) {
-  let model = stepModel(stepDef, run);
-  let admission = hostAdmission(stepDef.provider, model);
-  if (!admission.admitted || !stepDef.group || stepDef.type === 'execution_node') return admission;
-  let groupConfig = getGroup(run.cwd || cwd, stepDef.group);
+  if (stepDef.type === 'execution_node') return hostAdmission(launchOf(null, stepDef));
+  let groupConfig = (stepDef.group && getGroup(run.cwd || cwd, stepDef.group)) || {};
   let host = stepHost(groupConfig);
-  let limit = host ? availabilityRefusal(stepDef.provider || groupConfig.provider || defaultProvider(), { host, model }) : null;
-  return limit && !limit.terminal ? {
-    admitted: false,
-    reason: limit.reason,
-    message: `${limit.message} Runner host: ${host}.`,
-  } : admission;
+  let decide = profile => {
+    let { provider, model } = stepLaunch(stepDef, profile);
+    let admission = hostAdmission({ provider, model });
+    let limit = admission.admitted && host ? availabilityRefusal(provider, { host, model }) : null;
+    return limit && !limit.terminal ? {
+      admitted: false,
+      reason: limit.reason,
+      message: `${limit.message} Runner host: ${host}.`,
+    } : admission;
+  };
+  let profiles = stepDef.group ? groupProfiles(groupConfig) : [{ provider: null, model: null }];
+  let first = decide(profiles[0]);
+  if (first.admitted || groupConfig.rotation_mode !== 'round_robin') return first;
+  return profiles.slice(1).map(decide).find(({ admitted }) => admitted) ?? first;
 }
 
 function logStepDeferred(stepDef, admission, runId) {
@@ -1219,7 +1259,7 @@ function tick() {
 
     // A run deferred for host capacity starts once the host admits it (one deferred run at most).
     if (schedule.deferredSince) {
-      const admission = hostAdmission(schedule.provider, schedule.model);
+      const admission = hostAdmission(launchOf(scheduleRoute(schedule), schedule));
       if (!admission.admitted) continue;
       const deferredLock = join(cwd, '.agent', 'locks', `${schedule.id}_deferred_${Date.parse(schedule.deferredSince)}.lock`);
       try {
@@ -1256,7 +1296,7 @@ function tick() {
       continue; // Another daemon got the lock
     }
 
-    const admission = hostAdmission(schedule.provider, schedule.model);
+    const admission = hostAdmission(launchOf(scheduleRoute(schedule), schedule));
     if (!admission.admitted) {
       updateSchedule(schedule.id, {
         lastRun: now.toISOString(),
