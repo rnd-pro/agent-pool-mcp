@@ -250,6 +250,8 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
       let snapshot = codexSnapshot(events, startedAt, sessionId, {
         code: null, timeout: 'bootstrap', stderrData,
       });
+      let nothingStarted = !buffer.trim() && !snapshot.outcome.turn.id && !snapshot.outcome.tools.length
+        && events.every(event => event.type === 'session_meta');
       let errMsg = `Codex bootstrap stalled: no substantive JSONL event within ${seconds}s.`;
 
       killGroup(child.pid);
@@ -270,6 +272,7 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
         exitCode: -1,
         softTimeout: false,
         bootstrapStalled: true,
+        nothingStarted,
         timeoutSeconds: seconds,
       });
     }
