@@ -1,7 +1,8 @@
 // The durable record of a task that was stopped on request.
-import { after, afterEach, describe, it } from 'node:test';
+import { after, afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -16,8 +17,8 @@ import {
 import { stopTaskWithProof } from '../src/tools/task-stop.js';
 
 const CWD = fs.mkdtempSync(path.join(os.tmpdir(), 'stop-record-'));
-const TASK = 'stopped-task';
-const CHILD = 'stopped-child';
+let TASK;
+let CHILD;
 const STOPS = [['cancel_task', cancelTask], ['finish_task', finishTask]];
 const LATE = {
   exitCode: 0,
@@ -56,6 +57,11 @@ describe('the record of a stopped task', () => {
     recursive: true,
     force: true,
   }));
+
+  beforeEach(() => {
+    TASK = randomUUID();
+    CHILD = randomUUID();
+  });
 
   afterEach(() => {
     for (let { pid } of children.splice(0)) {
@@ -127,6 +133,63 @@ describe('the record of a stopped task', () => {
     let { stop } = readTaskResult(TASK).result;
     assert.equal(stop.ended, false);
     assert.equal(stop.reason, 'process_alive_or_unknown');
+  });
+
+  const DEAF = "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);";
+
+  function noWait() {
+    let now = 0;
+    return {
+      now: () => now,
+      sleep: async () => { now += 10_000; },
+    };
+  }
+
+  it('does not prove the end of a child or a parent through a later stop of the other', async () => {
+    await startTask(DEAF);
+    let helper = spawn(process.execPath, ['-e', `${DEAF} console.log('ready');`], {
+      detached: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    children.push(helper);
+    await once(helper.stdout, 'data');
+    createTask(CHILD, 'help', null, 'plan', CWD, 'helper', TASK);
+    setTaskPid(CHILD, helper.pid);
+    for (let id of [TASK, CHILD, TASK]) {
+      let { structuredContent } = await stopTaskWithProof(id, cancelTask, {}, noWait());
+      assert.equal(structuredContent.stop.ended, false, id);
+      for (let stopped of [TASK, CHILD]) assert.equal(readTaskResult(stopped).result.stop.ended, false, stopped);
+      assert.ok(structuredContent.stop.processes.some(item => item.pid === helper.pid));
+    }
+  });
+
+  it('proves the same processes in two stops at once', async () => {
+    let { pid } = await startTask(DEAF);
+    let first = stopTaskWithProof(TASK, cancelTask, {}, { timeoutMs: 300 });
+    let second = await stopTaskWithProof(TASK, finishTask, {}, noWait());
+    assert.equal(second.structuredContent.stop.ended, false);
+    assert.equal(second.structuredContent.stop.processes[0].pid, pid);
+    assert.equal(readTaskResult(TASK).result.stop.ended, false);
+    assert.equal((await first).structuredContent.stop.ended, false);
+  });
+
+  it('does not take a stop without any process as the proof of an end', async () => {
+    createTask(TASK, 'go', null, 'plan', CWD);
+    for (let stop of [cancelTask, finishTask]) {
+      let { structuredContent } = await stopTaskWithProof(TASK, stop);
+      assert.equal(structuredContent.stop.reason, 'no_process_recorded');
+      assert.deepEqual(readTaskResult(TASK).result.stop, structuredContent.stop);
+    }
+  });
+
+  it('keeps a proven end through a later stop, also of a task no longer in memory', async () => {
+    await startTask();
+    let { stop } = (await stopTaskWithProof(TASK, cancelTask)).structuredContent;
+    assert.equal(stop.ended, true);
+    await stopTaskWithProof(TASK, finishTask);
+    removeTask(TASK);
+    await stopTaskWithProof(TASK, finishTask);
+    assert.deepEqual(readTaskResult(TASK).result.stop, stop);
   });
 
   it('stops the task also when its record cannot be written', async () => {

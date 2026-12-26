@@ -62,6 +62,17 @@ export function recordSlotRelease(taskId, releasedAt, { dir = getSlotLedger().di
 }
 
 /**
+ * A proof that found no process says nothing about processes seen before: it only adds why an end is not confirmed.
+ * @param {{ended: boolean, reason: string|null, processes: object[]}|undefined} known
+ * @param {{ended: boolean, reason: string|null, processes: object[]}} proof
+ * @returns {{ended: boolean, reason: string|null, processes: object[]}}
+ */
+export function latestStop(known, proof) {
+  if (!known || proof.processes.length) return proof;
+  return known.reason === 'not_confirmed' && !proof.ended ? proof : known;
+}
+
+/**
  * Add what is known about the processes of a stopped task to its record. A removed record is not recreated.
  * @param {string} taskId
  * @param {{ended: boolean, reason: string|null, processes: object[]}} stop
@@ -70,7 +81,7 @@ export function recordSlotRelease(taskId, releasedAt, { dir = getSlotLedger().di
 export function recordStopProof(taskId, stop, { dir = getSlotLedger().dir } = {}) {
   let record = readTaskResult(taskId, { dir });
   if (record?.status !== 'cancelled') return;
-  writeRecord(dir, { ...record, result: { ...record.result, stop } });
+  writeRecord(dir, { ...record, result: { ...record.result, stop: latestStop(record.result?.stop, stop) } });
 }
 
 /**
