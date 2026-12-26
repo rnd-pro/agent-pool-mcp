@@ -30,6 +30,7 @@ import {
   createClaudeStreamNormalizer,
   extractSessionId,
   extractStreamErrors,
+  hasFinalResult,
   extractToolCalls,
   extractToolResults,
   isMissingTranscript,
@@ -359,7 +360,7 @@ export function runClaudeStreaming({
     child.once('exit', () => {
       exitedAt = Date.now();
     });
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       if (watchdog) watchdog.stop();
       untrackChild(child.pid);
       if (hubTmpDir) {
@@ -383,7 +384,7 @@ export function runClaudeStreaming({
         totalEvents: events.length,
         ...(violation ? { routeViolation: violation } : {}),
         ...(suspended ? { suspended } : {}),
-        ...runLimitRecord(watchdog),
+        ...runLimitRecord(watchdog, signal, hasFinalResult(events)),
         ...(exitedAt === null ? {} : { exitedAt }),
       };
 

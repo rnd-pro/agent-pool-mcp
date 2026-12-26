@@ -220,7 +220,7 @@ function runKimiAttempt({
       if (taskId) pushTaskStderr(taskId, text);
     });
 
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       if (watchdog) watchdog.stop();
       untrackChild(child.pid);
       if (kimiHomeDir) {
@@ -245,7 +245,8 @@ function runKimiAttempt({
         exitCode: code,
         providerLimit: reportedLimit(events),
         totalEvents: events.length,
-        ...runLimitRecord(watchdog),
+        // The CLI prints the resume hint after the answer, at the end of the turn.
+        ...runLimitRecord(watchdog, signal, events.at(-1)?.type === 'session.resume_hint'),
       };
 
       if (resolved) {

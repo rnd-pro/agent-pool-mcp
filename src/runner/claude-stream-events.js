@@ -29,6 +29,15 @@ export function extractSessionId(events) {
     ?? null;
 }
 
+/**
+ * @param {object[]} events
+ * @returns {boolean} whether the last turn ended with its result
+ */
+export function hasFinalResult(events) {
+  let last = events.findLast(event => ['assistant', 'user', 'result'].includes(event.type));
+  return last?.type === 'result' && !last.is_error;
+}
+
 export function isMissingTranscript(events, result, sessionId, stderr) {
   if (!sessionId || events.length > 1 || !Number.isInteger(result.exitCode)) return false;
   let failure = events[0];

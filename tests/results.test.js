@@ -9,6 +9,7 @@ import {
   createTask,
   failTask,
   finishTask,
+  getTask,
   formatTaskResult,
   getActiveTasks,
   listAllTasks,
@@ -279,6 +280,22 @@ describe('task results', () => {
     let finished = listTaskState().tasks.find((item) => item.id === 'soft-pid-task');
     assert.equal(finished.softTimeout, false);
     assert.equal(finished.pid, null);
+  });
+
+  it('leaves a soft-timed-out task done when it was finished on request', () => {
+    createTask('soft-finished-task', 'slow prompt', null, 'plan', TEST_CWD);
+    setTaskPid('soft-finished-task', 2147483646);
+    completeTask('soft-finished-task', {
+      exitCode: null,
+      softTimeout: true,
+    });
+    finishTask('soft-finished-task');
+    updateTaskResult('soft-finished-task', {
+      exitCode: null,
+      signal: 'SIGTERM',
+      errors: [],
+    });
+    assert.equal(getTask('soft-finished-task').status, 'done');
   });
 
   it('persists the late result of a soft-timed-out task', () => {

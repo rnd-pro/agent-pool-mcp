@@ -278,6 +278,7 @@ function runOpencodeAttempt({
     let resolved = false;
     let detectedSessionId = null;
     let stepCount = 0;
+    let isStepLimit = false;
 
     let watchdog = createProcessWatchdog(timeoutMs, () => {
       resolved = true;
@@ -330,6 +331,7 @@ function runOpencodeAttempt({
         stepCount++;
         if (stepCount >= config.limits.maxSteps && child.exitCode === null) {
           console.error(`[opencode-runner] Max steps reached. Stopping PID ${child.pid}`);
+          isStepLimit = true;
           killGroup(child.pid);
         }
       }
@@ -341,7 +343,7 @@ function runOpencodeAttempt({
       if (taskId && !text.startsWith('INFO ')) pushTaskStderr(taskId, text);
     });
 
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       if (watchdog) watchdog.stop();
       untrackChild(child.pid);
 
@@ -367,7 +369,8 @@ function runOpencodeAttempt({
         exitCode: code,
         providerLimit: reportedLimit(events),
         totalEvents: events.length,
-        ...runLimitRecord(watchdog),
+        // Only the last step of an answer finishes with this reason.
+        ...runLimitRecord(watchdog, signal, events.at(-1)?.part?.reason === 'stop', isStepLimit),
       };
 
       if (resolved) {

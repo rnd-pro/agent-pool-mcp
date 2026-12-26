@@ -99,8 +99,10 @@ function settlement(events, records, startedAt, threadId, exit, tools) {
   let turn = finalTurn(events);
   if (evidence.turnId) turn.id = evidence.turnId;
   let errors = extractErrors(events);
-  let clean = code === 0 && !signal && !timeout;
-  if (signal || code == null || timeout) {
+  // A run limit only cleaned up a process that had completed its turn.
+  let answered = Boolean(timeout) && turn.status === 'completed';
+  let clean = answered || (code === 0 && !signal && !timeout);
+  if (!clean && (signal || code == null || timeout)) {
     let reason = timeout ? 'timeout: ' + timeout : signal ?? 'no exit code';
     errors.push(`Codex was interrupted (${reason}). Inspect the run before resuming.`);
   } else if (clean && turn.status !== 'completed' && !errors.length) {

@@ -155,7 +155,10 @@ it('keeps real transport, process, protocol and quota failures distinct from too
   assert.match(transport.errors.join('\n'), /transport failed/);
   failed(snapshot('', { code: null }));
   failed(snapshot('', { signal: 'SIGTERM' }));
-  failed(snapshot('', { timeout: 'ceiling' }));
+  failed(snapshot('', { timeout: 'ceiling' }, EVENTS.slice(0, -1)));
+  let cleanedUp = snapshot('', { code: null, signal: 'SIGTERM', timeout: 'ceiling' });
+  assert.deepEqual(cleanedUp.errors, []);
+  assert.equal(cleanedUp.outcome.workflowResult, 'needs_follow_up');
   failed(snapshot('', {}, [...EVENTS, { type: 'turn.started' }]));
   failed(snapshot('', {}, [...EVENTS, { type: 'turn.failed', message: 'stopped' }]));
   let quota = snapshot('', {}, [{ type: 'turn.failed', message: 'HTTP 429 Too Many Requests' }]);

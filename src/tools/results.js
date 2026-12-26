@@ -244,6 +244,8 @@ function recordResult(entry, result) {
  */
 export function completeTask(taskId, result) {
   let entry = taskStore.get(taskId);
+  // Its process ended because of the stop.
+  if (entry?.status === 'cancelled') return;
   if (entry && result?.outcome) {
     if (entry.status !== 'running') return;
     if (result.softTimeout) {
@@ -290,6 +292,8 @@ export function updateTaskResult(taskId, result) {
     return;
   }
   if (entry.status === 'done' && entry.result?.softTimeout) {
+    // finish_task takes the pid of the process it stops: that task stays done.
+    if (entry.pid && isFailedRunResult(result)) return failTask(taskId, resultFailureReason(result), result);
     recordResult(entry, result);
     entry.completedAt = Date.now();
     entry.pid = null;
@@ -341,7 +345,7 @@ function persistEntry(taskId, entry) {
 export function failTask(taskId, errorMessage, result = null) {
   let entry = taskStore.get(taskId);
   if (entry) {
-    if (result?.outcome && entry.status !== 'running') return;
+    if (entry.status === 'cancelled' || (result?.outcome && entry.status !== 'running')) return;
     if (result?.outcome?.workflowResult) {
       result = { ...result, outcome: { ...result.outcome, workflowResult: null } };
     }

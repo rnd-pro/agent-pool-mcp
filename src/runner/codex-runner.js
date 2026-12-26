@@ -355,12 +355,13 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
 
       receiveLine(buffer);
 
+      let snapshot = codexSnapshot(events, startedAt, sessionId, {
+        stderrData, code, signal, timeout: watchdog?.stopped?.reason,
+      });
       let result = {
-        ...codexSnapshot(events, startedAt, sessionId, {
-          stderrData, code, signal, timeout: watchdog?.stopped?.reason,
-        }),
+        ...snapshot,
         exitCode: code,
-        ...runLimitRecord(watchdog),
+        ...runLimitRecord(watchdog, signal, snapshot.outcome.turn.status === 'completed'),
       };
       if (taskId) {
         for (let content of result.warnings ?? []) {

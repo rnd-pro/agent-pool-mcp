@@ -7,12 +7,14 @@ import { describeRunLimit } from './timeout-manager.js';
 export function isFailedRunResult(result) {
   if (!result) return true;
   if (result.softTimeout) return false;
+  if (Array.isArray(result.errors) && result.errors.length > 0) return true;
+  if (result.answeredBeforeStop && result.response) return false;
+  if ((result.signal || result.exitCode === null) && !result.suspended) return true;
   if (result.outcome) {
     let { process, turn } = result.outcome;
     if (process.code !== 0 || process.signal || process.timeout || turn.status !== 'completed') return true;
   }
-  if (result.exitCode !== undefined && result.exitCode !== null && result.exitCode !== 0) return true;
-  return Array.isArray(result.errors) && result.errors.length > 0;
+  return result.exitCode !== undefined && result.exitCode !== null && result.exitCode !== 0;
 }
 
 /**
@@ -26,5 +28,7 @@ export function resultFailureReason(result) {
   if (result?.exitCode !== undefined && result.exitCode !== null && result.exitCode !== 0) {
     return `exit code ${result.exitCode}`;
   }
+  if (result?.signal) return `The run was ended by ${result.signal}.`;
+  if (result?.exitCode === null) return 'The run ended without an exit code.';
   return 'provider attempt failed';
 }

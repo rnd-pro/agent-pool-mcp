@@ -142,4 +142,114 @@ describe('the end of a run', () => {
     }));
     assert.equal((await consult(CLAUDE)).structuredContent.status, 'done');
   });
+
+  const ANSWERED = {
+    codex: print(
+      { type: 'thread.started', thread_id: 'thread' },
+      { type: 'turn.started' },
+      { type: 'item.completed', item: { type: 'agent_message', text: 'Answer' } },
+      { type: 'turn.completed' },
+    ),
+    claude: print({ type: 'result', result: 'Answer', is_error: false, num_turns: 1 }),
+    opencode: print({ type: 'text', part: { text: 'Answer' } }, { type: 'step_finish', part: { reason: 'stop' } }),
+    kimi: print({ role: 'assistant', content: 'Answer' }, { role: 'meta', type: 'session.resume_hint', session_id: 'session' }),
+    agy: print({ event: 'result', result: { conversation_id: 'conversation', status: 'SUCCESS', response: 'Answer' } }),
+  };
+  const PARTIAL = {
+    codex: print({ type: 'turn.started' }, { type: 'item.completed', item: { type: 'agent_message', text: 'Part' } }),
+    claude: print({ type: 'assistant', message: { content: [{ type: 'text', text: 'Part' }] } }),
+    opencode: print({ type: 'text', part: { text: 'Part' } }, { type: 'step_finish', part: { reason: 'tool-calls' } }),
+    kimi: print({ role: 'assistant', content: 'Part' }),
+    agy: print({ event: 'step_update', step_update: { step_type: 'agent_response', step_index: 1, state: 'DONE', text_delta: 'Part' } }),
+  };
+  const PROFILES = {
+    codex: CODEX,
+    claude: CLAUDE,
+    opencode: { provider: 'opencode', model: 'stub/model' },
+    kimi: { provider: 'kimi', model: 'kimi-code/k3' },
+    agy: { provider: 'antigravity', model: 'gemini-4-neon-low' },
+  };
+
+  for (let [name, profile] of Object.entries(PROFILES)) {
+    it(`${profile.provider}: a signal is no success and starts no other profile`, async () => {
+      for (let body of ['', PARTIAL[name], ANSWERED[name]]) {
+        stub(name, body + KILLED);
+        let task = await run(profile, { provider: 'mock' });
+        assert.equal(task.status, 'error', body);
+        assert.match(task.error, /SIGKILL/);
+        assert.equal(fallbacks(task), 0);
+      }
+    });
+
+    it(`${profile.provider}: a run limit fails an unfinished run and keeps a finished answer`, async () => {
+      // The inactivity limit is the 600 s soft limit times this.
+      loadConfig().limits.hardTimeoutMultiplier = 0.001;
+      stub(name, PARTIAL[name] + HOLD);
+      let cut = await run(profile);
+      assert.equal(cut.status, 'error');
+      assert.match(cut.error, /The run was stopped/);
+      stub(name, ANSWERED[name] + HOLD);
+      let answered = await run(profile);
+      assert.equal(answered.status, 'done', answered.error);
+      assert.equal(answered.result.response, 'Answer');
+    });
+
+    it(`${profile.provider}: a cancelled run stays cancelled`, async () => {
+      stub(name, PARTIAL[name] + HOLD);
+      for (let stop of ['cancel_task', 'finish_task']) {
+        let taskId = await start(profile);
+        let task = getTask(taskId);
+        await until(() => task.liveEvents.some(event => event.content === 'Part'), 'the run printed');
+        await call(stop, { task_id: taskId });
+        await new Promise(resolve => setTimeout(resolve, 200));
+        assert.equal(task.status, 'cancelled', stop);
+      }
+    });
+  }
+
+  it('keeps the answer that reached the step limit', async () => {
+    loadConfig().limits.maxSteps = 1;
+    for (let name of ['opencode', 'agy']) {
+      stub(name, ANSWERED[name] + HOLD);
+      let task = await run(PROFILES[name]);
+      assert.equal(task.status, 'done', task.error);
+      stub(name, PARTIAL[name] + HOLD);
+      assert.equal((await run(PROFILES[name])).status, 'error');
+    }
+  });
+
+  // Silent until it is stopped: the soft timeout comes first, the run limit directly after it.
+  async function runPastSoftTimeout(name, late) {
+    stub(name, `process.on('SIGTERM', () => setTimeout(() => {\n${late}\n}, 300));${HOLD}`);
+    let { provider, model } = PROFILES[name];
+    let response = await call('delegate_task', {
+      cwd: ROOT,
+      prompt: 'go',
+      context_mode: 'off',
+      route: {
+        provider,
+        model,
+        stage: 'delegate',
+        source: 'role',
+        reason: 'test',
+        limits: {
+          softSeconds: 1,
+          hardSeconds: 1,
+        },
+      },
+    });
+    let task = getTask(response.structuredContent?.taskId);
+    assert.ok(task, response.content[0].text);
+    await until(() => task.result?.softTimeout, 'the soft timeout');
+    await until(() => !task.result.softTimeout, 'the late result');
+    return task;
+  }
+
+  it('fails a run that is stopped after its soft timeout', async () => {
+    for (let name of ['claude', 'codex']) {
+      let task = await runPastSoftTimeout(name, `${PARTIAL[name]} process.exit(1);`);
+      assert.equal(task.status, 'error', name);
+      assert.match(task.error, /The run was stopped/);
+    }
+  });
 });

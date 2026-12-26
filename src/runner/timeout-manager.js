@@ -96,11 +96,20 @@ export function describeRunLimit(stop) {
 }
 
 /**
- * The run limit stop of a finished process, for its result; empty when the process was not stopped by the limit.
+ * How a finished process ended, for its result: its signal, the run limit that stopped it, and whether the pool only
+ * cleaned up a process that had given its complete final answer.
  *
  * @param {{stopped: RunLimitStop|null}|null} watchdog
- * @returns {{stopped?: RunLimitStop}}
+ * @param {string|null} signal
+ * @param {boolean} isAnswered the stream ended with the end of an answered turn
+ * @param {boolean} [isStepLimit] the pool stopped the process at its step limit
+ * @returns {{stopped?: RunLimitStop, signal?: string, answeredBeforeStop?: boolean}}
  */
-export function runLimitRecord(watchdog) {
-  return watchdog?.stopped ? { stopped: watchdog.stopped } : {};
+export function runLimitRecord(watchdog, signal, isAnswered, isStepLimit = false) {
+  let stopped = watchdog?.stopped;
+  return {
+    ...(stopped ? { stopped } : {}),
+    ...(signal ? { signal } : {}),
+    ...(isAnswered && (stopped || isStepLimit) ? { answeredBeforeStop: true } : {}),
+  };
 }
