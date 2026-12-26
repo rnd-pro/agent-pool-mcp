@@ -392,6 +392,8 @@ export function runAntigravityStreaming({
     let pendingFailure = null;
     // Only the CLI's own result line ends an answer; a later step starts the next one.
     let isAnswered = false;
+    // A tool that only started, or the cut-off line of one, leaves no record of its own.
+    let mayHaveActed = false;
     let violation = null;
     let resumeOnly = Boolean(sessionId);
     // The answer text streamed so far: the response of a run that ends before its result line.
@@ -430,6 +432,7 @@ export function runAntigravityStreaming({
           && !parsed.result.response && parsed.result.conversation_id === sessionId;
         if (resumeOnly) pendingFailure = parsed.result.error;
       }
+      if (parsed.event === 'step_update' && parsed.step_update?.step_type === 'tool') mayHaveActed = true;
       let step = parsed.event === 'step_update' && parsed.step_update?.step_type === 'agent_response' ? parsed.step_update : null;
       deltaText += step?.text_delta ?? '';
       if (parsed.event === 'result') isAnswered = parsed.result?.status !== 'ERROR' && !parsed.result?.error;
@@ -530,6 +533,7 @@ export function runAntigravityStreaming({
           continue;
         }
 
+        if (trimmed.startsWith('{')) mayHaveActed = true;
         plainText += `${line}\n`;
         if (taskId) {
           pushTaskEvent(taskId, {
@@ -567,6 +571,7 @@ export function runAntigravityStreaming({
         if (parsed) {
           acceptLine(parsed);
         } else {
+          if (trimmed.startsWith('{')) mayHaveActed = true;
           plainText += buffer;
           if (taskId) {
             pushTaskEvent(taskId, {
@@ -592,6 +597,7 @@ export function runAntigravityStreaming({
         end: runLimitRecord(watchdog, signal, isAnswered, limitSteps),
       });
       if (exitedAt !== null) result.exitedAt = exitedAt;
+      if (mayHaveActed) result.mayHaveActed = true;
       reportResumeFailure(result, 'antigravity', sessionId, resumeOnly && result.exitCode > 0 && !plainText.trim() && result.errors.length > 0
           && result.errors.every(message =>
             sessionDiagnostic(message) === `conversation "${sessionId}" not found`));

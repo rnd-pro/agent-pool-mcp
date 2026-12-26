@@ -3,7 +3,7 @@ import { hasEnded, trackChild, killGroup, reportedLimit, untrackChild } from './
 import {
   setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr,
 } from '../tools/results.js';
-import { readSessionStream, sessionDiagnostics } from './session-stream.js';
+import { hasUnreadableLine, readSessionStream, sessionDiagnostics } from './session-stream.js';
 import { reportResumeFailure, runSessionAttempt } from './missing-session.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
@@ -369,6 +369,7 @@ function runOpencodeAttempt({
         exitCode: code,
         providerLimit: reportedLimit(events),
         totalEvents: events.length,
+        ...(mayHaveActed(events) ? { mayHaveActed: true } : {}),
         // Only the last step of an answer finishes with this reason.
         ...runLimitRecord(watchdog, signal, events.at(-1)?.part?.reason === 'stop', limitSteps),
       };
@@ -385,6 +386,16 @@ function runOpencodeAttempt({
 
     child.stdin.end();
   });
+}
+
+/**
+ * The CLI prints a tool only when it has ended, so a step that is still open can hide one that had started.
+ * @param {object[]} events
+ * @returns {boolean}
+ */
+function mayHaveActed(events) {
+  return hasUnreadableLine(events)
+    || events.findLast(({ type }) => type === 'step_start' || type === 'step_finish')?.type === 'step_start';
 }
 
 /**

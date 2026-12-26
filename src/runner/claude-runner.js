@@ -5,6 +5,7 @@ import path from 'node:path';
 import { trackChild, untrackChild } from './process-manager.js';
 import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
 import { reportResumeFailure } from './missing-session.js';
+import { hasUnreadableLine } from './session-stream.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { createProcessWatchdog, describeRunLimit, runLimitRecord } from './timeout-manager.js';
 import {
@@ -312,7 +313,7 @@ export function runClaudeStreaming({
         parsed = null;
       }
       if (typeof parsed?.type !== 'string') {
-        parsed = { type: 'error', message: 'Claude CLI emitted invalid JSONL.' };
+        parsed = { type: 'error', unreadable: true, message: 'Claude CLI emitted invalid JSONL.' };
       }
       events.push(parsed);
       if (taskId && parsed.type === 'system' && parsed.subtype === 'init' && parsed.session_id) {
@@ -375,6 +376,7 @@ export function runClaudeStreaming({
         errors: extractStreamErrors(events, stderrData),
         exitCode: code,
         totalEvents: events.length,
+        ...(hasUnreadableLine(events) ? { mayHaveActed: true } : {}),
         ...(violation ? { routeViolation: violation } : {}),
         ...(suspended ? { suspended } : {}),
         ...runLimitRecord(watchdog, signal, hasFinalResult(events)),

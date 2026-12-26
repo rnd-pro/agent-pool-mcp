@@ -4,7 +4,7 @@ import { withTeamInstructions } from './team-instructions.js';
 import {
   setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr,
 } from '../tools/results.js';
-import { readSessionStream, sessionDiagnostics } from './session-stream.js';
+import { hasUnreadableLine, readSessionStream, sessionDiagnostics } from './session-stream.js';
 import { reportResumeFailure, runSessionAttempt } from './missing-session.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
@@ -245,6 +245,7 @@ function runKimiAttempt({
         exitCode: code,
         providerLimit: reportedLimit(events),
         totalEvents: events.length,
+        ...(hasUnreadableLine(events) ? { mayHaveActed: true } : {}),
         // The CLI prints the resume hint after the answer, at the end of the turn.
         ...runLimitRecord(watchdog, signal, events.at(-1)?.type === 'session.resume_hint'),
       };

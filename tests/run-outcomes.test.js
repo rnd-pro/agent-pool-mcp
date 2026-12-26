@@ -422,6 +422,28 @@ describe('the end of a run', () => {
     }
   });
 
+  it('starts no other profile after a tool that had started or a line that was cut off', async () => {
+    let tool = state => ({ event: 'step_update', step_update: { step_type: 'tool', step_index: 1, state, tool_name: 'run_command' } });
+    let cut = "process.stdout.write('{\"type\":\"tool_use\",\"part\":{\"ty');";
+    let failed = 'process.exitCode = 1;';
+    let cases = [
+      ['agy', print(tool('ACTIVE'))],
+      ['opencode', print({ type: 'step_start', part: { type: 'step-start' } })],
+      ...Object.keys(PROFILES).map(name => [name, cut]),
+    ];
+    for (let [name, body] of cases) {
+      stub(name, body + failed);
+      let task = await run(PROFILES[name], { provider: 'mock' });
+      assert.equal(fallbacks(task), 0, `${name}: ${body}`);
+      assert.equal(task.status, 'error', name);
+      assert.equal(task.result.mayHaveActed, true, name);
+    }
+    for (let name of Object.keys(PROFILES)) {
+      stub(name, failed);
+      assert.equal(fallbacks(await run(PROFILES[name], { provider: 'mock' })), 1, name);
+    }
+  });
+
   it('completes the record of a late result and keeps the rate limit it reports', async () => {
     let limited = {
       claude: print({ type: 'error', message: 'HTTP 429 Too Many Requests' }),

@@ -306,7 +306,7 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
         parsed = null;
       }
       if (typeof parsed?.type !== 'string') {
-        parsed = { type: 'error', message: 'Codex CLI emitted invalid JSONL.' };
+        parsed = { type: 'error', unreadable: true, message: 'Codex CLI emitted invalid JSONL.' };
       }
       let index = events.length;
       events.push(parsed);

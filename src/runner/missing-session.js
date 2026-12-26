@@ -14,7 +14,7 @@ export function reportResumeFailure(result, provider, sessionId, missing = false
   if (!sessionId || result.softTimeout || result.suspended || result.routeViolation || result.stopped) return result;
   if (!missing && result.exitCode === 0 && !result.errors?.length) return result;
   let clean = !result.response && !result.toolCalls?.length && !result.toolResults?.length
-    && !result.outcome?.tools?.length && (!result.sessionId || result.sessionId === sessionId);
+    && !result.outcome?.tools?.length && !result.mayHaveActed && (!result.sessionId || result.sessionId === sessionId);
   result.resumeFailure = {
     provider: provider.toLowerCase(),
     sessionId,

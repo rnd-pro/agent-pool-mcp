@@ -10,8 +10,17 @@ function parseEvent(line, provider) {
   }
   return {
     type: 'error',
+    unreadable: true,
     message: `${provider} emitted an invalid JSON event. Check the CLI output format.`,
   };
+}
+
+/**
+ * @param {object[]} events
+ * @returns {boolean} whether a line of the output could not be read: it can be the cut-off record of a tool
+ */
+export function hasUnreadableLine(events) {
+  return events.some(event => event.unreadable);
 }
 
 /**

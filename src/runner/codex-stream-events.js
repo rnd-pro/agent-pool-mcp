@@ -3,7 +3,7 @@
  * @module agent-pool/runner/codex-stream-events
  */
 import { limitExcerpt, reportedLimit } from './process-manager.js';
-import { sessionDiagnostics } from './session-stream.js';
+import { hasUnreadableLine, sessionDiagnostics } from './session-stream.js';
 import { codexBilling, readTurnRecords, responseTokens } from './codex-turn.js';
 import { privateSessionField } from '../tools/session-fields.js';
 import { classifyDiagnostics } from './codex-diagnostics.js';
@@ -91,7 +91,7 @@ function finalTurn(events) {
 
 // Reasoning, an error or an item without text changes nothing; any other item, also one that only started, may have.
 function mayHaveActed(events) {
-  return events.some(({ type, item }) => type === 'turn.completed'
+  return hasUnreadableLine(events) || events.some(({ type, item }) => type === 'turn.completed'
     || (type.startsWith('item.') && item && !['reasoning', 'error'].includes(item.type)
       && (item.type !== 'agent_message' || item.text?.trim())));
 }
