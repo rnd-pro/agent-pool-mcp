@@ -6,7 +6,7 @@ import { ownError, reportedLimit, trackChild, untrackChild } from './process-man
 import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
 import { reportResumeFailure } from './missing-session.js';
 import { onRunClosed } from './run-close.js';
-import { hasUnreadableLine } from './session-stream.js';
+import { hasUnreadableLine, parseEventLine } from './session-stream.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { createProcessWatchdog, describeRunLimit, runLimitRecord } from './timeout-manager.js';
 import {
@@ -310,15 +310,7 @@ export function runClaudeStreaming({
 
     let receiveLine = line => {
       if (!line.trim()) return;
-      let parsed;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        parsed = null;
-      }
-      if (typeof parsed?.type !== 'string') {
-        parsed = { type: 'error', unreadable: true, message: 'Claude CLI emitted invalid JSONL.' };
-      }
+      let parsed = parseEventLine(line, 'Claude CLI', event => typeof event.type === 'string');
       events.push(parsed);
       if (taskId && parsed.type === 'system' && parsed.subtype === 'init' && parsed.session_id) {
         setTaskSessionId(taskId, parsed.session_id);

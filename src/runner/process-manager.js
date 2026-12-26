@@ -460,17 +460,22 @@ process.on('SIGINT', () => {
 // a successful answer never opens one.
 
 const HTTP_THROTTLE = /(?:^|\bhttp(?:\/[\d.]+)?\s+|\b(?:status(?:[ _-]?code)?|code|error)["']?\s*[:=]?\s*["']?)429(?=$|[ \t,}]|["']|:(?!\d))/im;
-const QUOTA_ERROR = /\b(?:too many requests|resource[ _]exhausted|quota[ _](?:exceeded|exhausted|reached)|rate[ _-]?limit(?:ed|[ _-](?:error|exceeded|reached|hit)))\b/i;
+const QUOTA_ERROR = /\b(?:too many requests|resource[ _]exhausted|quota[ _](?:exceeded|exhausted|reached)|exceeded your current quota|rate[ _-]?limit(?:ed|[ _-](?:error|exceeded|reached|hit)))\b/i;
 const RATE_LIMIT_STATUS = /^(?:error:\s*)?rate[ _-]?limit[.!]?\s*$/im;
 const HTTP_OVERLOAD = new RegExp(HTTP_THROTTLE.source.replace('429', '529'), 'im');
 const OVERLOAD_ERROR = /\boverloaded_error\b|\b529 overloaded\b/i;
 const OUT_OF_CREDITS = /\bout of credits\b|\bcredit balance is too low\b|\binsufficient[ _](?:quota|credits|balance)\b|\bexceeded your current quota\b/i;
+// A limit with one of these ends by itself, also when its text speaks of the plan and the billing.
+const ENDS_BY_ITSELF = /\bresource[ _]exhausted\b|\bresets?(?:_at)?\b|retry[ _-]?(?:delay(?:ms)?|after)[:"'\s\\]*(?:\d|[a-z]{3}, \d)|\b(?:re)?try(?: again)?\s+(?:in|at|on)\s+(?:an?\b|\d|\w+ \d)/i;
 const LOG_PREFIX = /^(?:\d{4}-\d\d-\d\dT\S+\s+)?(?:ERROR\s+[\w:.]+:\s+|\[error\]\s*)?/i;
-const OWN_ERROR = /^(?:(?:(?:api|llm|provider|http) )?error\b|http\b|429\b|529\b|you(?:['’]ve hit| have (?:hit|exceeded|no|run out)|['’]re out| exceeded)\b|your (?:workspace|organization|account|plan|credit|quota|usage)\b|credit balance\b|(?:rate|usage)[ _-]limit|too many requests|insufficient)/i;
+const OWN_PREFIX = /^(?:(?:(?:api|llm|provider|http) ?)?error(?: code)?(?::\s*|\s+(?=\d{3}\b))|llm request failed:\s*)+/i;
+const OWN_ERROR = /^(?:\{|http\b|status\b|429\b|529\b|you(?:['’]ve hit| have (?:hit|exceeded|no|run out)|['’]re out| are out| exceeded)\b|your (?:workspace|organization|account|plan|credit|quota|usage)\b|credit balance\b|(?:rate|usage)[ _-]limit|quota\b|resource[ _]exhausted|too many requests|insufficient|overloaded)/i;
+const QUOTED_FAILURE = /\b(?:tests?|expected|assert\w*|command failed)\b/i;
+const NOTICE = /^(?:npm (?:notice|warn)\b|\(node:\d+\)|\(Use `node --trace)/i;
 const DEFAULT_RATE_LIMIT_MS = 60_000;
 const MAX_TEXT_WAIT_MS = 15 * 60_000;
 const USAGE_LIMIT = /\busage limit\b|\bhit your (?:[\w-]+ ){0,3}limit\b/i;
-const RELATIVE_RESET = /(?:resets?|try again)\s+in\s+(?:(\d+)\s*d[a-z]*)?[\s,]*(?:(\d+)\s*h[a-z]*)?[\s,]*(?:(\d+)\s*m(?!s)[a-z]*)?[\s,]*(?:(\d+)(?:\.\d+)?\s*s[a-z]*)?/i;
+const RELATIVE_RESET = /(?:resets?|(?:re)?try(?: again)?)\s+in\s+(?:(\d+)\s*d[a-z]*)?[\s,]*(?:(\d+)\s*h[a-z]*)?[\s,]*(?:(\d+)\s*m(?!s)[a-z]*)?[\s,]*(?:(\d+(?:\.\d+)?)\s*s[a-z]*)?/i;
 const CLOCK_RESET = /try again at (?:([a-z]{3,9} \d{1,2})(?:st|nd|rd|th)?,? (\d{4}),? )?((\d{1,2}):(\d{2})\s*([AP])M)/i;
 const DAY_MINUTES = 24 * 60;
 const RECENT_MINUTES = 60;
@@ -479,10 +484,10 @@ const CLOCK_MARGIN_MS = 65_000;
 
 /**
  * @param {string} text
- * @returns {boolean}
+ * @returns {boolean} whether only a person can end the refusal
  */
 export function isOutOfCredits(text) {
-  return OUT_OF_CREDITS.test(text);
+  return OUT_OF_CREDITS.test(text) && !ENDS_BY_ITSELF.test(text);
 }
 
 function isOverloadDiagnostic(text) {
@@ -526,10 +531,10 @@ function clockWaitMs([, day, year, clock, hour, minute, half], now) {
  * @returns {number|null}
  */
 export function parseRetryDelayMs(text, now = Date.now()) {
-  let ms = text.match(/retryDelayMs[:"'\s]*(\d+)/i);
+  let ms = text.match(/retryDelayMs[:"'\s\\]*(\d+)/i);
   if (ms) return Number(ms[1]);
-  let seconds = text.match(/retryDelay[:"'\s]*(\d+)s/i) || text.match(/Retry-After[:"'\s]*(\d+)/i);
-  if (seconds) return Number(seconds[1]) * 1000;
+  let seconds = text.match(/retryDelay[:"'\s\\]*(\d+(?:\.\d+)?)s/i) || text.match(/Retry-After[:"'\s\\]*(\d+)/i);
+  if (seconds) return Math.ceil(Number(seconds[1]) * 1000);
   let date = text.match(/Retry-After[:"'\s]*([a-z]{3}, \d\d [a-z]{3} \d{4} \d\d:\d\d:\d\d GMT)/i);
   if (date) {
     let at = Date.parse(date[1]);
@@ -537,7 +542,7 @@ export function parseRetryDelayMs(text, now = Date.now()) {
   }
   let [, days, hours, minutes, secs] = (text.match(RELATIVE_RESET) ?? []).map(part => Number(part) || 0);
   let relative = (((days * 24 + hours) * 60 + minutes) * 60 + secs) * 1000;
-  if (relative > 0) return relative;
+  if (relative > 0) return Math.ceil(relative);
   let clock = text.match(CLOCK_RESET);
   if (clock) {
     let wait = clockWaitMs(clock, now);
@@ -562,33 +567,36 @@ export function parseRetryDelayMs(text, now = Date.now()) {
  */
 function limitOf(text) {
   if (isOutOfCredits(text)) return { until: null, kind: 'credits' };
-  if (isOverloadDiagnostic(text) || !isRateLimitDiagnostic(text)) return undefined;
+  if (isOverloadDiagnostic(text) || !(isRateLimitDiagnostic(text) || OUT_OF_CREDITS.test(text))) return undefined;
   let waitMs = parseRetryDelayMs(text);
   return { until: waitMs === null ? null : Date.now() + waitMs };
 }
 
 /**
  * The CLI's own error at the end of a text that can also hold other output, such as stderr. Only indented lines (a
- * stack, a detail) may follow it, and a quoted assertion or log line does not start like one.
+ * stack, a detail) and notices of npm or Node may follow it. The limit has to come first in it: a text that names
+ * something else before, or a test, can quote the output of a command.
  *
  * @param {string} text
  * @returns {string}
  */
 export function ownError(text) {
-  let last = String(text ?? '').trimEnd().split(/\r?\n(?=\S)/).at(-1).replace(LOG_PREFIX, '');
-  return OWN_ERROR.test(last) ? last : '';
+  let last = String(text ?? '').trimEnd().split(/\r?\n(?=\S)/).findLast(entry => !NOTICE.test(entry)) ?? '';
+  last = last.replace(LOG_PREFIX, '');
+  return OWN_ERROR.test(last.replace(OWN_PREFIX, '')) && !QUOTED_FAILURE.test(last.split('\n')[0]) ? last : '';
 }
 
 /**
  * The limit named by the provider's error event that ended the run, or else by the CLI's own error text. An error the
- * run went on after, tool output and answers are never read here.
+ * run went on after, tool output and answers are never read here, and a line that was no event says nothing about it.
  *
  * @param {object[]} events the run's stream events
  * @param {string} [ownText] from `ownError`
  * @returns {ProviderLimitReport|undefined}
  */
 export function reportedLimit(events, ownText = '') {
-  let last = events.findLast(event => event.type !== 'result' && event.role !== 'meta');
+  let last = events.findLast(event => event.type !== 'result' && event.role !== 'meta'
+    && !event.unreadable && !event.plainText);
   if (last?.type !== 'error' && last?.type !== 'turn.failed') return limitOf(ownText);
   let { message, error } = last;
   let text = [message, error?.message ?? error, error?.data && JSON.stringify(error.data)]

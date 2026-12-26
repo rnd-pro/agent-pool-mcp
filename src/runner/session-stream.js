@@ -1,23 +1,40 @@
 import { pushTaskEvent } from '../tools/results.js';
 import { boundedProcessError } from './process-error.js';
 
-function parseEvent(line, provider) {
+/**
+ * @param {string} line
+ * @returns {boolean} whether a line that could not be read started as an event, so it can be the cut-off record of a tool
+ */
+export function isCutOffEvent(line) {
+  return line.trimStart().startsWith('{');
+}
+
+/**
+ * One line of a CLI's event stream. A line that is no event becomes an error event with a mark: `unreadable` for a
+ * cut-off event, `plainText` for a notice or banner, which shows no work of the run.
+ *
+ * @param {string} line
+ * @param {string} cli
+ * @param {(event: object) => boolean} [isEvent]
+ * @returns {Record<string, any>}
+ */
+export function parseEventLine(line, cli, isEvent = () => true) {
   try {
     let event = JSON.parse(line);
-    if (event && typeof event === 'object' && !Array.isArray(event)) return event;
+    if (event && typeof event === 'object' && !Array.isArray(event) && isEvent(event)) return event;
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
   }
   return {
     type: 'error',
-    unreadable: true,
-    message: `${provider} emitted an invalid JSON event. Check the CLI output format.`,
+    ...(isCutOffEvent(line) ? { unreadable: true } : { plainText: true }),
+    message: `${cli} emitted an invalid JSON event. Check the CLI output format.`,
   };
 }
 
 /**
  * @param {object[]} events
- * @returns {boolean} whether a line of the output could not be read: it can be the cut-off record of a tool
+ * @returns {boolean} whether an event of the output was cut off
  */
 export function hasUnreadableLine(events) {
   return events.some(event => event.unreadable);
@@ -33,7 +50,7 @@ export function readSessionStream(stdout, { provider, taskId, watchdog }, receiv
   let connected = false;
   let buffer = '';
   let read = line => {
-    if (line.trim()) receive(parseEvent(line, provider));
+    if (line.trim()) receive(parseEventLine(line, provider));
   };
   stdout.setEncoding('utf8').on('data', chunk => {
     watchdog?.kick();

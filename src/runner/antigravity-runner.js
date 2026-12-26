@@ -12,6 +12,8 @@ import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { withTeamInstructions } from './team-instructions.js';
 import { sessionDiagnostic, reportResumeFailure } from './missing-session.js';
 import { onRunClosed } from './run-close.js';
+import { isCutOffEvent } from './session-stream.js';
+import { boundedProcessError } from './process-error.js';
 import { createAntigravityStreamNormalizer } from './antigravity-stream.js';
 import { antigravityRunControls, countAntigravityGuardRefusals } from './antigravity-run-guard.js';
 import { readModelRouting } from './model-routing.js';
@@ -237,10 +239,13 @@ function buildRunResult({
     .filter((e) => e.type === 'error')
     .map((e) => e.message || JSON.stringify(e));
   if (stderrData && code !== 0) errors.push(stderrData);
+  // Text outside the event stream of a failed run is a notice of the CLI, not an answer.
+  let notice = code > 0 ? plainText.trim() : '';
 
   return {
     sessionId: initEvent?.session_id || resultEvent?.session_id || sessionId || null,
-    response: extractResponse(events, plainText, deltaText),
+    response: extractResponse(events, notice ? '' : plainText, deltaText),
+    ...(notice ? { warnings: [`The CLI printed outside its event stream: ${boundedProcessError(notice, code)}`] } : {}),
     stats: buildAntigravityStats({ resultEvent, initEvent, events, runGuard, resumed }),
     toolCalls: extractToolCalls(events),
     toolResults: extractToolResults(events),
@@ -536,7 +541,7 @@ export function runAntigravityStreaming({
           continue;
         }
 
-        if (trimmed.startsWith('{')) mayHaveActed = true;
+        if (isCutOffEvent(trimmed)) mayHaveActed = true;
         plainText += `${line}\n`;
         if (taskId) {
           pushTaskEvent(taskId, {
@@ -574,7 +579,7 @@ export function runAntigravityStreaming({
         if (parsed) {
           acceptLine(parsed);
         } else {
-          if (trimmed.startsWith('{')) mayHaveActed = true;
+          if (isCutOffEvent(trimmed)) mayHaveActed = true;
           plainText += buffer;
           if (taskId) {
             pushTaskEvent(taskId, {

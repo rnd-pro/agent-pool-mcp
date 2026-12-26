@@ -10,6 +10,7 @@ import { getProjectStateDir } from '../src/runtime/paths.js';
 import {
   calculateCapacity,
   countAgentProcesses,
+  ownError,
   parseRetryDelayMs,
   reportedLimit,
   recordRateLimitFromResult,
@@ -158,6 +159,25 @@ describe('provider waits of a failed run', () => {
     assert.deepEqual(reportedLimit([{ type: 'error', message: "You've hit your usage limit." }]), { until: null });
     assert.equal(reportedLimit([{ type: 'item.completed', item: { aggregated_output: 'HTTP 429 Retry-After: 7200' } }]), undefined);
     assert.equal(reportedLimit([{ type: 'error', message: 'stream disconnected' }]), undefined);
+  });
+
+  it('takes only the error of the CLI itself from a text, not one that quotes a command', () => {
+    let named = text => Boolean(reportedLimit([], ownError(text)));
+    for (let text of [
+      'Error: HTTP 429 Too Many Requests\nnpm notice New version available',
+      'Error: HTTP 429 Too Many Requests\n(node:12) Warning: deprecated\n(Use `node --trace-warnings ...` to show where the warning was created)',
+      'APIError: 429 Too Many Requests',
+      'LLM request failed: 429 Too Many Requests',
+      'Error: 429 {"error":{"type":"rate_limit_error"}}',
+      "You've hit your usage limit.",
+    ]) assert.equal(named(text), true, text);
+    for (let text of [
+      'Error: Command failed: npm test: got HTTP 429 Too Many Requests',
+      'Error: test "usage limit" failed',
+      'Error: tool bash failed: expected 200, got status 429',
+      'Error: connection lost\nHTTP 429 Too Many Requests (from test log)',
+      'AssertionError: rate limit exceeded should answer 429',
+    ]) assert.equal(named(text), false, text);
   });
 
   it('takes no reset from an error the run recovered from', () => {

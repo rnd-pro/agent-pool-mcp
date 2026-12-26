@@ -134,7 +134,7 @@ export function classifyDiagnostics(stderr, evidence, eligible) {
       errors.push('Unverified Codex tool error. Inspect the invocation and its session record.');
     } else {
       errors.push(line);
-      if (!isQuoting) own.push(line);
+      if (!isQuoting) own.push(lines[i].trimEnd());
     }
   }
   if (errors.length && warnings.delete(CATALOG_NOTICE)) errors.push(CATALOG_NOTICE);

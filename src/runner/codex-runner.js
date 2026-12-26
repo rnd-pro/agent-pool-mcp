@@ -5,6 +5,7 @@ import { loadConfig, withRouteHardLimit } from './config.js';
 import { codexRunControls } from './codex-run-guard.js';
 import { sessionDiagnostic, reportResumeFailure } from './missing-session.js';
 import { onRunClosed } from './run-close.js';
+import { isCutOffEvent, parseEventLine } from './session-stream.js';
 import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import { createProviderRuntimeEnv } from './provider-config.js';
 import { codexShellControls } from './shell-environment.js';
@@ -57,7 +58,7 @@ function tomlString(value) {
 
 function isBootstrapProgressEvent(event) {
   if (!event || typeof event !== 'object') return false;
-  if (CODEX_BOOTSTRAP_IGNORED_EVENT_TYPES.has(event.type)) return false;
+  if (event.plainText || CODEX_BOOTSTRAP_IGNORED_EVENT_TYPES.has(event.type)) return false;
   if (event.type === 'event_msg') {
     let payloadType = event.payload?.type;
     return Boolean(payloadType && !CODEX_BOOTSTRAP_IGNORED_PAYLOAD_TYPES.has(payloadType));
@@ -247,8 +248,8 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
       let snapshot = codexSnapshot(events, startedAt, sessionId, {
         code: null, timeout: 'bootstrap', stderrData, taskSecret,
       });
-      let nothingStarted = !buffer.trim() && !snapshot.outcome.turn.id && !snapshot.outcome.tools.length
-        && events.every(event => event.type === 'session_meta');
+      let nothingStarted = !isCutOffEvent(buffer) && !snapshot.outcome.turn.id && !snapshot.outcome.tools.length
+        && events.every(event => event.type === 'session_meta' || event.plainText);
       let errMsg = `Codex bootstrap stalled: no substantive JSONL event within ${seconds}s.`;
 
       killGroup(child.pid);
@@ -300,15 +301,7 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
 
     function receiveLine(line) {
       if (!line.trim()) return;
-      let parsed;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        parsed = null;
-      }
-      if (typeof parsed?.type !== 'string') {
-        parsed = { type: 'error', unreadable: true, message: 'Codex CLI emitted invalid JSONL.' };
-      }
+      let parsed = parseEventLine(line, 'Codex CLI', event => typeof event.type === 'string');
       let index = events.length;
       events.push(parsed);
       if (isBootstrapProgressEvent(parsed)) stopBootstrapWatchdog();

@@ -88,7 +88,8 @@ export function hasAnswerBeforeError(events) {
  * @returns {object[]}
  */
 export function finalError(events) {
-  let last = events.findLast(event => ['assistant', 'user', 'result', 'error'].includes(event.type));
+  let last = events.findLast(event => ['assistant', 'user', 'result', 'error'].includes(event.type)
+    && !event.unreadable && !event.plainText);
   if (last?.type === 'error') return [last];
   if (last?.type !== 'result' || !last.is_error) return [];
   let texts = Array.isArray(last.errors) && last.errors.length ? last.errors : [last.result];
