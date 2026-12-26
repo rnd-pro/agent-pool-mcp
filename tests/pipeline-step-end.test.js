@@ -51,11 +51,11 @@ describe('the end of a pipeline step', () => {
     await until(() => !getDaemonStatus(project).running, 'the daemon stopped');
   }
 
-  function start(commands) {
+  function start(commands, triggers = {}) {
     project = fs.mkdtempSync(path.join(ROOT, 'project-'));
     let steps = Object.entries(commands).map(([name, command]) => ({
       name,
-      trigger: 'start',
+      trigger: triggers[name] ?? 'start',
       type: 'execution_node',
       prompt: command,
       count: name === 'pair' ? 2 : 1,
@@ -108,6 +108,23 @@ describe('the end of a pipeline step', () => {
     assert.equal(bounceBack(project, 'bounced', 'again', runId).success, true);
     await until(() => step('bounced').completedAt, 'the second attempt ended');
     assert.equal(step('bounced').status, 'success', step('bounced').error);
+  });
+
+  it('forgets how the caller of a bounce ended when it runs again', async () => {
+    let first = path.join(ROOT, 'caller');
+    let bounced = path.join(ROOT, 'bounced');
+    let { runId, step } = start({
+      target: 'sleep 0.2',
+      caller: `if [ -e "${first}" ]; then exit 0; fi; touch "${first}"; while [ ! -e "${bounced}" ]; do sleep 0.1; done; kill -9 $$`,
+    }, { caller: { type: 'on_complete', step: 'target' } });
+    await until(() => fs.existsSync(first) && step('caller').pid, 'the caller runs');
+    assert.equal(bounceBack(project, 'target', 'again', runId).success, true);
+    await until(() => step('caller').status === 'waiting_bounce', 'the caller waits');
+    fs.writeFileSync(bounced, '');
+    await until(() => step('caller').completedAt, 'the caller ended');
+    assert.equal(step('caller').status, 'success', step('caller').error);
+    assert.equal(step('caller').exitCode, 0);
+    assert.equal(step('caller').error, null);
   });
 
   it('keeps a cancelled step cancelled', async () => {

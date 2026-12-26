@@ -593,6 +593,8 @@ function applySignals(run, signals, pipeline) {
 function spawnStep(stepDef, run, runId, bounceReason) {
   const count = stepDef.count || 1;
   const pids = [];
+  // The end of an earlier attempt is not the end of this one.
+  Object.assign(run.steps[stepDef.name], { exitCode: null, error: null });
 
   // Resolve group
   let groupConfig = {};
