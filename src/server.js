@@ -1380,6 +1380,12 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
           // The live model check judges every reported model against this attempt's route.
           route: profile.routing,
         };
+        let running = getTask(taskId);
+        if (running) running.onLateResult = (late) => {
+          late.provider = profile.provider;
+          checkAttemptRoute(late, profile.routing, attempt.runGuard);
+          if (availabilityRefusal(profile.provider, { model: profile.model })?.reason !== 'quota') recordRateLimitFromResult(late, profile.provider);
+        };
         try {
           result = await runFn(attemptOpts);
         } catch (err) {

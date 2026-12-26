@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { loadConfig, resetConfig } from '../src/runner/config.js';
+import { availabilityRefusal } from '../src/runner/provider-availability.js';
 import { createServer } from '../src/server.js';
 import { consultPeer } from '../src/tools/consult.js';
 import { createGroup } from '../src/tools/groups.js';
@@ -23,6 +24,7 @@ const CLAUDE = {
 const PREVIOUS = {
   PATH: process.env.PATH,
   AGENT_POOL_PROVIDERS: process.env.AGENT_POOL_PROVIDERS,
+  AGENT_POOL_ADMISSION: process.env.AGENT_POOL_ADMISSION,
 };
 
 const print = (...events) => events.map(event => `console.log(${JSON.stringify(JSON.stringify(event))});`).join('\n');
@@ -48,6 +50,7 @@ describe('the end of a run', () => {
 
   before(() => {
     process.env.PATH = `${ROOT}${path.delimiter}${PREVIOUS.PATH}`;
+    process.env.AGENT_POOL_ADMISSION = 'off';
     process.env.AGENT_POOL_PROVIDERS = 'claude,codex,opencode,kimi,antigravity';
     handler = createServer()._requestHandlers.get('tools/call');
   });
@@ -250,6 +253,19 @@ describe('the end of a run', () => {
       let task = await runPastSoftTimeout(name, `${PARTIAL[name]} process.exit(1);`);
       assert.equal(task.status, 'error', name);
       assert.match(task.error, /The run was stopped/);
+    }
+  });
+
+  it('completes the record of a late result and keeps the rate limit it reports', async () => {
+    let limited = {
+      claude: print({ type: 'error', message: 'HTTP 429 Too Many Requests' }),
+      codex: print({ type: 'turn.failed', message: 'HTTP 429 Too Many Requests' }),
+    };
+    for (let name of ['claude', 'codex']) {
+      let { result } = await runPastSoftTimeout(name, `${limited[name]} process.exit(1);`);
+      assert.equal(result.provider, name);
+      assert.equal(result.routeCheck.expected, PROFILES[name].model);
+      assert.equal(availabilityRefusal(name, { model: PROFILES[name].model })?.reason, 'cooldown');
     }
   });
 });

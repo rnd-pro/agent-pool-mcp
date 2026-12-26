@@ -287,6 +287,7 @@ export function updateTaskResult(taskId, result) {
     return;
   }
 
+  if (entry.result?.softTimeout && ['running', 'done'].includes(entry.status)) entry.onLateResult?.(result);
   if (entry.status === 'running' && entry.result?.softTimeout && entry.result.outcome) {
     completeTask(taskId, result);
     return;
