@@ -133,6 +133,7 @@ export function finishTask(taskId, options = {}) {
       entry.pid = null;
       entry.status = 'cancelled';
       entry.completedAt = Date.now();
+      ledgerRelease(entry);
       getBoardStore(entry.cwd).updateNodeStatus(currentTaskId, { status: 'cancelled', completedAt: new Date().toISOString() });
       notifyTask(currentTaskId, 'cancelled', { meta: getTaskMeta(currentTaskId) });
       summary.push(`- \`${currentTaskId.substring(0, 8)}\`: running -> cancelled, process attempts=${attempted}, killed=${killed}`);
