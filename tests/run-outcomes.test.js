@@ -125,6 +125,34 @@ describe('the end of a run', () => {
     }
   });
 
+  it('starts a resumed conversation and a recovery turn once, also when the run did nothing', async () => {
+    loadConfig().limits.bootstrapTimeout = 0.5;
+    stub('codex', HOLD);
+    createGroup(ROOT, {
+      name: 'one-start',
+      profiles: [CODEX, { provider: 'codex', model: 'gpt-5.6-luna' }],
+    });
+    for (let extra of [{ session_id: 'earlier-thread' }, { recovery_attempt: true }]) {
+      let response = await call('delegate_task', {
+        cwd: ROOT,
+        prompt: 'go',
+        context_mode: 'off',
+        resource_group: 'one-start',
+        ...extra,
+      });
+      let task = getTask(response.structuredContent?.taskId);
+      assert.ok(task, response.content[0].text);
+      await until(() => task.status !== 'running', 'the task ended');
+      assert.equal(task.status, 'error');
+      assert.equal(fallbacks(task), 0);
+      assert.deepEqual(task.result.resumeFailure, extra.session_id && {
+        provider: 'codex',
+        sessionId: 'earlier-thread',
+        evidence: 'uncertain',
+      });
+    }
+  });
+
   it('ends a failed consultation as an error with its reason, and keeps an empty answer as it is', async () => {
     let consult = profile => consultPeer({
       ...profile,

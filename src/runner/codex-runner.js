@@ -261,7 +261,7 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
         });
       }
 
-      resolve({
+      resolve(reportResumeFailure({
         ...snapshot,
         response: '',
         errors: [errMsg, ...snapshot.errors],
@@ -270,7 +270,7 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
         bootstrapStalled: true,
         nothingStarted,
         timeoutSeconds: seconds,
-      });
+      }, 'codex', sessionId));
     }
 
     let bootstrapMs = bootstrapTimeoutMs(config);
