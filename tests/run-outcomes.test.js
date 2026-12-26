@@ -506,6 +506,29 @@ describe('the end of a run', () => {
     assert.equal((await resume('claude', 'requested-id')).result.sessionChange, undefined);
   });
 
+  it('reports a resume as uncertain when the CLI cannot start', async () => {
+    let { PATH } = process.env;
+    process.env.PATH = path.join(ROOT, 'empty');
+    try {
+      for (let name of Object.keys(PROFILES)) {
+        let { provider } = PROFILES[name];
+        let result = await selectStreamingRunner(provider, 'unstarted')({
+          prompt: 'go',
+          cwd: ROOT,
+          sessionId: 'asked',
+        });
+        assert.match(result.errors[0], /Failed to start/, name);
+        assert.deepEqual(result.resumeFailure, {
+          provider,
+          sessionId: 'asked',
+          evidence: 'uncertain',
+        });
+      }
+    } finally {
+      process.env.PATH = PATH;
+    }
+  });
+
   it('settles a late result also when it cannot be finished', async () => {
     let notified = [];
     setNotifyCallback((taskId, type, data) => notified.push([taskId, type, data]));

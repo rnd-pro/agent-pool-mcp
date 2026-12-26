@@ -289,13 +289,13 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
       let errMsg = `Failed to start codex process: ${err.message}`;
       if (taskId) pushTaskStderr(taskId, errMsg);
 
-      resolve({
+      resolve(reportResumeFailure({
         ...codexSnapshot([], startedAt, null, { code: -1 }),
         errors: [errMsg],
         exitCode: -1,
         totalEvents: 0,
         softTimeout: false,
-      });
+      }, 'codex', sessionId));
     });
 
     function receiveLine(line) {

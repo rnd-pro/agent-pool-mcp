@@ -293,7 +293,7 @@ export function runClaudeStreaming({
       let errMsg = `Failed to start claude process: ${err.message}`;
       if (taskId) pushTaskStderr(taskId, errMsg);
 
-      resolve({
+      resolve(reportResumeFailure({
         sessionId: null,
         response: '',
         stats: null,
@@ -303,7 +303,7 @@ export function runClaudeStreaming({
         exitCode: -1,
         totalEvents: 0,
         softTimeout: false,
-      });
+      }, 'claude', sessionId));
     });
 
     let receiveLine = line => {
