@@ -37,9 +37,10 @@ function toolRecord(item, index) {
  * Convert a CLI event to task notifications. A tool can emit both a call and a result.
  * @param {object} ev
  * @param {number} index position in the JSONL event list, also used by codexSnapshot
+ * @param {string|null} [taskSecret] removed from an error message
  * @returns {object|object[]|null}
  */
-export function normalizeCodexEvent(ev, index) {
+export function normalizeCodexEvent(ev, index, taskSecret = null) {
   if (ev.type === 'item.completed' && ev.item) {
     let item = ev.item;
     if (item.type === 'agent_message') {
@@ -59,10 +60,12 @@ export function normalizeCodexEvent(ev, index) {
   }
 
   if (ev.type === 'error') {
+    let raw = ev.message ?? ev.error?.message ?? ev.error ?? ev;
+    let message = boundedErrors(typeof raw === 'string' ? raw : JSON.stringify(raw), null, taskSecret).join('\n');
     return {
       type: 'error',
-      message: ev.message ?? ev.error ?? JSON.stringify(ev),
-      error: ev.message ?? ev.error ?? JSON.stringify(ev),
+      message,
+      error: message,
     };
   }
 

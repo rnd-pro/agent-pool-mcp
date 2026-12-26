@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { it } from 'node:test';
-import { codexSnapshot } from '../src/runner/codex-stream-events.js';
+import { codexSnapshot, normalizeCodexEvent } from '../src/runner/codex-stream-events.js';
 import { recordRateLimitFromResult } from '../src/runner/process-manager.js';
 import { readTaskResult } from '../src/runner/result-store.js';
 import { getSlotLedger } from '../src/runner/slot-ledger.js';
@@ -279,4 +279,17 @@ it('sees a limit behind the shortened text, and shortens and redacts error event
   assert.match(event.errors[0], /^refused \[redacted\]/);
   assert.ok(event.errors.join('').length <= 2000);
   assert.doesNotMatch(JSON.stringify(event), new RegExp(secret));
+});
+
+it('shortens and redacts a live error event like the error of the result', () => {
+  let secret = 'fixture-task-identity';
+  let text = `refused ${secret} ${'transport failed '.repeat(500)}`;
+  for (let event of [{ message: text }, { error: text }, { error: { message: text } }]) {
+    let live = normalizeCodexEvent({ type: 'error', ...event }, 0, secret);
+    assert.match(live.message, /refused \[redacted\]/);
+    assert.doesNotMatch(live.message, new RegExp(secret));
+    assert.ok(live.message.length <= 2000);
+    assert.equal(live.error, live.message);
+  }
+  assert.equal(normalizeCodexEvent({ type: 'error', message: 'stream disconnected' }, 0).message, 'stream disconnected');
 });

@@ -314,7 +314,7 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
       if (isBootstrapProgressEvent(parsed)) stopBootstrapWatchdog();
       if (!taskId) return;
       if (parsed.type === 'thread.started' && parsed.thread_id) setTaskSessionId(taskId, parsed.thread_id);
-      let notifications = normalizeCodexEvent(parsed, index);
+      let notifications = normalizeCodexEvent(parsed, index, taskSecret);
       if (!notifications) return;
       for (let event of [notifications].flat()) pushTaskEvent(taskId, event);
     }
