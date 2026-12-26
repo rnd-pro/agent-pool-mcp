@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { trackChild, killGroup, reportedLimit, untrackChild } from './process-manager.js';
+import { hasEnded, trackChild, killGroup, reportedLimit, untrackChild } from './process-manager.js';
 import { getRunner, loadConfig, withRouteHardLimit } from './config.js';
 import { buildSshSpawn, parseRemotePid } from './ssh.js';
 import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
@@ -420,7 +420,7 @@ export function runAntigravityStreaming({
           actual: [modelName],
         });
       }
-      if (child.pid && child.exitCode === null) killGroup(child.pid);
+      if (child.pid && !hasEnded(child)) killGroup(child.pid);
     }
 
     function acceptLine(parsed) {
@@ -441,7 +441,7 @@ export function runAntigravityStreaming({
         || (parsed.type === 'message' && parsed.role === 'assistant')
       ) {
         stepCount++;
-        if (stepCount >= config.limits.maxSteps && child.exitCode === null) {
+        if (stepCount >= config.limits.maxSteps && !hasEnded(child)) {
           console.error(`[antigravity-runner] MAX STEPS (${config.limits.maxSteps}) reached — killing PID ${child.pid}`);
           limitSteps = config.limits.maxSteps;
           killGroup(child.pid);

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { trackChild, killGroup, reportedLimit, untrackChild } from './process-manager.js';
+import { hasEnded, trackChild, killGroup, reportedLimit, untrackChild } from './process-manager.js';
 import {
   setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr,
 } from '../tools/results.js';
@@ -329,7 +329,7 @@ function runOpencodeAttempt({
       }
       if (parsed.type === 'step_finish') {
         stepCount++;
-        if (stepCount >= config.limits.maxSteps && child.exitCode === null) {
+        if (stepCount >= config.limits.maxSteps && !hasEnded(child)) {
           console.error(`[opencode-runner] Max steps reached. Stopping PID ${child.pid}`);
           limitSteps = config.limits.maxSteps;
           killGroup(child.pid);

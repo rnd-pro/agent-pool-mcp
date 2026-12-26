@@ -91,6 +91,14 @@ function scheduleKillEscalation(pid, group = true) {
 }
 
 /**
+ * @param {import('node:child_process').ChildProcess} child
+ * @returns {boolean} whether the process is gone, by an exit code or by a signal
+ */
+export function hasEnded(child) {
+  return child.exitCode !== null || Boolean(child.signalCode);
+}
+
+/**
  * Untrack a child process (called on normal exit).
  *
  * @param {number} pid

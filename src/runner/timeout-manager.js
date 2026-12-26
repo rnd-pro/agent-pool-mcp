@@ -1,4 +1,4 @@
-import { killGroup } from './process-manager.js';
+import { hasEnded, killGroup } from './process-manager.js';
 import { runCeilingSeconds } from './config.js';
 
 /** How long a stopped process and its group have to end and to print their last output. */
@@ -44,7 +44,7 @@ export function createProcessWatchdog(timeoutMs, onSoftTimeout, config, child) {
 
   function stopRun(reason, limitMs, elapsedMs) {
     // It ended by itself; only a descendant still holds its output.
-    if (child.exitCode !== null) return closeOutput();
+    if (hasEnded(child)) return closeOutput();
     stopped = {
       reason,
       limitSeconds: limitMs / 1000,

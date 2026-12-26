@@ -392,6 +392,36 @@ describe('the end of a run', () => {
     }
   });
 
+  // Keeps the output open after the end of the CLI, and can print one more line of it by then.
+  let descendant = (line = '') => `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(
+    `setTimeout(() => {${line}}, 700); setTimeout(() => {}, 8000);`)}], { detached: true, stdio: ['ignore', 'inherit', 'ignore'] }).unref();`;
+
+  it('does not count a run limit against a run that a signal ended', async () => {
+    loadConfig().limits.hardTimeoutMultiplier = 0.002;
+    for (let [name, profile] of Object.entries(PROFILES)) {
+      stub(name, descendant() + ANSWERED[name] + KILLED);
+      let startedAt = Date.now();
+      let task = await run(profile);
+      assert.equal(task.status, 'error', name);
+      assert.match(task.error, /SIGKILL/, name);
+      assert.equal(task.result.stopped, undefined, name);
+      assert.ok(Date.now() - startedAt < 5000, name);
+    }
+  });
+
+  it('does not count a step limit against a run that a signal ended', async () => {
+    loadConfig().limits.maxSteps = 1;
+    loadConfig().limits.hardTimeoutMultiplier = 0.003;
+    for (let name of ['opencode', 'agy']) {
+      stub(name, descendant(ANSWERED[name]) + KILLED);
+      let task = await run(PROFILES[name]);
+      assert.equal(task.status, 'error', name);
+      assert.match(task.error, /SIGKILL/, name);
+      assert.equal(task.result.stopped, undefined, name);
+      assert.equal(task.result.response, 'Answer', name);
+    }
+  });
+
   it('completes the record of a late result and keeps the rate limit it reports', async () => {
     let limited = {
       claude: print({ type: 'error', message: 'HTTP 429 Too Many Requests' }),
