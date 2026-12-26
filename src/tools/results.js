@@ -228,6 +228,7 @@ const PLAN_WINDOWS = Object.freeze([
   'seven_day',
   'seven_day_opus',
   'seven_day_sonnet',
+  'seven_day_fable',
 ]);
 
 // Use the attempt that produced the result, including a provider fallback or late settlement.

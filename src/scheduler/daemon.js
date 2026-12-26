@@ -32,7 +32,7 @@ import { evaluateHostAdmission } from '../runner/host-admission.js';
 import { resolveExecutionRoute } from '../runner/execution-route.js';
 import { availabilityRefusal } from '../runner/provider-availability.js';
 import { claudeStepControls } from './step-controls.js';
-import { readModelRouting } from '../runner/model-routing.js';
+import { exactModel, explicitModel, readModelRouting } from '../runner/model-routing.js';
 import { boundedEffort, isReasoningEffort, standingEffort } from '../runner/reasoning-effort.js';
 import { defaultProvider, isProviderEnabled } from '../runner/provider-policy.js';
 
@@ -354,7 +354,7 @@ function executeSchedule(schedule) {
   let binary;
   try {
     if (!route.ok) throw new Error(route.refusal.message);
-    let unavailable = availabilityRefusal(provider);
+    let unavailable = availabilityRefusal(provider, { model: route.model });
     if (unavailable) throw new Error(unavailable.message);
     binary = providerBinary(provider);
   } catch (error) {
@@ -620,7 +620,7 @@ function spawnStep(stepDef, run, runId, bounceReason) {
   if (stepDef.type !== 'execution_node') {
     try {
       if (!route.ok) throw new Error(route.refusal.message);
-      let unavailable = availabilityRefusal(provider);
+      let unavailable = availabilityRefusal(provider, { model: route.model });
       if (unavailable) throw new Error(unavailable.message);
       let remote = host ? availabilityRefusal(provider, { host }) : null;
       if (remote?.terminal) throw new Error(`${remote.message} Runner host: ${host}.`);
@@ -850,8 +850,9 @@ function runningAgentCount(include = () => true) {
  * provider is not a wait: it is left to the spawn, whose route refusal fails the run or step.
  *
  * @param {string} [provider]
+ * @param {string|null} [model] without one a limit of any model holds the spawn
  */
-function hostAdmission(provider) {
+function hostAdmission(provider, model) {
   let effective = provider || defaultProvider();
   // Its own runs plus the agents other launchers hold in the shared ledger (its gated steps are counted once).
   let ledger = getSlotLedger();
@@ -860,7 +861,22 @@ function hostAdmission(provider) {
     runningTaskCount: runningAgentCount() + ledger.liveCountSync(isOther),
     launchingTaskCount: runningAgentCount(startedAt => isLaunching(startedAt)) + ledger.launchingCountSync(isOther),
     provider: effective && isProviderEnabled(effective) ? effective : null,
+    model: exactModel(effective, explicitModel(model), readModelRouting()) || null,
   });
+}
+
+/**
+ * The model a step will start with, as `spawnStep` picks it. A rotating group picks at the start, so it has none here.
+ *
+ * @param {object} stepDef
+ * @param {object} run
+ * @returns {string|null}
+ */
+function stepModel(stepDef, run) {
+  if (stepDef.model || !stepDef.group) return stepDef.model ?? null;
+  let groupConfig = getGroup(run.cwd || cwd, stepDef.group);
+  if (!groupConfig || groupConfig.rotation_mode === 'round_robin') return null;
+  return getGroupNextProfile(run.cwd || cwd, stepDef.group, groupConfig).model;
 }
 
 /**
@@ -870,11 +886,12 @@ function hostAdmission(provider) {
  * @param {object} run
  */
 function stepAdmission(stepDef, run) {
-  let admission = hostAdmission(stepDef.provider);
+  let model = stepModel(stepDef, run);
+  let admission = hostAdmission(stepDef.provider, model);
   if (!admission.admitted || !stepDef.group || stepDef.type === 'execution_node') return admission;
   let groupConfig = getGroup(run.cwd || cwd, stepDef.group);
   let host = stepHost(groupConfig);
-  let limit = host ? availabilityRefusal(stepDef.provider || groupConfig.provider || defaultProvider(), { host }) : null;
+  let limit = host ? availabilityRefusal(stepDef.provider || groupConfig.provider || defaultProvider(), { host, model }) : null;
   return limit && !limit.terminal ? {
     admitted: false,
     reason: limit.reason,
@@ -1202,7 +1219,7 @@ function tick() {
 
     // A run deferred for host capacity starts once the host admits it (one deferred run at most).
     if (schedule.deferredSince) {
-      const admission = hostAdmission(schedule.provider);
+      const admission = hostAdmission(schedule.provider, schedule.model);
       if (!admission.admitted) continue;
       const deferredLock = join(cwd, '.agent', 'locks', `${schedule.id}_deferred_${Date.parse(schedule.deferredSince)}.lock`);
       try {
@@ -1239,7 +1256,7 @@ function tick() {
       continue; // Another daemon got the lock
     }
 
-    const admission = hostAdmission(schedule.provider);
+    const admission = hostAdmission(schedule.provider, schedule.model);
     if (!admission.admitted) {
       updateSchedule(schedule.id, {
         lastRun: now.toISOString(),

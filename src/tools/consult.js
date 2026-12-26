@@ -404,6 +404,7 @@ export async function consultPeer(args, defaultCwd, { guardProvider, selectRunne
     admissionId: taskId,
     project: args.project ?? null,
     provider: route.provider,
+    model: route.model,
     groupKey: route.routing.groupLimit ? route.routing.resourceGroup : null,
     groupLimit: route.routing.groupLimit ?? null,
     maxConcurrent: loadConfig().limits.maxConcurrent,

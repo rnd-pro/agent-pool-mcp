@@ -183,6 +183,13 @@ describe('the end of a run', () => {
       is_error: false,
     }));
     assert.equal((await consult(CLAUDE)).structuredContent.status, 'done');
+    recordProviderObservation('claude', { limit: { type: 'usage_limit_opus', until: Date.now() + 3_600_000 } });
+    let { taskId } = (await consultPeer({ ...CLAUDE, cwd: ROOT, context: 'Shop', proposal: 'Pack the orders' }, ROOT)).structuredContent;
+    try {
+      await until(() => getTask(taskId).status === 'done', 'a limit of another model does not hold the consultation');
+    } finally {
+      fs.rmSync(AVAILABILITY, { force: true });
+    }
   });
 
   const ANSWERED = {
@@ -620,7 +627,7 @@ describe('the end of a run', () => {
   let CLOCK = IN_THREE_HOURS.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }).replace(/\s/, '').toLowerCase();
   const LIMITS = [
     ...['5-hour limit reached', 'weekly limit reached', 'session limit reached', 'Claude usage limit reached',
-      "You're out of extra usage", "You've hit your monthly spend limit · /usage-credits to raise it",
+      "You're out of extra usage", "You've reached your weekly limit", "You've hit your monthly spend limit · /usage-credits to raise it",
       'Claude AI usage limit reached|1700000000', '5-hour limit reached ∙ resets Dec 28 at 3pm',
     ].map(text => ['claude', refused(text), 'limit']),
     ['claude', refused(`Claude AI usage limit reached|${Math.floor(IN_THREE_HOURS / 1000)}`), 'clock'],
