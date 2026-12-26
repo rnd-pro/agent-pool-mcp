@@ -109,9 +109,22 @@ not be restored. `uncertain` requires investigation. Check the prior transcript,
 work and artifacts before deciding how to continue. The pool never starts a
 replacement conversation.
 
+A resumed run can also succeed under another session id. Its answer and status
+stay, and `result.sessionChange` names the provider, `requestedSessionId`,
+`actualSessionId` and evidence. `other_session` means the CLI keeps the id of a
+conversation it continues, so the run answered in another one and may lack the
+earlier context. `uncertain` means the pool cannot tell whether this CLI gives a
+continued conversation a new id. `result.warnings` says the same without the ids.
+
 A task without `session_id` may move to the next profile of its group only when
 its run did nothing: no output, no tool and no exit by a signal or a limit. A
-provider that answers with its own limit text also counts as such a run.
+provider that answers with its own limit text also counts as such a run, also when
+its account has no credits left.
+
+`result.providerLimit` is the limit the provider reported for a failed run.
+`until` is when it ends. With `kind: 'credits'` no wait ends it (`until` is null):
+a person must act if no profile of the group could take the work. The limit of an
+attempt that another profile followed is in its `provider_fallback` event.
 
 A board recovery attempt permits one provider start. A retry of the original
 session must still match the current resource group and permissions. Read-only
