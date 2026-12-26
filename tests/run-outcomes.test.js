@@ -5,12 +5,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { processExists } from '../src/operations/process-identity.js';
 import { loadConfig, resetConfig } from '../src/runner/config.js';
 import { availabilityRefusal, recordProviderObservation } from '../src/runner/provider-availability.js';
+import { selectStreamingRunner } from '../src/runner/provider-runners.js';
 import { createServer } from '../src/server.js';
 import { consultPeer } from '../src/tools/consult.js';
 import { createGroup } from '../src/tools/groups.js';
-import { getTask } from '../src/tools/results.js';
+import { completeTask, createTask, getTask, purgeExpiredTasks, removeTask } from '../src/tools/results.js';
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'run-outcomes-'));
 const CODEX = {
@@ -304,6 +306,34 @@ describe('the end of a run', () => {
       let task = await runPastSoftTimeout(name, `${PARTIAL[name]} process.exit(1);`);
       assert.equal(task.status, 'error', name);
       assert.match(task.error, /The run was stopped/);
+    }
+  });
+
+  it('waits for the late result while a descendant holds the output open', async () => {
+    loadConfig().limits.hardTimeoutMultiplier = 30;
+    let tasks = await Promise.all(Object.entries(PROFILES).map(async ([name, { provider }]) => {
+      stub(name, `require('node:child_process').spawn('sleep', ['4'], { detached: true, stdio: ['ignore', 'inherit', 'ignore'] }).unref();
+        setTimeout(() => {\n${ANSWERED[name]}\n}, 2000);`);
+      let id = `held-${name}`;
+      createTask(id, 'go', null, 'yolo', ROOT);
+      let task = getTask(id);
+      completeTask(id, await selectStreamingRunner(provider, id)({
+        prompt: 'go',
+        cwd: ROOT,
+        taskId: id,
+        timeout: 1,
+      }));
+      assert.equal(task.result.softTimeout, true, name);
+      return { id, task, pid: task.pid };
+    }));
+    await until(() => tasks.every(({ pid }) => !processExists(pid)), 'the processes ended');
+    purgeExpiredTasks();
+    for (let { id, task } of tasks) {
+      assert.ok(getTask(id), id);
+      await until(() => !task.result.softTimeout, 'the late result');
+      assert.equal(task.status, 'done', task.error);
+      assert.equal(task.result.response, 'Answer');
+      removeTask(id);
     }
   });
 

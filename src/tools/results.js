@@ -5,6 +5,8 @@
  * @module agent-pool/tools/results
  */
 
+import { groupAlive } from '../operations/process-identity.js';
+import { listChildrenForTask } from '../runner/process-manager.js';
 import { isFailedRunResult, resultFailureReason } from '../runner/run-result.js';
 import { getBoardStore } from './board-store.js';
 import { ledgerRedeem, noteSlotRelease, persistEntry } from './task-ledger.js';
@@ -384,7 +386,8 @@ function pidAlive(pid) {
 
 /**
  * Purge completed tasks that were never polled. A soft-timed-out task stays while its worker process lives, since its
- * late result may still arrive; once that process is gone the result will not come, so the task is purged.
+ * late result may still arrive. A descendant can hold the output open after it: the result comes when the streams close,
+ * and the runner tracks the process until then. Without either the result will not come, so the task is purged.
  * A task that still runs after its soft timeout is never purged: its outcome arrives when the output streams close.
  * @param {number} [now]
  * @param {(pid: number) => boolean} [isAlive]
@@ -393,7 +396,7 @@ export function purgeExpiredTasks(now = Date.now(), isAlive = pidAlive) {
   for (const [taskId, entry] of taskStore) {
     if (entry.status === 'running') continue;
     if (entry.result?.softTimeout && entry.pid) {
-      if (isAlive(entry.pid)) continue;
+      if (isAlive(entry.pid) || groupAlive(entry.pid) || listChildrenForTask(taskId).length) continue;
       taskStore.delete(taskId);
       continue;
     }
