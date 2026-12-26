@@ -661,7 +661,7 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
         '-a', 'never', 'exec', 'resume', '--json', '--skip-git-repo-check',
         '-c', `sandbox_mode="${sandbox}"`,
       ]);
-      assert.equal(args[8], 'thread-test');
+      assert.equal(args.at(-2), 'thread-test');
       assert.match(args.at(-1), /continue$/);
       assert.equal(args.includes('--dangerously-bypass-approvals-and-sandbox'), false);
     }

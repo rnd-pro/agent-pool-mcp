@@ -6,6 +6,7 @@ import { codexRunControls } from './codex-run-guard.js';
 import { sessionDiagnostic, startFreshSessionOnMissing } from './missing-session.js';
 import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import { createProviderRuntimeEnv } from './provider-config.js';
+import { codexShellControls } from './shell-environment.js';
 import { resolvePortalUrl } from './url-resolver.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { withTeamInstructions } from './team-instructions.js';
@@ -167,7 +168,8 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
     let guardControls = runGuard
       ? codexRunControls(sandboxed ? { ...runGuard, operations: null } : runGuard)
       : { env: {}, args: [] };
-    args.push(...guardControls.args);
+    let shellControls = codexShellControls();
+    args.push(...guardControls.args, ...shellControls.args);
     if (sessionId) {
       args.push(sessionId);
     }
@@ -188,6 +190,7 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
         TERM: 'dumb',
         CI: '1',
         ...guardControls.env,
+        ...shellControls.env,
         AGENT_POOL_DEPTH: String(currentDepth + 1),
         ...(portalUrl ? { PORTAL_MCP_URL: portalUrl } : {}),
         // Set last and unconditionally: the freshly minted per-task secret, or

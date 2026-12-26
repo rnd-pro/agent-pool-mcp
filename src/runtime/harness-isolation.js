@@ -38,12 +38,16 @@ export const HARNESS_PATH_VARIABLES = Object.freeze([
   'CODEX_HOME',
 ]);
 
+/** Names the file with the paths of the installation that started an agent run (runner/shell-environment.js). */
+export const RUN_HOST_ENV = 'AGENT_POOL_RUN_HOST';
+
 /**
- * Dropped from an isolated child besides the paths: a backend role it must not take over, and the port of the Portal
- * that started it, so a server under test listens on a free port.
+ * Dropped from an isolated child besides the paths: the reference to those of the installation, a backend role it must
+ * not take over, and the port of the Portal that started it, so a server under test listens on a free port.
  */
 export const HARNESS_CLEAR_VARIABLES = Object.freeze([
   ...HARNESS_PATH_VARIABLES,
+  RUN_HOST_ENV,
   'PORTAL_BACKEND',
   'AGENT_PORTAL_PORT',
   'PORTAL_PORT',
