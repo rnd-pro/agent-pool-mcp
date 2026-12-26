@@ -492,6 +492,23 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     assert.ok(codexTurnDiagnostics(events, stderr.replace("\n}\n", "\nunknown\n}\n"), 0, records, started).errors.length);
   });
 
+  it("recognizes a proven single-line scoped run-guard denial without weakening the guard", () => {
+    let timestamp = "2026-12-26T03:35:31.167828Z";
+    let denial = "Command blocked by PreToolUse hook: [agent-pool run guard] Read only. Command: cat a; git diff";
+    let header = timestamp + " ERROR code_mode.grpc.callback{session.id=test}:code_mode.broker.invoke_tool{tool_name=\"exec_command\"}: codex_core::tools::router: error=";
+    let stderr = header + denial;
+    let records = [{ type: "response_item", timestamp, payload: { type: "custom_tool_call_output", output: [{type: "input_text", text: "Script error:\n" + denial}] } }];
+    let events = [{ type: "item.completed", item: { type: "agent_message", text: "WORKFLOW_RESULT: completed" } }, { type: "turn.completed" }];
+    let started = Date.parse(timestamp);
+    let good = codexTurnDiagnostics(events, stderr, 0, records, started);
+    assert.deepEqual(good.errors, []);
+    assert.match(good.warnings[0], /run guard blocked/);
+    for (let [stream,code,proof,since] of [[stderr,0,[],started],[stderr,0,records,started+1],[stderr,1,records,started],[stderr+" changed",0,records,started],[stderr+"\n"+timestamp+" ERROR transport: fatal",0,records,started]]) {
+      assert.ok(codexTurnDiagnostics(events, stream, code, proof, since).errors.length);
+    }
+    assert.ok(codexTurnDiagnostics(events.slice(0,1), stderr, 0, records, started).errors.length);
+  });
+
   it('accepts a completed follow-up plan after the orchestrate guard denies a command', async () => {
     process.env.CODEX_RUNNER_MODE = 'follow-up-plan';
     let guardError = '2026-12-17T00:29:09.120709Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: [agent-pool run guard] The orchestrate stage plans and delegates; it does not execute. Only read-only shell commands run here.';

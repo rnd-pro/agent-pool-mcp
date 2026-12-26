@@ -291,7 +291,7 @@ function stripCompletedTurnTracing(stderr, warnings) {
 // Only remove the exact tool failure already delivered to this completed turn.
 // An unknown transport error, an unproven echo or a failed turn remains fatal.
 function foldScopedToolFailures(stderr, records, startedAt, warnings) {
-  let echoes = new Set();
+  let echoes = new Map();
   for (let { type, timestamp, payload } of records) {
     if (type !== "response_item" || !(Date.parse(timestamp) >= startedAt)) continue;
     if (!["custom_tool_call_output", "function_call_output"].includes(payload?.type)) continue;
@@ -299,13 +299,16 @@ function foldScopedToolFailures(stderr, records, startedAt, warnings) {
       let text = typeof part === "string" ? part : part?.text;
       if (typeof text !== "string" || !text.startsWith("Script error:\n")) continue;
       let diagnostic = text.slice("Script error:\n".length);
-      if (/^exec_command failed: CreateProcess \{ message: /s.test(diagnostic) && !diagnostic.includes("\n")) echoes.add(diagnostic);
+      if (diagnostic.includes("\n")) continue;
+      let kind = /^exec_command failed: CreateProcess \{ message: /s.test(diagnostic) ? "tool" :
+        /^Command blocked by PreToolUse hook: \[agent-pool run guard\].+\. Command: .+/.test(diagnostic) ? "guard" : null;
+      if (kind) echoes.set(diagnostic, kind);
     }
   }
   return stderr.split("\n").filter(line => {
     let match = /^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+code_mode\.grpc\.callback\{[^\n]+\}:code_mode\.broker\.invoke_tool\{[^\n]*\btool_name="exec_command"\}: codex_core::tools::router: error=(.+)$/.exec(line.trim());
     if (!match || !echoes.has(match[1])) return true;
-    warnings.add("A tool request failed and was reported to Codex; the turn completed. Inspect the tool result and follow-up.");
+    warnings.add(echoes.get(match[1]) === "guard" ? GUARD_NOTICE : "A tool request failed and was reported to Codex; the turn completed. Inspect the tool result and follow-up.");
     return false;
   }).join("\n");
 }
