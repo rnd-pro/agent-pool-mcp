@@ -6,10 +6,12 @@ import path from 'node:path';
 import {
   completeTask,
   createTask,
+  getTask,
   listAllTasks,
   purgeExpiredTasks,
   removeTask,
   setTaskPid,
+  updateTaskResult,
 } from '../src/tools/results.js';
 
 const TEST_CWD = path.join(os.tmpdir(), `agent-pool-soft-purge-${Date.now()}`);
@@ -38,19 +40,51 @@ describe('cleanup of soft-timed-out tasks', () => {
     removeTask(TASK_ID);
   });
 
-  it('keeps a soft-timed-out task while its worker pid is alive', () => {
+  it('keeps a soft-timed-out task after its worker process has ended, and purges it once it is settled', () => {
     softTimedOutTask();
+    let later = Date.now() + 60 * 60 * 1000;
 
-    purgeExpiredTasks(Date.now(), () => true);
-
+    purgeExpiredTasks(later);
     assert.equal(isListed(), true);
+
+    updateTaskResult(TASK_ID, {
+      exitCode: 0,
+      response: 'Answer',
+      errors: [],
+    });
+    purgeExpiredTasks(later);
+    assert.equal(isListed(), false);
   });
 
-  it('purges a soft-timed-out task once its worker pid is no longer alive', () => {
-    softTimedOutTask();
+  it('keeps a task that still runs after its soft timeout until its outcome arrives', () => {
+    let outcome = (code, timeout, status) => ({
+      process: {
+        code,
+        signal: null,
+        timeout,
+      },
+      turn: {
+        status,
+        finalAnswer: '',
+      },
+      tools: [],
+      workflowResult: null,
+    });
+    createTask(TASK_ID, 'slow prompt', null, 'plan', TEST_CWD);
+    setTaskPid(TASK_ID, 4321);
+    completeTask(TASK_ID, {
+      exitCode: null,
+      softTimeout: true,
+      outcome: outcome(null, 'soft', 'pending'),
+    });
 
-    purgeExpiredTasks(Date.now(), () => false);
+    purgeExpiredTasks();
+    updateTaskResult(TASK_ID, {
+      exitCode: 0,
+      errors: [],
+      outcome: outcome(0, null, 'completed'),
+    });
 
-    assert.equal(isListed(), false);
+    assert.equal(getTask(TASK_ID)?.status, 'done');
   });
 });

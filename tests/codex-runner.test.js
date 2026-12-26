@@ -50,7 +50,9 @@ if (process.env.CODEX_RUNNER_STDERR) {
 }
 const missingSessionError = 'Error: thread/resume: thread/resume failed: '
   + 'no rollout found for thread id stale-thread (code -32600)';
-if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
+if (process.env.CODEX_RUNNER_MODE === 'signal') {
+  process.kill(process.pid, 'SIGTERM');
+} else if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
   process.exit(2);
 } else if (process.env.CODEX_RUNNER_MODE === 'missing-rollout-on-resume'
   && process.argv.includes('resume')) {
@@ -219,6 +221,37 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
       assert.ok(result.errors.length, JSON.stringify({ events, code, stderr }));
       assert.equal(result.warnings, undefined);
     }
+  });
+
+  it('does not fail a completed turn for timestamped Codex tracing and bounded multiline tool logs', () => {
+    let events = [
+      { type: 'turn.started' },
+      { type: 'item.completed', item: { type: 'agent_message', text: 'WORKFLOW_RESULT: completed' } },
+      { type: 'turn.completed', usage: {} },
+    ];
+    let stamp = '2026-12-25T23:42:10.261816Z';
+    let trace = [
+      stamp + ' INFO codex.exec{otel.kind="internal"}: codex_cloud_config::service: Cloud config bundle load completed (none)',
+      stamp + ' WARN app_server.request{otel.kind="server"}: codex_skills::interface: ignoring icon path',
+      stamp + ' INFO code_mode.grpc.callback{session.id=example}: tool finished output=Wall time: 0.10 seconds',
+      'Output:',
+      '  {"ok":true,"recorded":true}',
+      ' terminal.type=dumb model=gpt-example slug=gpt-example',
+      stamp + ' INFO session_loop{thread_id=example}: tool response code=example',
+      ' output=Script completed',
+      ' terminal.type=dumb model=gpt-example slug=gpt-example',
+    ].join('\n');
+    assert.deepEqual(codexTurnDiagnostics(events, trace, 0).errors, []);
+    for (let failure of [
+      'Error: unexpected failure',
+      stamp + ' ERROR codex_core::session: transport failed',
+      stamp + ' INFO code_mode.grpc.callback{session.id=example}: incomplete output\nError: unexpected failure',
+    ]) {
+      assert.ok(codexTurnDiagnostics(events, trace + '\n' + failure, 0).errors.length, failure);
+    }
+    assert.ok(codexTurnDiagnostics(events, trace, 1).errors.length);
+    assert.ok(codexTurnDiagnostics(events.slice(0, 2), trace, 0).errors.length);
+    assert.ok(codexTurnDiagnostics([...events, { type: 'turn.failed', message: 'failed' }], trace, 0).errors.length);
   });
 
   it('retains recovered diagnostics without failing a completed turn', async () => {
@@ -716,7 +749,7 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     }
   });
 
-  it('falls back to a fresh Codex thread when resume rollout is missing', async () => {
+  it('reports the missing Codex rollout and keeps the original scope without replay', async () => {
     let argsFile = path.join(tmpDir, 'args-missing-rollout.json');
     let envFile = path.join(tmpDir, 'env-missing-rollout.json');
     process.env.CODEX_RUNNER_ARGS_FILE = argsFile;
@@ -736,16 +769,13 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
       timeout: 5,
     });
 
-    assert.equal(result.exitCode, 0);
-    assert.equal(result.sessionId, 'thread-test');
-    assert.equal(result.response, 'Codex response');
-
+    assert.ok(result.exitCode > 0);
+    assert.deepEqual(result.resumeFailure, { provider: 'codex', sessionId: 'stale-thread', evidence: 'missing_reported' });
     let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
-    assert.deepEqual(args.slice(0, 7), [
-      '-a', 'never', 'exec', '--json', '--skip-git-repo-check', '-s', 'workspace-write',
-    ]);
-    assert.equal(args.includes('stale-thread'), false);
-    assert.equal(args.at(-1), 'FULL-BRIEF', 'the fresh thread receives the fallback brief');
+    assert.equal(args[3], 'resume');
+    assert.ok(args.includes('stale-thread'));
+    assert.ok(args.includes('sandbox_mode="workspace-write"'));
+    assert.match(args.at(-1), /continue$/);
     assert.equal(JSON.parse(fs.readFileSync(envFile, 'utf8')).taskIdentityPreserved, true);
     assert.ok(args.some(arg => arg.includes(
       'env_http_headers={"X-Agent-Portal-Task-Secret"="AGENT_PORTAL_TASK_SECRET"}',
@@ -776,12 +806,23 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     assert.equal(args[tierIndex - 1], '-c');
   });
 
+  it('keeps a terminating signal with empty stderr and no exit code', async () => {
+    process.env.CODEX_RUNNER_MODE = 'signal';
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+    assert.equal(result.exitCode, null);
+    assert.deepEqual(result.outcome.process, { code: null, signal: 'SIGTERM', timeout: null });
+    assert.match(result.errors[0], /SIGTERM/);
+  });
+
   it('a route hard limit caps the inactivity stop of a silent run, and the stop records that limit', async () => {
     process.env.CODEX_RUNNER_MODE = 'silent-after-start';
 
     let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
     let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 600, hardTimeoutSeconds: 1 });
 
+    assert.equal(result.outcome.process.timeout, 'inactivity');
+    assert.equal(result.outcome.workflowResult, null);
     assert.equal(result.stopped?.reason, 'inactivity');
     assert.equal(result.stopped?.limitSeconds, 1);
   });

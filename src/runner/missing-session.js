@@ -1,20 +1,58 @@
 import { stripVTControlCharacters } from 'node:util';
-import { getTask, pushTaskEvent } from '../tools/results.js';
+import { pushTaskEvent } from '../tools/results.js';
+
+// These CLIs continue a conversation under its own id: a new one comes only with a fork, which the pool never asks for.
+const KEEPS_SESSION_ID = new Set(['claude', 'codex']);
 
 /**
- * @param {{taskId?: string, sessionId?: string, resumeFallbackAttempted?: boolean,
- *   missing: boolean, notice: string, result: Record<string, any>}} options
- * @returns {boolean}
+ * Record that a resumed run went on under another session id. Its answer stands; its owner decides what the id means.
+ * @param {object} result
+ * @param {string} provider
+ * @param {string} sessionId the session the run was asked to resume
+ * @param {string|null} actualSessionId the session the run reported
  */
-export function startFreshSessionOnMissing(options) {
-  let { taskId, sessionId, resumeFallbackAttempted, missing, notice, result } = options;
-  if (!sessionId || resumeFallbackAttempted || !missing) return false;
-  if (taskId && getTask(taskId)?.status !== 'running') return false;
-  if (result.sessionId && result.sessionId !== sessionId) return false;
-  if (result.stopped || result.softTimeout || result.suspended || result.routeViolation) return false;
-  if (result.response || result.toolCalls?.length || result.toolResults?.length) return false;
-  if (taskId) pushTaskEvent(taskId, { type: 'message', role: 'system', content: notice });
-  return true;
+function reportSessionChange(result, provider, sessionId, actualSessionId) {
+  if (!actualSessionId || actualSessionId === sessionId) return;
+  let isKnown = KEEPS_SESSION_ID.has(provider);
+  result.sessionChange = {
+    provider,
+    requestedSessionId: sessionId,
+    actualSessionId,
+    evidence: isKnown ? 'other_session' : 'uncertain',
+  };
+  result.warnings = [
+    ...(result.warnings ?? []),
+    isKnown
+      ? 'The run answered in another session than the one it was asked to resume, so it may lack the earlier conversation.'
+      : 'The run reported another session id than the one it was asked to resume. Whether it continued that conversation is uncertain.',
+  ];
+}
+
+/**
+ * Report evidence about the requested conversation. Only its owner can decide
+ * whether the provider was correct and what, if anything, to run next.
+ * @param {object} result
+ * @param {string} provider
+ * @param {string|null} sessionId
+ * @param {boolean} missing exact provider diagnostic before work
+ * @param {string|null} [actualSessionId] the session the run reported
+ * @returns {object}
+ */
+export function reportResumeFailure(result, provider, sessionId, missing = false, actualSessionId = result.sessionId) {
+  if (!sessionId || result.softTimeout) return result;
+  if (result.suspended || result.routeViolation || result.stopped
+    || (!missing && result.exitCode === 0 && !result.errors?.length)) {
+    reportSessionChange(result, provider.toLowerCase(), sessionId, actualSessionId);
+    return result;
+  }
+  let clean = !result.response && !result.toolCalls?.length && !result.toolResults?.length
+    && !result.outcome?.tools?.length && !result.mayHaveActed && (!result.sessionId || result.sessionId === sessionId);
+  result.resumeFailure = {
+    provider: provider.toLowerCase(),
+    sessionId,
+    evidence: missing && clean ? 'missing_reported' : 'uncertain',
+  };
+  return result;
 }
 
 /**
@@ -37,44 +75,16 @@ function namesMissingSession(message, sessionId) {
  * @param {(options: object, publish: Function) => Promise<any>} run
  * @returns {Promise<object>}
  */
-export async function runWithSessionRecovery(provider, options, run) {
-  let { taskId, sessionId, resumeFallbackAttempted = false } = options;
-  let publish = event => {
+export async function runSessionAttempt(provider, options, run) {
+  let { taskId, sessionId } = options;
+  let nonDiagnostic = false;
+  let result = await run(options, event => {
+    if (event?.type !== 'error' || !namesMissingSession(event.message, sessionId)) nonDiagnostic = true;
     if (!taskId || !event) return;
     for (let item of Array.isArray(event) ? event : [event]) pushTaskEvent(taskId, item);
-  };
-  if (!sessionId || resumeFallbackAttempted) return run(options, publish);
-
-  let pendingError = null;
-  let seenEvent = false;
-  let result = await run(options, event => {
-    if (!seenEvent && event?.type === 'error' && namesMissingSession(event.message, sessionId)) {
-      pendingError = event;
-    } else {
-      if (pendingError) publish(pendingError);
-      pendingError = null;
-      publish(event);
-    }
-    seenEvent = true;
   });
-  let missing = result.exitCode > 0
-    && result.totalEvents === (pendingError ? 1 : 0)
+  let missing = !nonDiagnostic && result.exitCode > 0 && result.totalEvents <= 1
     && result.errors.length > 0
     && result.errors.every(message => namesMissingSession(message, sessionId));
-  if (!startFreshSessionOnMissing({
-    taskId,
-    sessionId,
-    resumeFallbackAttempted,
-    result,
-    missing,
-    notice: `[RECOVER] ${provider} could not resume the missing session. Starting a fresh session.`,
-  })) {
-    publish(pendingError);
-    return result;
-  }
-  return run({
-    ...options,
-    prompt: options.fallbackPrompt ?? options.prompt,
-    sessionId: null,
-  }, publish);
+  return reportResumeFailure(result, provider, sessionId, missing);
 }

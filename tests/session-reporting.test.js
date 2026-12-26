@@ -65,14 +65,18 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id, status:
   it('reports the opencode session id at launch when resumed, and as the stream names it', async () => {
     let { runOpencodeStreaming } = await import('../src/runner/opencode-runner.js');
     let taskId = '3f9b6e4c-8a2d-4d7e-9b0f-7c1e3a4b5d6e';
-    let notified = await collectSessions(taskId, () => runOpencodeStreaming({
-      prompt: 'hello',
-      cwd: tmpDir,
-      timeout: 5,
-      taskId,
-      sessionId: 'ses-recorded-1',
-    }));
+    let result;
+    let notified = await collectSessions(taskId, async () => {
+      result = await runOpencodeStreaming({
+        prompt: 'hello',
+        cwd: tmpDir,
+        timeout: 5,
+        taskId,
+        sessionId: 'ses-recorded-1',
+      });
+    });
     assert.deepEqual(notified, ['ses-recorded-1', 'ses-opencode-1']);
+    assert.equal(result.sessionChange.actualSessionId, 'ses-opencode-1');
   });
 
   it('reports the antigravity session id as its init event names it', async () => {
@@ -100,7 +104,7 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id, status:
   });
 
   for (let provider of ['kimi', 'opencode']) {
-    it(`replaces a missing ${provider} session once with the full brief and same grants`, async t => {
+    it(`reports missing ${provider} evidence with one scoped attempt`, async t => {
       let { selectStreamingRunner } = await import('../src/runner/provider-runners.js');
       let { getTask } = await import('../src/tools/results.js');
       let taskId = randomUUID();
@@ -154,20 +158,16 @@ if (resume) {
           runGuard: { readOnly: true },
           timeout: 5,
         });
-        assert.equal(result.exitCode, 0);
-        assert.equal(result.response, 'answer');
-        assert.equal(result.sessionId, 'new');
-        assert.deepEqual(result.errors, []);
-        let events = getTask(taskId).liveEvents;
-        assert.equal(events.filter(event => event.content?.startsWith('[RECOVER]')).length, 1);
-        assert.equal(events.filter(event => event.type === 'error').length, 0);
-        assert.equal(events.filter(event => event.role === 'assistant').length, 1);
+        assert.equal(result.exitCode, 1);
+        assert.equal(result.resumeFailure.evidence, 'missing_reported');
+        assert.equal(result.resumeFailure.sessionId, 'lost');
+        assert.ok(result.errors.length);
+        assert.equal(getTask(taskId).liveEvents.some(event => event.role === 'assistant'), false);
       });
-      assert.deepEqual(sessions, ['lost', 'new']);
+      assert.deepEqual(sessions, ['lost']);
       let log = fs.readFileSync(path.join(tmpDir, 'attempts'), 'utf8').trim();
       assert.deepEqual(log.split('\n').map(line => JSON.parse(line)), [
         { scoped: true, resume: true, prompt: 'policy\n\nTask:\ndelta' },
-        { scoped: true, resume: false, prompt: 'policy\n\nTask:\ncomplete' },
       ]);
     });
   }
@@ -214,13 +214,14 @@ process.exitCode = 1;
         fs.writeFileSync(attempts, '');
         let result = await run({ sessionId: 'lost', cwd: tmpDir, prompt: 'resume', timeout: 5 });
         assert.equal(fs.readFileSync(attempts, 'utf8'), 'R', mode);
+        assert.equal(result.resumeFailure.evidence, 'uncertain', mode);
         assert.equal(result.exitCode, 1);
         assert.ok(result.errors.length);
       }
     });
   }
 
-  it('preserves a second failure and never retries an ambiguous or started run', async () => {
+  it('never replays a reported, ambiguous or started OpenCode resume', async () => {
     let { runOpencodeStreaming } = await import('../src/runner/opencode-runner.js');
     writeFakeBinary('opencode', `
 let args = process.argv.slice(2);
@@ -236,6 +237,6 @@ process.exitCode = 1;
       assert.equal(result.exitCode, 1);
       assert.match(result.errors.join(' '), /Session not found/);
     }
-    assert.equal(fs.readFileSync(path.join(tmpDir, 'attempts'), 'utf8'), 'RRRF');
+    assert.equal(fs.readFileSync(path.join(tmpDir, 'attempts'), 'utf8'), 'RRR');
   });
 });

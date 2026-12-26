@@ -257,7 +257,7 @@ export function claudeRunGuard({
     availableModels: provider === 'claude' ? claudeAvailableModels(policy) : null,
     orchestrateOnly,
     workerRun: Boolean(workItemId) || WORKER_STAGES.includes(stage),
-    readOnly: Boolean(consultation) || (!orchestrateOnly && (readOnly === true || (Boolean(stage) && (policy.readOnlyStages ?? []).includes(stage)))),
+    readOnly: Boolean(consultation) || readOnly === true || (!orchestrateOnly && Boolean(stage) && (policy.readOnlyStages ?? []).includes(stage)),
     access,
     consultation,
     operations: operations && {
@@ -549,7 +549,19 @@ function decidePolicy(event, guard, { admit, readProtected, shellCwd }) {
     let refusal = decideSubagent(event?.tool_input, guard, admit);
     if (refusal) return refusal;
   }
-  if (guard.readOnly) return decideReadOnly(tool, event?.tool_input, guard, event?.cwd);
+  if (guard.readOnly) {
+    if (guard.orchestrateOnly) {
+      if (AGENT_TOOLS.has(tool)) return RUN_GUARD_MARK + ' A read-only orchestrator cannot delegate.';
+      if (tool.startsWith('mcp__')) {
+        let target = mcpCallTarget(tool, event?.tool_input);
+        if (target.name === BOARD_TOOL && ['decompose', 'claim_files'].includes(target.args.action)) {
+          return RUN_GUARD_MARK + ' A read-only orchestrator cannot order work or claim files.';
+        }
+      }
+    }
+    let refusal = decideReadOnly(tool, event?.tool_input, guard, event?.cwd);
+    if (refusal || !guard.orchestrateOnly) return refusal;
+  }
   if (!guard.orchestrateOnly) return null;
   let orchestrateOnly = `${RUN_GUARD_MARK} The ${guard.stage} stage plans and delegates; it does not execute.`;
   let redirect = 'Put the plan in your answer (the execute stage runs it) or create child cards with the workflow_board decompose action.';

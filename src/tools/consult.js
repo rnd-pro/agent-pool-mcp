@@ -30,6 +30,7 @@ import { checkAttemptRoute, preflightAttempt } from '../runner/launch-preflight.
 import { claudeRunGuard } from '../runner/claude-run-guard.js';
 import { accessOfTaskScope, consultationScope } from '../runner/agent-access.js';
 import { resolveConsultation } from '../runner/consultation-modes.js';
+import { isFailedRunResult, resultFailureReason } from '../runner/run-result.js';
 import { createTask, completeTask, failTask, getTask, listAllTasks, recordConsultation } from './results.js';
 import { loadConfig, runCeilingSeconds } from '../runner/config.js';
 import { readModelRouting } from '../runner/model-routing.js';
@@ -403,6 +404,7 @@ export async function consultPeer(args, defaultCwd, { guardProvider, selectRunne
     admissionId: taskId,
     project: args.project ?? null,
     provider: route.provider,
+    model: route.model,
     groupKey: route.routing.groupLimit ? route.routing.resourceGroup : null,
     groupLimit: route.routing.groupLimit ?? null,
     maxConcurrent: loadConfig().limits.maxConcurrent,
@@ -479,12 +481,10 @@ export async function consultPeer(args, defaultCwd, { guardProvider, selectRunne
         failTask(taskId, routeCheck.message ?? result.routeViolation.message, result);
         return;
       }
-      if (result?.unpackFailed) {
-        failTask(taskId, result.errors[0], result);
-        return;
-      }
-      completeTask(taskId, { ...result, consultationGrant: grantKey });
-      if (parentId) recordConsultation(parentId, taskId, result?.stats);
+      let answer = { ...result, consultationGrant: grantKey };
+      if (isFailedRunResult(result)) failTask(taskId, resultFailureReason(result), answer);
+      else completeTask(taskId, answer);
+      if (parentId && !result?.unpackFailed) recordConsultation(parentId, taskId, result?.stats);
     })
     .catch((err) => failTask(taskId, err.message));
 

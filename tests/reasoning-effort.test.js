@@ -212,7 +212,7 @@ describe('standing reasoning effort on every Claude Code launch path of Agent Po
     assertLow(group.runs[0], 'resource group effort');
   });
 
-  it('keeps it on a resumed session and on the fresh retry of a missing one', async () => {
+  it('keeps it on a resumed session, and starts a missing one only once', async () => {
     let resumed = await delegate({
       stage: 'execute',
       session_id: 'kept',
@@ -221,13 +221,13 @@ describe('standing reasoning effort on every Claude Code launch path of Agent Po
     assert.ok(resumed.runs[0].argv.includes('--resume'));
     assertLow(resumed.runs[0], 'resume');
 
-    let retried = await delegate({
+    let missing = await delegate({
       stage: 'orchestrate',
       session_id: 'gone',
     });
-    assert.equal(retried.runs.length, 2);
-    assert.ok(!retried.runs[1].argv.includes('--resume'));
-    for (let run of retried.runs) assertLow(run, 'fresh retry');
+    assert.equal(missing.runs.length, 1);
+    assert.ok(missing.runs[0].argv.includes('--resume'));
+    assertLow(missing.runs[0], 'missing session');
   });
 
   it('launches a consultation with it', async () => {

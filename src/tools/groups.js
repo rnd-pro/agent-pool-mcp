@@ -463,6 +463,21 @@ export function deleteGroup(cwd, name) {
 }
 
 /**
+ * @param {object} group
+ * @returns {{provider: string|null, model: string|null, profile: object|null}[]} the profiles a run of the group can start with, never empty
+ */
+export function groupProfiles(group) {
+  let all = Array.isArray(group.profiles) ? group.profiles : [];
+  let enabled = all.filter(profile => isProviderEnabled(profile.provider || group.provider || defaultProvider()));
+  let profiles = enabled.length > 0 ? enabled : all.slice(0, 1);
+  return (profiles.length > 0 ? profiles : [null]).map(profile => ({
+    provider: profile?.provider || group.provider || defaultProvider(),
+    model: profile?.model || group.model || null,
+    profile,
+  }));
+}
+
+/**
  * Resolve the active provider/model profile for a group.
  * Maintains state across calls if rotation_mode is 'round_robin'. Only profiles on enabled providers
  * take part (provider-policy.js); when none is enabled the first profile is returned so the caller
@@ -471,41 +486,25 @@ export function deleteGroup(cwd, name) {
  * @param {string} cwd - Project directory
  * @param {string} name - Group name
  * @param {object|null} [groupOverride] - Already-loaded group config
+ * @param {(profile: ReturnType<typeof groupProfiles>[number]) => boolean} [isFree] a rotation passes over a profile
+ *   that is not, unless none is
  * @returns {{ provider: string|null, model: string|null, profile: object|null }}
  */
-export function getGroupNextProfile(cwd, name, groupOverride = null) {
+export function getGroupNextProfile(cwd, name, groupOverride = null, isFree = () => true) {
   const group = groupOverride || getGroup(cwd, name);
   if (!group) return { provider: null, model: null, profile: null };
 
-  const allProfiles = Array.isArray(group.profiles) ? group.profiles : [];
-  const enabledProfiles = allProfiles.filter(profile => isProviderEnabled(profile.provider || group.provider || defaultProvider()));
-  const profiles = enabledProfiles.length > 0 ? enabledProfiles : allProfiles.slice(0, 1);
+  const profiles = groupProfiles(group);
+  if (group.rotation_mode !== 'round_robin' || !profiles[0].profile) return profiles[0];
 
-  if (profiles.length > 0) {
-    let profile;
-    if (group.rotation_mode === 'round_robin') {
-      const states = loadGroupStates(cwd);
-      if (!states[name]) {
-        states[name] = { currentIndex: 0 };
-      }
-      const index = states[name].currentIndex % profiles.length;
-      profile = profiles[index];
-      states[name].currentIndex = (index + 1) % profiles.length;
-      saveGroupStates(cwd, states);
-    } else {
-      profile = profiles[0];
-    }
-
-    return {
-      provider: profile.provider || group.provider || defaultProvider(),
-      model: profile.model || group.model || null,
-      profile,
-    };
+  const states = loadGroupStates(cwd);
+  if (!states[name]) {
+    states[name] = { currentIndex: 0 };
   }
-
-  return {
-    provider: group.provider || defaultProvider(),
-    model: group.model || null,
-    profile: null,
-  };
+  const turn = states[name].currentIndex % profiles.length;
+  const inTurn = [...profiles.slice(turn), ...profiles.slice(0, turn)];
+  const next = inTurn.find(isFree) ?? inTurn[0];
+  states[name].currentIndex = (profiles.indexOf(next) + 1) % profiles.length;
+  saveGroupStates(cwd, states);
+  return next;
 }

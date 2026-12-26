@@ -3,7 +3,9 @@ import { killGroup, trackChild, untrackChild } from './process-manager.js';
 import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { codexRunControls } from './codex-run-guard.js';
-import { sessionDiagnostic, startFreshSessionOnMissing } from './missing-session.js';
+import { sessionDiagnostic, reportResumeFailure } from './missing-session.js';
+import { onRunClosed } from './run-close.js';
+import { isCutOffEvent, parseEventLine } from './session-stream.js';
 import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import { createProviderRuntimeEnv } from './provider-config.js';
 import { codexShellControls } from './shell-environment.js';
@@ -11,11 +13,7 @@ import { resolvePortalUrl } from './url-resolver.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { withTeamInstructions } from './team-instructions.js';
 import { readTurnRecords, resumePrompt } from './codex-turn.js';
-import {
-  codexSnapshot,
-  filteredStderrErrors,
-  normalizeCodexEvent,
-} from './codex-stream-events.js';
+import { codexSnapshot, normalizeCodexEvent } from './codex-stream-events.js';
 import { effortCheck, readCodexEffectiveEffort } from './codex-effective-effort.js';
 
 const TASK_SECRET_HEADER = 'X-Agent-Portal-Task-Secret';
@@ -60,7 +58,7 @@ function tomlString(value) {
 
 function isBootstrapProgressEvent(event) {
   if (!event || typeof event !== 'object') return false;
-  if (CODEX_BOOTSTRAP_IGNORED_EVENT_TYPES.has(event.type)) return false;
+  if (event.plainText || CODEX_BOOTSTRAP_IGNORED_EVENT_TYPES.has(event.type)) return false;
   if (event.type === 'event_msg') {
     let payloadType = event.payload?.type;
     return Boolean(payloadType && !CODEX_BOOTSTRAP_IGNORED_PAYLOAD_TYPES.has(payloadType));
@@ -84,12 +82,9 @@ function isMissingRollout(result, sessionId) {
 }
 
 /**
- * Runs one Codex turn as a child process. A resumed thread with no rollout restarts once in a fresh thread,
- * sending `fallbackPrompt` when the caller gives one.
- *
+ * Runs one codex turn and reports failed resumes to the caller.
  * @param {object} options
- * @param {string} options.prompt the task text sent to the fresh thread when no fallbackPrompt is given
- * @param {string|null} [options.fallbackPrompt] the brief a fresh thread receives after a missing rollout
+ * @param {string} options.prompt
  * @param {string} options.cwd
  * @param {string|null} [options.model]
  * @param {string|null} [options.reasoningEffort]
@@ -102,12 +97,11 @@ function isMissingRollout(result, sessionId) {
  * @param {string|null} [options.taskSecret]
  * @param {string|null} [options.teamInstructions]
  * @param {object|null} [options.runContext]
- * @param {boolean} [options.resumeFallbackAttempted] true when this run is already the fresh retry
  * @param {number|null} [options.hardTimeoutSeconds]
  * @param {object|null} [options.runGuard]
  * @returns {Promise<object>} the run result
  */
-export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, reasoningEffort, serviceTier, approvalMode, timeout, sessionId, taskId, chat_id, taskSecret, teamInstructions = null, runContext = null, resumeFallbackAttempted = false, hardTimeoutSeconds = null, runGuard = null }) {
+export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, serviceTier, approvalMode, timeout, sessionId, taskId, chat_id, taskSecret, teamInstructions = null, runContext = null, hardTimeoutSeconds = null, runGuard = null }) {
   return new Promise((resolve, reject) => {
     let normalizedReasoningEffort;
     let normalizedServiceTier;
@@ -216,15 +210,16 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
 
     let events = [];
     let stderrData = '';
-    let stderrOffset = 0;
     let buffer = '';
     let resolved = false;
     let hasReceivedData = false;
     let bootstrapTimer = null;
-    let bootstrapStalled = false;
+    let provisional = false;
 
     let watchdog = createProcessWatchdog(timeoutMs, () => {
+      if (resolved) return;
       resolved = true;
+      provisional = true;
       stopBootstrapWatchdog();
       let snapshot = codexSnapshot(events, startedAt, sessionId);
       resolve({
@@ -246,15 +241,16 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
     function failBootstrapStall() {
       if (resolved) return;
       resolved = true;
-      bootstrapStalled = true;
       if (watchdog) watchdog.stop();
       stopBootstrapWatchdog();
 
       let seconds = Number(config.limits.bootstrapTimeout ?? 120);
-      let errors = filteredStderrErrors(stderrData);
-      let stderrTail = errors.join('\n').split('\n').slice(-3).join('\n');
-      let details = stderrTail ? ` Last stderr:\n${stderrTail}` : '';
-      let errMsg = `Codex bootstrap stalled: no substantive JSONL event within ${seconds}s.${details}`;
+      let snapshot = codexSnapshot(events, startedAt, sessionId, {
+        code: null, timeout: 'bootstrap', stderrData, taskSecret,
+      });
+      let nothingStarted = !isCutOffEvent(buffer) && !snapshot.outcome.turn.id && !snapshot.outcome.tools.length
+        && events.every(event => event.type === 'session_meta' || event.plainText);
+      let errMsg = `Codex bootstrap stalled: no substantive JSONL event within ${seconds}s.`;
 
       killGroup(child.pid);
 
@@ -267,15 +263,16 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
         });
       }
 
-      resolve({
-        ...codexSnapshot(events, startedAt, sessionId),
+      resolve(reportResumeFailure({
+        ...snapshot,
         response: '',
-        errors: [errMsg, ...errors],
+        errors: [errMsg, ...snapshot.errors],
         exitCode: -1,
         softTimeout: false,
         bootstrapStalled: true,
+        nothingStarted,
         timeoutSeconds: seconds,
-      });
+      }, 'codex', sessionId));
     }
 
     let bootstrapMs = bootstrapTimeoutMs(config);
@@ -293,40 +290,29 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
       let errMsg = `Failed to start codex process: ${err.message}`;
       if (taskId) pushTaskStderr(taskId, errMsg);
 
-      resolve({
-        sessionId: null,
-        response: '',
-        stats: null,
-        toolCalls: [],
-        toolResults: [],
+      resolve(reportResumeFailure({
+        ...codexSnapshot([], startedAt, null, { code: -1 }),
         errors: [errMsg],
         exitCode: -1,
         totalEvents: 0,
         softTimeout: false,
-      });
+      }, 'codex', sessionId));
     });
 
     function receiveLine(line) {
       if (!line.trim()) return;
-      let parsed;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        parsed = null;
-      }
-      if (typeof parsed?.type !== 'string') {
-        parsed = { type: 'error', message: 'Codex CLI emitted invalid JSONL.' };
-      }
+      let parsed = parseEventLine(line, 'Codex CLI', event => typeof event.type === 'string');
       let index = events.length;
       events.push(parsed);
       if (isBootstrapProgressEvent(parsed)) stopBootstrapWatchdog();
-      if (!taskId) return;
+      if (!taskId || parsed.unknown) return;
       if (parsed.type === 'thread.started' && parsed.thread_id) setTaskSessionId(taskId, parsed.thread_id);
-      let notifications = normalizeCodexEvent(parsed, index);
+      let notifications = normalizeCodexEvent(parsed, index, taskSecret);
       if (!notifications) return;
       for (let event of [notifications].flat()) pushTaskEvent(taskId, event);
     }
 
+    child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
       if (watchdog) watchdog.kick();
       if (!hasReceivedData && taskId) {
@@ -338,37 +324,34 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
         });
       }
 
-      buffer += chunk.toString();
+      buffer += chunk;
       let lines = buffer.split('\n');
       buffer = lines.pop();
 
       for (let line of lines) receiveLine(line);
     });
 
+    child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk) => {
       // Stderr can contain repeated diagnostics while Codex is otherwise stalled.
       // Only JSONL stdout events count as substantive progress for the inactivity watchdog.
-      stderrData += chunk.toString();
-      // Wait for whole lines so a split catalog diagnostic never exposes its URL or body.
-      let end = stderrData.lastIndexOf('\n') + 1;
-      if (!taskId || end <= stderrOffset) return;
-      for (let message of filteredStderrErrors(stderrData.slice(stderrOffset, end))) {
-        pushTaskStderr(taskId, message + '\n');
-      }
-      stderrOffset = end;
+      stderrData += chunk;
     });
 
-    child.on('close', (code) => {
+    onRunClosed(child, { provider: 'codex', taskId, sessionId, resolve }, (code, signal) => {
       if (watchdog) watchdog.stop();
       stopBootstrapWatchdog();
       untrackChild(child.pid);
 
       receiveLine(buffer);
 
+      let snapshot = codexSnapshot(events, startedAt, sessionId, {
+        stderrData, taskSecret, code, signal, timeout: watchdog?.stopped?.reason,
+      });
       let result = {
-        ...codexSnapshot(events, startedAt, sessionId, { stderrData, code }),
+        ...snapshot,
         exitCode: code,
-        ...runLimitRecord(watchdog),
+        ...runLimitRecord(watchdog, signal, snapshot.outcome.turn.status === 'completed'),
       };
       if (taskId) {
         for (let content of result.warnings ?? []) {
@@ -378,38 +361,10 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
       // The effort the run really used comes from Codex's session file (the JSON stream does not carry it).
       result.effortCheck = effortCheck(normalizedReasoningEffort, readCodexEffectiveEffort(result.sessionId));
 
-      if (!resolved && startFreshSessionOnMissing({
-        taskId,
-        sessionId,
-        resumeFallbackAttempted,
-        result,
-        missing: isMissingRollout(result, sessionId),
-        notice: '[RECOVER] Codex resume session was missing; retrying in a fresh Codex thread.',
-      })) {
-        resolved = true;
-        runCodexStreaming({
-          prompt: fallbackPrompt ?? prompt,
-          cwd,
-          model,
-          reasoningEffort,
-          serviceTier,
-          approvalMode,
-          timeout,
-          sessionId: null,
-          taskId,
-          chat_id,
-          taskSecret,
-          teamInstructions,
-          runContext,
-          resumeFallbackAttempted: true,
-          hardTimeoutSeconds,
-          runGuard,
-        }).then(resolve, reject);
-        return;
-      }
+      reportResumeFailure(result, 'codex', sessionId, isMissingRollout(result, sessionId));
 
       if (resolved) {
-        if (taskId && !bootstrapStalled) updateTaskResult(taskId, result);
+        if (taskId && provisional) updateTaskResult(taskId, result);
         return;
       }
 

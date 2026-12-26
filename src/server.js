@@ -33,7 +33,7 @@ import { accessOfTaskScope, taskScopeOf } from './runner/agent-access.js';
 import { READ_DIRS_PROVIDER, readDirRefusal, readDirsIgnored, readDirsNotice } from './runner/read-dirs.js';
 import { mergeStringLists, runApprovalMode } from './runner/run-profile.js';
 import { narrowedToolList } from './runner/tool-record.js';
-import { describeRunLimit } from './runner/timeout-manager.js';
+import { isFailedRunResult, resultFailureReason } from './runner/run-result.js';
 import { unguardedWorkerRefusal } from './runner/worker-guard.js';
 import { getSlotLedger } from './runner/slot-ledger.js';
 import { getTaskSecretStore } from './runner/task-secret-store.js';
@@ -351,6 +351,33 @@ function errorResponseText(response) {
   return response?.content?.map((item) => item.text).filter(Boolean).join('\n') || 'Provider is unavailable';
 }
 
+/**
+ * Keep the limit a failed attempt ended on, and leave it on the result for the caller's retry cap: only one the provider
+ * reported itself. A limit of a window is kept already, for its own window and models only.
+ *
+ * @param {object|null} result
+ * @param {{provider: string, model?: string|null}} profile
+ * @param {boolean} [isRecorded] whether the attempt can hold back its provider
+ */
+function settleProviderLimit(result, { provider, model }, isRecorded = true) {
+  if (!result) return;
+  let limit = () => availabilityRefusal(provider, { model });
+  if (isRecorded && limit()?.reason !== 'quota') recordRateLimitFromResult(result, provider, model);
+  let isFailed = isFailedRunResult(result);
+  let isReported = Boolean(result.providerLimit);
+  if (isFailed && result.providerLimit?.kind === 'credits') return;
+  let refusal = isFailed ? limit() : null;
+  result.providerLimit = refusal?.terminal === false && (refusal.reported || isReported) ? { until: refusal.until } : undefined;
+}
+
+/**
+ * @param {object} result of a run that ended on a limit
+ * @returns {boolean} whether it answered more than the text of that limit
+ */
+function hasOwnAnswer({ response, errors }) {
+  return Boolean(response?.trim()) && !errors?.some(error => String(error).includes(response.trim()));
+}
+
 function makeProviderFailureResult(reason) {
   return {
     exitCode: -1,
@@ -362,23 +389,6 @@ function makeProviderFailureResult(reason) {
     totalEvents: 0,
     softTimeout: false,
   };
-}
-
-function isFailedRunResult(result) {
-  if (!result) return true;
-  if (result.softTimeout) return false;
-  if (result.exitCode !== undefined && result.exitCode !== null && result.exitCode !== 0) return true;
-  return Array.isArray(result.errors) && result.errors.length > 0;
-}
-
-function resultFailureReason(result) {
-  if (result?.stopped) return describeRunLimit(result.stopped);
-  let error = Array.isArray(result?.errors) ? result.errors.find(Boolean) : null;
-  if (error) return String(error).split('\n')[0].slice(0, 220);
-  if (result?.exitCode !== undefined && result.exitCode !== null && result.exitCode !== 0) {
-    return `exit code ${result.exitCode}`;
-  }
-  return 'provider attempt failed';
 }
 
 function isUnknownOpenCodeModel(provider, effectiveModel, knownIds) {
@@ -946,6 +956,18 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       return { isError: true, content: [{ type: 'text', text: 'Execute model choice no longer matches this resource group.' }] };
     }
   }
+  // A resumed recovery names one existing binding. Rotation cannot move a session.
+  if (args.recovery_attempt === true && args.session_id && resourceGroup && !args.route) {
+    let bindings = args.resource_group_routes;
+    let pinned = Array.isArray(bindings) && bindings.length === 1 ? bindings[0] : null;
+    let profiles = resourceGroup.profiles?.length ? resourceGroup.profiles : [resourceGroup];
+    let eligible = selectedProfile ? [selectedProfile] : profiles;
+    selectedProfile = pinned && eligible.find(profile => profile.provider === pinned.provider
+      && explicitModel(profile.model) === explicitModel(pinned.model));
+    if (!selectedProfile) {
+      return { isError: true, content: [{ type: 'text', text: 'The recovery session has no matching resource group binding.' }] };
+    }
+  }
   const resourceProfile = selectedProfile
     ? { provider: selectedProfile.provider, model: selectedProfile.model, profile: selectedProfile }
     : resourceGroupName && resourceGroup
@@ -1084,8 +1106,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   const routedProfiles = routed.profiles.filter((profile) => {
     const refusal = unguarded(profile);
     if (refusal) routed.skipped.push(refusal);
-    // A resumed session moves to another provider only with a brief that replaces its history.
-    return !refusal && (profile.provider === primaryRoute.provider || !args.session_id || isNonEmptyString(args.fallback_prompt));
+    return !refusal && (profile.provider === primaryRoute.provider || !args.session_id);
   });
   if (primaryRoute.routing.deterministic) {
     return routeRefusalResult({
@@ -1220,10 +1241,6 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
 
   const delegatePromptParts = { resolvedMode: openAudit ? 'audit' : resolvedMode, modeNotice, scopeNotice, resolvedContextPackage, hasRunContext, agentContext };
   prompt = buildDelegatePrompt({ ...delegatePromptParts, prompt });
-  const fallbackPrompt = isNonEmptyString(args.fallback_prompt)
-    ? buildDelegatePrompt({ ...delegatePromptParts, prompt: args.fallback_prompt })
-    : null;
-
   const provider = primaryRoute.provider;
 
   if (_cachedModels.length > 0) {
@@ -1258,7 +1275,6 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     : (agentDef?.slug ?? (isNonEmptyString(args.agent_slug) ? args.agent_slug : null));
   const taskOpts = {
     prompt,
-    fallbackPrompt,
     cwd,
     taskSecret: null,
     teamInstructions: isNonEmptyString(args.team_instructions) ? args.team_instructions : null,
@@ -1331,7 +1347,9 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       taskId,
       admissionId: ledgerAdmissionId,
       serverAssignedSlug,
-      scope: accessScope,
+      // Bind the restriction before the provider can call back, even before Portal sees the task id.
+      scope: args.recovery_attempt && args.read_only && primaryRoute.routing.stage === 'orchestrate'
+        ? { ...accessScope, diagnostic: true } : accessScope,
     }).secret;
   } catch {
     console.error('[agent-pool] Task identity unavailable. Check the secret store permissions.');
@@ -1346,6 +1364,8 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
 
   async function runWithProfileFallback() {
     let lastResult = null;
+    // The attempt that ended without credits, while no later profile took the work or can take it after a wait.
+    let unpaid = null;
     for (let index = 0; index < routedProfiles.length; index++) {
       let profile = routedProfiles[index];
       let requirementError = providerRequirementError(profile.provider);
@@ -1353,6 +1373,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       // edit or a new availability report since the task was accepted applies to it.
       let preflight = preflightOf(profile, index);
       let result;
+      let started = !requirementError && preflight.ok;
 
       if (requirementError) {
         result = makeProviderFailureResult(errorResponseText(requirementError));
@@ -1368,7 +1389,6 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
         let attempt = attemptOf(profile);
         Object.assign(getTask(taskId) ?? {}, attempt.record);
         let runFn = selectStreamingRunner(profile.provider, taskId);
-        let switchedProvider = index > 0 && profile.provider !== provider;
         if (readDirs.dirs.length && profile.provider !== READ_DIRS_PROVIDER) {
           pushTaskEvent(taskId, {
             type: 'read_dirs_ignored',
@@ -1377,25 +1397,29 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
             attempt: index + 1,
           });
         }
-        let attemptPrompt = switchedProvider ? (taskOpts.fallbackPrompt ?? taskOpts.prompt) : taskOpts.prompt;
         let directoriesNotice = readDirsNotice(profile.provider, readDirs.dirs);
         let withNotice = text => (directoriesNotice && text ? `${directoriesNotice}\n\n${text}` : text);
         let allowedTools = mergeStringLists(args.allowedTools, args.allowed_tools, profile.allowedTools, taskOpts.allowedTools);
         let attemptOpts = {
           ...taskOpts,
           runGuard: attempt.runGuard,
-          prompt: withNotice(attemptPrompt),
-          fallbackPrompt: withNotice(taskOpts.fallbackPrompt),
+          prompt: withNotice(taskOpts.prompt),
           model: profile.model,
           reasoningEffort: profile.reasoningEffort,
           serviceTier: profile.serviceTier,
           allowedTools: accessScope?.working
             ? narrowedToolList(allowedTools, accessScope.tools, profile.provider) : allowedTools,
-          sessionId: switchedProvider ? undefined : taskOpts.sessionId,
           // The first attempt's native session id is the task id; a retry needs a fresh one.
           newSessionId: index === 0 ? taskId : randomUUID(),
           // The live model check judges every reported model against this attempt's route.
           route: profile.routing,
+        };
+        let running = getTask(taskId);
+        if (running) running.onLateResult = (late) => {
+          late.provider = profile.provider;
+          checkAttemptRoute(late, profile.routing, attempt.runGuard);
+          late.effortCheck ??= effortCheck(profile.reasoningEffort ?? null, null);
+          settleProviderLimit(late, profile);
         };
         try {
           result = await runFn(attemptOpts);
@@ -1424,22 +1448,26 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
         if (routeCheck.stop) return result;
       }
 
-      // A failed attempt that reports a rate limit holds back its provider only.
-      // A limit the provider reported itself is kept already, for its own window and models only.
-      let limit = () => availabilityRefusal(profile.provider, { model: profile.model });
-      if (preflight.ok && limit()?.reason !== 'quota') recordRateLimitFromResult(result, profile.provider);
+      settleProviderLimit(result, profile, preflight.ok);
+      // A CLI that could not start, or stalled before its first step, took no work either.
+      let hasRun = started && (result?.exitCode !== -1 || (result.bootstrapStalled && !result.nothingStarted));
+      if (hasRun) unpaid = result?.providerLimit?.kind === 'credits' ? result : null;
+      else if (!requirementError && ['cooldown', 'quota'].includes(preflight.reason)) unpaid = null;
       lastResult = result;
       let task = getTask(taskId);
       // A limited provider answers with its limit text: that is not the work of a run.
-      let refusal = isFailedRunResult(result) ? limit() : null;
-      let limited = refusal?.terminal === false;
-      // The caller's retry cap skips a run that ended here: only a limit the provider reported and the pool keeps.
-      if (result) result.providerLimit = limited && refusal.reported ? { until: refusal.until } : undefined;
-      let unsafeRetry = task?.status !== 'running' || (taskOpts.sessionId && task.pid)
-        || result?.stopped || result?.suspended || result?.unpackFailed || (result?.response && !limited)
-        || result?.toolCalls?.length || result?.toolResults?.length;
+      let isLimitAnswer = result?.providerLimit && !hasOwnAnswer(result);
+      // A resumed conversation or a recovery turn gets one start: its orchestrator decides what follows. Any other run
+      // moves on only when it did nothing, or when its answer is the limit text of its provider.
+      let unsafeRetry = task?.status !== 'running' || (started && (args.recovery_attempt === true || taskOpts.sessionId))
+        || result?.resumeFailure || result?.routeViolation
+        || result?.stopped || result?.suspended || (result?.response && !isLimitAnswer)
+        || result?.toolCalls?.length || result?.toolResults?.length
+        || result?.outcome?.tools.length || result?.mayHaveActed
+        || result?.exitCode === null || (result?.bootstrapStalled && !result.nothingStarted);
       if (unsafeRetry || !isFailedRunResult(result) || index >= routedProfiles.length - 1) {
-        return result;
+        if (task) task.hasNextProfile = index < routedProfiles.length - 1;
+        return hasRun ? result : unpaid ?? result;
       }
 
       let nextProfile = routedProfiles[index + 1];
@@ -1449,6 +1477,8 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
         from: profile,
         to: nextProfile,
         reason: resultFailureReason(result),
+        // The result of the task is the one of its last attempt: the limit of this one is kept here.
+        ...(result.providerLimit ? { providerLimit: result.providerLimit } : {}),
         attempt: index + 2,
         total: routedProfiles.length,
       });

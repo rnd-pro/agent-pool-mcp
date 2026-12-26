@@ -478,7 +478,7 @@ for (const event of events) console.log(JSON.stringify(event));
     assert.deepEqual(notified, ['recorded-session-1']);
   });
 
-  it('starts a fresh session when the resumed session has no transcript, and records why', async () => {
+  it('reports a missing transcript without replacing the session', async () => {
     let argsFile = path.join(tmpDir, 'args-fallback.json');
     process.env.CLAUDE_RUNNER_ARGS_FILE = argsFile;
     process.env.CLAUDE_RUNNER_EVENTS = JSON.stringify({
@@ -514,19 +514,15 @@ for (const event of events) console.log(JSON.stringify(event));
       removeTask(taskId);
     }
     let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
-    assert.equal(args.includes('--resume'), false, 'the fallback run does not resume the missing session');
-    assert.equal(args.includes('FULL-BRIEF'), true, 'the fresh session receives the fallback brief');
-    assert.equal(args.includes('hello'), false, 'the fresh session does not receive the plain prompt');
-    let presetId = args[args.indexOf('--session-id') + 1];
-    assert.notEqual(presetId, 'missing-session-1', 'the fresh session starts under a new id');
-    assert.equal(result.response, 'fresh answer');
-    assert.equal(result.sessionId, 'fresh-session-1');
-    assert.deepEqual(notified, ['missing-session-1', presetId, 'fresh-session-1'], 'the fresh session reports its new id at launch, then the id the stream names');
-    assert.equal(recoveries.length, 1);
-    assert.match(recoveries[0], /missing-session-1 has no transcript/);
+    assert.ok(args.includes('--resume'));
+    assert.equal(args.includes('FULL-BRIEF'), false);
+    assert.equal(result.resumeFailure.evidence, 'missing_reported');
+    assert.equal(result.resumeFailure.sessionId, 'missing-session-1');
+    assert.deepEqual(notified, ['missing-session-1']);
+    assert.deepEqual(recoveries, []);
   });
 
-  it('keeps a pending wake for the fresh session that replaces a missing one, and clears it when that run ends', async () => {
+  it('clears a pending wake on terminal resume failure without replay', async () => {
     process.env.CLAUDE_RUNNER_EVENTS = JSON.stringify({
       first: [{ type: 'result', result: 'fresh answer', is_error: false, num_turns: 1 }],
       resumed: [{ type: 'result', is_error: true, startup_failure_reason: 'resume_target_not_found' }],
@@ -552,7 +548,7 @@ for (const event of events) console.log(JSON.stringify(event));
       setNotifyCallback(null);
       removeTask(taskId);
     }
-    assert.equal(pendingAtRetry, true);
+    assert.equal(pendingAtRetry, null);
     assert.equal(fs.existsSync(wakeFile), false);
   });
 });

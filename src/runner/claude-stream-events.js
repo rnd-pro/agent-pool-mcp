@@ -15,18 +15,37 @@
  * @module agent-pool/runner/claude-stream-events
  */
 
+import { limitExcerpt, ownError } from './process-manager.js';
+
 export const TOOL_OUTPUT_LIMIT = 4000;
 const NAME_LIST_LIMIT = 60;
 const SHORT_TEXT_LIMIT = 160;
 
 /**
  * @param {object[]} events
+ * @returns {string|null} the session id the CLI named itself
+ */
+export function reportedSessionId(events) {
+  return events.find(event => event.session_id)?.session_id ?? null;
+}
+
+/**
+ * @param {object[]} events
  * @returns {string|null}
  */
 export function extractSessionId(events) {
-  return events.find(event => event.session_id)?.session_id
+  return reportedSessionId(events)
     ?? events.find(event => event.message?.id)?.message?.id
     ?? null;
+}
+
+/**
+ * @param {object[]} events
+ * @returns {boolean} whether the last turn ended with its result
+ */
+export function hasFinalResult(events) {
+  let last = events.findLast(event => ['assistant', 'user', 'result'].includes(event.type));
+  return last?.type === 'result' && !last.is_error;
 }
 
 export function isMissingTranscript(events, result, sessionId, stderr) {
@@ -43,6 +62,39 @@ export function isMissingTranscript(events, result, sessionId, stderr) {
     return false;
   }
   return marker === 'resume_target_not_found' || (result.exitCode > 0 && result.errors.length > 0);
+}
+
+/**
+ * A result marked as an error replaces the answer texts of the run, so work that only they show would be lost. The CLI
+ * prints its own error as an assistant message too: that one is no answer.
+ *
+ * @param {object[]} events
+ * @returns {boolean}
+ */
+export function hasAnswerBeforeError(events) {
+  let last = events.findLast(event => event.type === 'result');
+  if (!last?.is_error) return false;
+  let isOwnText = text => typeof last.result === 'string' && last.result.includes(text.trim());
+  return events.some(({ type, message }) => type === 'assistant' && message?.model !== '<synthetic>'
+    && Array.isArray(message?.content)
+    && message.content.some(({ type: kind, text }) => kind === 'text' && text?.trim() && !isOwnText(text)));
+}
+
+/**
+ * The error the run ended with, as an event for `reportedLimit`: an error event, or a result the CLI marked as an error.
+ * The text of such a result can also quote a tool, so only one that starts like an error of the CLI counts.
+ *
+ * @param {object[]} events
+ * @returns {object[]}
+ */
+export function finalError(events) {
+  let last = events.findLast(event => ['assistant', 'user', 'result', 'error'].includes(event.type)
+    && !event.unreadable && !event.plainText);
+  if (last?.type === 'error') return [last];
+  if (last?.type !== 'result' || !last.is_error) return [];
+  let texts = Array.isArray(last.errors) && last.errors.length ? last.errors : [last.result];
+  let message = texts.find(text => typeof text === 'string' && limitExcerpt(ownError(text.trim().split('\n')[0])));
+  return message ? [{ type: 'error', message }] : [];
 }
 
 /**

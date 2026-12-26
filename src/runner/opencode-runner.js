@@ -1,10 +1,11 @@
 import { spawn } from 'node:child_process';
-import { trackChild, killGroup, reportedLimit, untrackChild } from './process-manager.js';
+import { hasEnded, ownError, trackChild, killGroup, reportedLimit, untrackChild } from './process-manager.js';
 import {
   setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr,
 } from '../tools/results.js';
-import { readSessionStream, sessionDiagnostics } from './session-stream.js';
-import { runWithSessionRecovery } from './missing-session.js';
+import { errorEvents, hasUnreadableLine, readSessionStream, sessionDiagnostics } from './session-stream.js';
+import { reportResumeFailure, runSessionAttempt } from './missing-session.js';
+import { onRunClosed } from './run-close.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import { createOpenCodeEnv, cleanupTmpConfig, createProviderRuntimeEnv } from './provider-config.js';
@@ -167,7 +168,7 @@ function normalizeEvent(ev) {
  * @returns {Promise<object>}
  */
 export function runOpencodeStreaming(options) {
-  return runWithSessionRecovery('OpenCode', options, runOpencodeAttempt);
+  return runSessionAttempt('OpenCode', options, runOpencodeAttempt);
 }
 
 function runOpencodeAttempt({
@@ -278,6 +279,7 @@ function runOpencodeAttempt({
     let resolved = false;
     let detectedSessionId = null;
     let stepCount = 0;
+    let limitSteps = null;
 
     let watchdog = createProcessWatchdog(timeoutMs, () => {
       resolved = true;
@@ -328,12 +330,13 @@ function runOpencodeAttempt({
       }
       if (parsed.type === 'step_finish') {
         stepCount++;
-        if (stepCount >= config.limits.maxSteps && child.exitCode === null) {
+        if (stepCount >= config.limits.maxSteps && !hasEnded(child)) {
           console.error(`[opencode-runner] Max steps reached. Stopping PID ${child.pid}`);
+          limitSteps = config.limits.maxSteps;
           killGroup(child.pid);
         }
       }
-      publish(normalizeEvent(parsed));
+      publish(parsed.unknown ? null : normalizeEvent(parsed));
     });
 
     child.stderr.setEncoding('utf8').on('data', text => {
@@ -341,7 +344,7 @@ function runOpencodeAttempt({
       if (taskId && !text.startsWith('INFO ')) pushTaskStderr(taskId, text);
     });
 
-    child.on('close', (code) => {
+    onRunClosed(child, { provider: 'opencode', taskId, sessionId, resolve }, (code, signal) => {
       if (watchdog) watchdog.stop();
       untrackChild(child.pid);
 
@@ -351,7 +354,8 @@ function runOpencodeAttempt({
       }
 
       flush();
-      let errors = extractErrors(events);
+      let response = extractResponseText(events);
+      let errors = extractErrors(errorEvents(events, code === 0 && response !== ''));
       if (code !== 0) {
         let diagnostics = stderrData.split('\n').filter(line => !line.startsWith('INFO ')).join('\n');
         errors.push(...sessionDiagnostics(diagnostics, code, taskSecret));
@@ -359,20 +363,22 @@ function runOpencodeAttempt({
 
       let result = {
         sessionId: detectedSessionId,
-        response: extractResponseText(events),
+        response,
         stats: extractStats(events),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
         errors,
         exitCode: code,
-        providerLimit: reportedLimit(events),
+        providerLimit: reportedLimit(events, code ? ownError(stderrData) : ''),
         totalEvents: events.length,
-        ...runLimitRecord(watchdog),
+        ...(mayHaveActed(events) ? { mayHaveActed: true } : {}),
+        // Only the last step of an answer finishes with this reason.
+        ...runLimitRecord(watchdog, signal, events.at(-1)?.part?.reason === 'stop', limitSteps),
       };
 
       if (resolved) {
         // Was already resolved via soft timeout — update final result
-        if (taskId) updateTaskResult(taskId, result);
+        if (taskId) updateTaskResult(taskId, reportResumeFailure(result, 'opencode', sessionId));
         return;
       }
 
@@ -382,6 +388,16 @@ function runOpencodeAttempt({
 
     child.stdin.end();
   });
+}
+
+/**
+ * The CLI prints a tool only when it has ended, so a step that is still open can hide one that had started.
+ * @param {object[]} events
+ * @returns {boolean}
+ */
+function mayHaveActed(events) {
+  return hasUnreadableLine(events)
+    || events.findLast(({ type }) => type === 'step_start' || type === 'step_finish')?.type === 'step_start';
 }
 
 /**

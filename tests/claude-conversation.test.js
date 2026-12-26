@@ -103,6 +103,11 @@ console.log(JSON.stringify(resumed && !found
     assert.deepEqual(started(), []);
     assert.equal(result.exitCode, 1);
     assert.match(result.errors[0], /could not be unpacked/);
+    assert.deepEqual(result.resumeFailure, {
+      provider: 'claude',
+      sessionId: SESSION,
+      evidence: 'archive_error',
+    });
     assert.match(notices[0], /could not be unpacked/);
     assert.deepEqual(fs.readdirSync(dir), before);
   });

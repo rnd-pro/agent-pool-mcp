@@ -15,10 +15,10 @@ import { classifyError, COACHING_HINTS } from './task-error-hints.js';
 function sessionResult(taskId, entry) {
   let status = entry?.status ?? 'unknown';
   let result = {};
-  if (entry?.result && ['done', 'error'].includes(status)) {
+  if (entry?.result && ['done', 'error', 'cancelled'].includes(status)) {
     for (let key of [
       'response', 'errors', 'warnings', 'exitCode', 'toolCalls', 'toolResults', 'stats', 'effortCheck',
-      'routeViolation', 'routeCheck', 'suspended', 'projectTransactions',
+      'routeViolation', 'routeCheck', 'suspended', 'projectTransactions', 'outcome', 'stop',
     ]) {
       if (entry.result[key] !== undefined) result[key] = entry.result[key];
     }
@@ -26,7 +26,7 @@ function sessionResult(taskId, entry) {
   let data = {
     schema: 'portal-session/v1', taskId, status, result,
     ...(entry?.approvalMode ? { mode: entry.approvalMode } : {}),
-    ...(status === 'error' ? { error: entry.error } : {}),
+    ...(status === 'error' || (status === 'cancelled' && entry.error) ? { error: entry.error } : {}),
   };
   let structuredContent = JSON.parse(JSON.stringify(data, (key, value) =>
     privateSessionField(key) ? undefined : value));
@@ -64,7 +64,10 @@ export function formatTaskResult(taskId, { structured = false } = {}) {
 
   if (entry.status === 'error') {
     let errorText = entry.error ?? 'Unknown error';
-    let retryHint = classifyError(errorText, entry.result?.provider ?? entry.provider);
+    let retryHint = classifyError(errorText, entry.result?.provider ?? entry.provider, {
+      hasNextProfile: entry.hasNextProfile,
+      providerLimit: entry.result?.providerLimit,
+    });
     return {
       content: [
         { type: 'text', text: `❌ Task failed: ${errorText}\n\n${retryHint}` },
@@ -251,7 +254,10 @@ function formatCompletedTaskResult(entry) {
       }
     }
     let signal = (result.errors ?? []).join(' ') || `exit code ${result.exitCode}`;
-    sections.push(`### Recovery\n\n${classifyError(signal, result.provider ?? entry.provider)}`);
+    sections.push(`### Recovery\n\n${classifyError(signal, result.provider ?? entry.provider, {
+      hasNextProfile: entry.hasNextProfile,
+      providerLimit: result.providerLimit,
+    })}`);
   }
 
   if (result.response) {

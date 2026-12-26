@@ -2,14 +2,12 @@
  * Task notifications, partial results and final diagnostics from Codex's JSONL event stream.
  * @module agent-pool/runner/codex-stream-events
  */
-import { reportedLimit } from './process-manager.js';
+import { limitExcerpt, ownError, reportedLimit } from './process-manager.js';
+import { errorEvents, hasUnreadableLine, sessionDiagnostics } from './session-stream.js';
 import { codexBilling, readTurnRecords, responseTokens } from './codex-turn.js';
 import { privateSessionField } from '../tools/session-fields.js';
-
-const CATALOG_UNAUTHORIZED = /^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+codex_models_manager::manager:\s+failed to refresh available models: unexpected status 401 Unauthorized(?:[:,\s]|$)/;
-const CATALOG_NOTICE = 'Codex model catalog refresh returned 401. Check Codex sign-in if this persists.';
-const GUARD_NOTICE = 'The run guard blocked a tool request before execution. Check the task permissions.';
-const PATCH_NOTICE = 'A patch did not match the file. Codex subsequently completed the turn.';
+import { classifyDiagnostics } from './codex-diagnostics.js';
+import { invocationEvidence } from './codex-tool-evidence.js';
 
 // Older JSONL items can lack an id. Use their position in this run in both representations.
 function toolRecord(item, index) {
@@ -39,9 +37,10 @@ function toolRecord(item, index) {
  * Convert a CLI event to task notifications. A tool can emit both a call and a result.
  * @param {object} ev
  * @param {number} index position in the JSONL event list, also used by codexSnapshot
+ * @param {string|null} [taskSecret] removed from an error message
  * @returns {object|object[]|null}
  */
-export function normalizeCodexEvent(ev, index) {
+export function normalizeCodexEvent(ev, index, taskSecret = null) {
   if (ev.type === 'item.completed' && ev.item) {
     let item = ev.item;
     if (item.type === 'agent_message') {
@@ -61,110 +60,135 @@ export function normalizeCodexEvent(ev, index) {
   }
 
   if (ev.type === 'error') {
+    let raw = ev.message ?? ev.error?.message ?? ev.error ?? ev;
+    let message = boundedErrors(typeof raw === 'string' ? raw : JSON.stringify(raw), null, taskSecret).join('\n');
     return {
       type: 'error',
-      message: ev.message ?? ev.error ?? JSON.stringify(ev),
-      error: ev.message ?? ev.error ?? JSON.stringify(ev),
+      message,
+      error: message,
     };
   }
 
   return null;
 }
 
+function finalTurn(events) {
+  let status = 'incomplete';
+  let finalAnswer = '';
+  for (let { type, item } of events) {
+    if (type === 'turn.started') {
+      status = 'incomplete';
+      finalAnswer = '';
+    } else if (type === 'item.completed' && item?.type === 'agent_message') {
+      let final = !item.phase || item.phase === 'final_answer';
+      finalAnswer = final && typeof item.text === 'string' && item.text.trim() ? item.text : '';
+      status = 'incomplete';
+    } else if (type === 'turn.completed' && finalAnswer) {
+      status = 'completed';
+    } else if (type === 'turn.failed') {
+      status = 'failed';
+    }
+  }
+  return { status, finalAnswer };
+}
+
+// Reasoning, an error or an item without text changes nothing; any other item, also one that only started, may have.
+function mayHaveActed(events) {
+  return hasUnreadableLine(events) || events.some(({ type, item }) => type === 'turn.completed'
+    || (type.startsWith('item.') && item && !['reasoning', 'error'].includes(item.type)
+      && (item.type !== 'agent_message' || item.text?.trim())));
+}
+
+function workflowMarker(text) {
+  let matches = text.matchAll(/^[ \t]*WORKFLOW_RESULT:[ \t]*([a-z_]+)[ \t]*\r?$/gim);
+  return [...matches].at(-1)?.[1].toLowerCase() ?? null;
+}
+
+// Shortened for display. A limit named beyond that keeps an entry of its own, so the provider is still held back.
+function boundedErrors(text, code, taskSecret) {
+  let shown = sessionDiagnostics(text, code, taskSecret);
+  let limit = limitExcerpt(text);
+  if (limit && !limitExcerpt(shown.join())) shown.push(...sessionDiagnostics(limit, code, taskSecret));
+  return shown;
+}
+
+function settlement(events, records, startedAt, threadId, exit, tools) {
+  let { code, signal = null, timeout = null, stderrData = '', taskSecret } = exit;
+  let evidence = invocationEvidence(records, startedAt, threadId);
+  let turn = finalTurn(events);
+  if (evidence.turnId) turn.id = evidence.turnId;
+  // A run limit only cleaned up a process that had completed its turn.
+  let answered = Boolean(timeout) && turn.status === 'completed';
+  let clean = answered || (code === 0 && !signal && !timeout);
+  let errors = extractErrors(errorEvents(events, clean && turn.status === 'completed'))
+    .flatMap(text => boundedErrors(text, code, taskSecret));
+  if (!clean && (signal || code == null || timeout)) {
+    let reason = timeout ? 'timeout: ' + timeout : signal ?? 'no exit code';
+    errors.push(`Codex was interrupted (${reason}). Inspect the run before resuming.`);
+  } else if (clean && turn.status !== 'completed' && !errors.length) {
+    errors.push('Codex did not complete a turn with a final assistant response.');
+  }
+  let diagnostics = classifyDiagnostics(stderrData, evidence, clean && !errors.length);
+  errors.push(...boundedErrors(diagnostics.errors.join('\n'), code, taskSecret));
+  if (!clean && !errors.length) {
+    errors.push(`Codex exited with code ${code}. Check the CLI configuration.`);
+  }
+  let outcomes = new Map(tools.map(tool => [tool.callId, tool]));
+  for (let tool of diagnostics.tools) outcomes.set(tool.callId, tool);
+  let outcome = {
+    process: { code, signal, timeout },
+    turn,
+    tools: [...outcomes.values()],
+    workflowResult: errors.length ? null : workflowMarker(turn.finalAnswer),
+  };
+  let providerLimit = errors.length ? reportedLimit(events, ownError(diagnostics.ownText)) : undefined;
+  return { errors, outcome, providerLimit, ...(diagnostics.warnings ? { warnings: diagnostics.warnings } : {}) };
+}
+
 /**
  * @param {object[]} events
  * @param {number} startedAt
- * @param {string|null} sessionId original thread when resuming
- * @param {{stderrData: string, code: number|null}} [exit] final invocation only
- * @returns {{sessionId: string|null, response: string, stats: object|null, toolCalls: object[], toolResults: object[], totalEvents: number, errors?: string[], warnings?: string[]}}
+ * @param {string|null} sessionId
+ * @param {{stderrData?: string, code: number|null, signal?: string|null, timeout?: string|null, taskSecret?: string|null}} [exit]
+ * @returns {object}
  */
 export function codexSnapshot(events, startedAt, sessionId, exit) {
-  let threadId = extractThreadId(events);
-  let records = readTurnRecords(threadId ?? sessionId);
+  let threadId = extractThreadId(events) ?? sessionId;
+  let records = readTurnRecords(threadId);
+  let history = toolHistory(events);
+  let tools = history.toolResults.map(({ id, name, status }) => ({
+    callId: id, name, status: status === 'error' ? 'failed' : 'success',
+  }));
+  let result = exit ? settlement(events, records, startedAt, threadId, exit, tools) : null;
   return {
     sessionId: threadId,
-    response: extractResponseText(events),
+    response: result?.outcome.turn.status === 'completed'
+      ? result.outcome.turn.finalAnswer : extractResponseText(events),
+    ...(mayHaveActed(events) ? { mayHaveActed: true } : {}),
     stats: extractStats(events, startedAt, sessionId, records),
-    ...toolHistory(events),
-    ...(exit ? {
-      ...codexTurnDiagnostics(events, exit.stderrData, exit.code, records, startedAt),
-      providerLimit: reportedLimit(events),
-    } : {}),
+    ...history,
+    ...(result ? result : {
+      outcome: {
+        process: { code: null, signal: null, timeout: 'soft' },
+        turn: { status: 'pending', finalAnswer: '' },
+        tools,
+        workflowResult: null,
+      },
+    }),
     totalEvents: events.length,
   };
 }
 
-// The router echoes tool diagnostics across lines. Collapse only the exact output recorded in this run.
-function foldToolEchoes(stderr, records, startedAt, warnings) {
-  if (!stderr.includes('blocked by PreToolUse hook')
-    && !stderr.includes('apply_patch verification failed:')) {
-    return stderr;
-  }
-  for (let { type, timestamp, payload } of records) {
-    if (type !== 'response_item' || !(Date.parse(timestamp) >= startedAt)) continue;
-    if (payload?.type !== 'custom_tool_call_output' && payload?.type !== 'function_call_output') continue;
-    let output = payload.output;
-    for (let part of Array.isArray(output) ? output : [output]) {
-      let text = typeof part === 'string' ? part : part?.text;
-      if (typeof text !== 'string') continue;
-      let diagnostic = text.replace(/^Script error:\n/, '');
-      let patch = payload.type === 'custom_tool_call_output' && text.startsWith('Script error:\n')
-        && /^apply_patch verification failed: Failed to find expected lines in [^\n]+\n[^\n]/
-          .test(diagnostic);
-      if (!patch && !isGuardEcho(diagnostic)) continue;
-      let index = toolEchoIndex(stderr, diagnostic);
-      if (index < 0) continue;
-      let replacement = patch ? 'error=apply_patch verification failed: recovered tool diagnostic'
-        : 'error=Command blocked by PreToolUse hook: [agent-pool run guard]';
-      if (patch) warnings.add(PATCH_NOTICE);
-      stderr = stderr.slice(0, index) + replacement
-        + stderr.slice(index + ('error=' + diagnostic).length);
-    }
-  }
-  return stderr;
-}
-
-function isGuardEcho(denial) {
-  let command = denial.startsWith('Command blocked by PreToolUse hook: [agent-pool run guard]')
-    && denial.includes('. Command: ') && denial.includes('\n');
-  let tool = denial.startsWith('Tool call blocked by PreToolUse hook: [agent-pool run guard]')
-    && /\.\s+Tool: mcp__[\w-]+__[\w-]+$/.test(denial);
-  return command || tool;
-}
-
-function toolEchoIndex(stderr, diagnostic) {
-  let echo = 'error=' + diagnostic;
-  let index = stderr.indexOf(echo);
-  if (index < 0) return -1;
-  let prefix = stderr.slice(stderr.lastIndexOf('\n', index) + 1, index);
-  if (!/^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+codex_core::tools::router:\s*$/.test(prefix)) return -1;
-  let end = index + echo.length;
-  return end === stderr.length || stderr[end] === '\n' ? index : -1;
-}
-
 /**
- * Only a successful final turn proves that a tool or catalog failure was recovered.
  * @param {object[]} events
  * @param {string} stderrData
  * @param {number|null} code
  * @param {object[]} [records]
  * @param {number} [startedAt]
- * @returns {{errors: string[], warnings?: string[]}}
+ * @returns {object}
  */
 export function codexTurnDiagnostics(events, stderrData, code, records = [], startedAt = Infinity) {
-  let errors = extractErrors(events);
-  let completed = hasCompletedFinalTurn(events);
-  if (code === 0 && !completed && !errors.length) {
-    errors.push('Codex did not complete a turn with a final assistant response.');
-  }
-  if (code === 0 && completed && !errors.length) {
-    let warnings = new Set();
-    let recoveredStderr = foldToolEchoes(stderrData, records, startedAt, warnings);
-    if (isRecoveredStderr(recoveredStderr, warnings)) {
-      return warnings.size ? { errors, warnings: [...warnings] } : { errors };
-    }
-  }
-  return { errors: errors.concat(filteredStderrErrors(stderrData)) };
+  return settlement(events, records, startedAt, extractThreadId(events), { stderrData, code }, []);
 }
 
 function extractResponseText(events) {
@@ -218,77 +242,8 @@ function toolHistory(events) {
 function extractErrors(events) {
   return events
     .filter(e => e.type === 'error' || e.type === 'turn.failed')
-    .map(e => e.message ?? e.error?.message ?? e.error ?? JSON.stringify(e));
-}
-
-function hasCompletedFinalTurn(events) {
-  let completed = false;
-  let response = false;
-  for (let event of events) {
-    if (event.type === 'turn.started') {
-      completed = false;
-      response = false;
-    } else if (event.type === 'item.completed' && event.item?.type === 'agent_message') {
-      response = typeof event.item.text === 'string' && Boolean(event.item.text.trim())
-        && (!event.item.phase || event.item.phase === 'final_answer');
-    } else if (event.type === 'turn.completed') {
-      completed = response;
-    } else if (event.type === 'turn.failed') {
-      completed = false;
-    }
-  }
-  return completed;
-}
-
-function isRecoveredStderr(stderrData, warnings) {
-  let guardDiagnostic = false;
-  let toolOutput = false;
-  return stderrData.split('\n').every(line => {
-    let diagnostic = line.trim();
-    if (!diagnostic || diagnostic === 'Reading additional input from stdin...') return true;
-    if (CATALOG_UNAUTHORIZED.test(diagnostic)) {
-      warnings.add(CATALOG_NOTICE);
-      return true;
-    }
-    // Codex's timestamped startup warnings and known recovered tool diagnostics.
-    if (/^\d{4}-\d\d-\d\dT\S+\s+WARN\s+codex_[\w:]+:/.test(diagnostic)) return true;
-    // The router reports tool failures even when the agent subsequently completes the turn.
-    if (/^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+codex_core::tools::router:\s*error=/.test(diagnostic)) {
-      let unprovenToolDenial = /error=Tool call blocked by PreToolUse hook: \[agent-pool run guard\]/;
-      if (unprovenToolDenial.test(diagnostic)) return false;
-      // The output a failed command quotes can span lines; it says nothing about the turn itself.
-      toolOutput = /error=(?:write_stdin|exec_command) failed:/.test(diagnostic);
-      guardDiagnostic = /error=(?:Tool call|Command) blocked by PreToolUse hook(?::|$)/.test(diagnostic);
-      if (guardDiagnostic) warnings.add(GUARD_NOTICE);
-      return guardDiagnostic || toolOutput || /error=apply_patch verification failed:/.test(diagnostic);
-    }
-    if (/^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+/.test(diagnostic)) return false;
-    if (toolOutput) return true;
-    diagnostic = diagnostic.replace(/^(?:Error:|error=)\s*/, '');
-    if (/^Tool call blocked by PreToolUse hook: \[agent-pool run guard\]/.test(diagnostic)) return false;
-    if (/^(?:Tool call|Command) blocked by PreToolUse hook(?::|$)/.test(diagnostic)) {
-      guardDiagnostic = true;
-      warnings.add(GUARD_NOTICE);
-      return true;
-    }
-    if (guardDiagnostic && /^(?:Only read-only shell commands run here\.|Put the plan in your answer \(the execute stage runs it\) or create child cards with the workflow_board decompose action\.)$/.test(diagnostic)) return true;
-    guardDiagnostic = false;
-    return /^apply_patch verification failed:/.test(diagnostic);
-  });
-}
-
-/**
- * Remove the routine stdin notice while retaining other diagnostics.
- * @param {string} stderrData
- * @returns {string[]}
- */
-export function filteredStderrErrors(stderrData) {
-  if (!stderrData) return [];
-  let filtered = stderrData
-    .split('\n')
-    .filter(line => line.trim() !== 'Reading additional input from stdin...')
-    .map(line => CATALOG_UNAUTHORIZED.test(line.trim()) ? CATALOG_NOTICE : line)
-    .join('\n')
-    .trim();
-  return filtered ? [filtered] : [];
+    .map(e => {
+      let message = e.message ?? e.error?.message ?? e.error;
+      return typeof message === 'string' && message ? message : 'Codex reported a failed turn.';
+    });
 }

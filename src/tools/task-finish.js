@@ -8,7 +8,28 @@ import { killChildrenForTask, killGroup } from '../runner/process-manager.js';
 import { removeTaskResult } from '../runner/result-store.js';
 import { getBoardStore } from './board-store.js';
 import { taskStore, notifyTask, getTaskMeta } from './task-store.js';
-import { ledgerRelease } from './task-ledger.js';
+import { noteSlotRelease, persistEntry } from './task-ledger.js';
+
+// Persisted before anyone is notified, so a stopped task is not taken for a lost one after a restart.
+function recordStopped(taskId, entry, tool) {
+  let answers = entry.liveEvents.filter(event =>
+    event.type === 'message' && event.role === 'assistant' && !event.parent_tool_use_id);
+  entry.result = {
+    sessionId: entry.sessionId,
+    response: answers.map(event => event.content ?? event.text ?? '').join('\n'),
+    stats: entry.result?.stats ?? null,
+    errors: [],
+    exitCode: null,
+    // Nothing is known about the end of the processes yet: task-stop.js adds the proof.
+    stop: {
+      ended: false,
+      reason: 'not_confirmed',
+      processes: [],
+    },
+  };
+  persistEntry(taskId, { ...entry, error: `The task was stopped on request (${tool}).` });
+  noteSlotRelease(taskId, entry);
+}
 
 /**
  * Cancel a running task — kill its process and mark as cancelled.
@@ -50,7 +71,7 @@ export function cancelTask(taskId) {
   entry.status = 'cancelled';
   entry.completedAt = Date.now();
   entry.pid = null;
-  ledgerRelease(entry);
+  recordStopped(taskId, entry, 'cancel_task');
 
   getBoardStore(entry.cwd).updateNodeStatus(taskId, { status: 'cancelled', completedAt: new Date().toISOString() });
 
@@ -133,6 +154,7 @@ export function finishTask(taskId, options = {}) {
       entry.pid = null;
       entry.status = 'cancelled';
       entry.completedAt = Date.now();
+      recordStopped(currentTaskId, entry, 'finish_task');
       getBoardStore(entry.cwd).updateNodeStatus(currentTaskId, { status: 'cancelled', completedAt: new Date().toISOString() });
       notifyTask(currentTaskId, 'cancelled', { meta: getTaskMeta(currentTaskId) });
       summary.push(`- \`${currentTaskId.substring(0, 8)}\`: running -> cancelled, process attempts=${attempted}, killed=${killed}`);

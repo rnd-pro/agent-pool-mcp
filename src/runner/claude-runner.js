@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { trackChild, untrackChild } from './process-manager.js';
+import { ownError, reportedLimit, trackChild, untrackChild } from './process-manager.js';
 import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
-import { startFreshSessionOnMissing } from './missing-session.js';
+import { reportResumeFailure } from './missing-session.js';
+import { onRunClosed } from './run-close.js';
+import { errorEvents, hasUnreadableLine, parseEventLine } from './session-stream.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { createProcessWatchdog, describeRunLimit, runLimitRecord } from './timeout-manager.js';
 import {
@@ -29,7 +30,11 @@ import { clearWakes } from './run-wakes.js';
 import {
   createClaudeStreamNormalizer,
   extractSessionId,
+  reportedSessionId,
   extractStreamErrors,
+  finalError,
+  hasAnswerBeforeError,
+  hasFinalResult,
   extractToolCalls,
   extractToolResults,
   isMissingTranscript,
@@ -58,12 +63,9 @@ function normalizeAllowedTools(value) {
 }
 
 /**
- * Runs one Claude Code turn as a child process. A resumed session with no transcript restarts once in a fresh
- * session under a new id, sending `fallbackPrompt` when the caller gives one.
- *
+ * Runs one claude turn and reports failed resumes to the caller.
  * @param {object} options
- * @param {string} options.prompt the task text sent to the fresh session when no fallbackPrompt is given
- * @param {string|null} [options.fallbackPrompt] the brief a fresh session receives after a missing transcript
+ * @param {string} options.prompt
  * @param {string} options.cwd
  * @param {string|null} [options.model]
  * @param {string|null} [options.reasoningEffort]
@@ -84,12 +86,10 @@ function normalizeAllowedTools(value) {
  * @param {number|null} [options.hardTimeoutSeconds]
  * @param {object|null} [options.route]
  * @param {object} [options.runGuard]
- * @param {boolean} [options.resumeFallbackAttempted] true when this run is already the fresh retry
  * @returns {Promise<object>} the run result, including the session id the run ended with
  */
 export function runClaudeStreaming({
   prompt,
-  fallbackPrompt = null,
   cwd,
   model,
   reasoningEffort,
@@ -112,7 +112,6 @@ export function runClaudeStreaming({
   runGuard = claudeRunGuard({
     stage,
   }),
-  resumeFallbackAttempted = false,
 }) {
   return new Promise((resolve) => {
     // Team rules and the caller's system prompt go to Claude's system channel, not into the task text, so they
@@ -296,7 +295,7 @@ export function runClaudeStreaming({
       let errMsg = `Failed to start claude process: ${err.message}`;
       if (taskId) pushTaskStderr(taskId, errMsg);
 
-      resolve({
+      resolve(reportResumeFailure({
         sessionId: null,
         response: '',
         stats: null,
@@ -306,26 +305,18 @@ export function runClaudeStreaming({
         exitCode: -1,
         totalEvents: 0,
         softTimeout: false,
-      });
+      }, 'claude', sessionId));
     });
 
     let receiveLine = line => {
       if (!line.trim()) return;
-      let parsed;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        parsed = null;
-      }
-      if (typeof parsed?.type !== 'string') {
-        parsed = { type: 'error', message: 'Claude CLI emitted invalid JSONL.' };
-      }
+      let parsed = parseEventLine(line, 'Claude CLI', event => typeof event.type === 'string');
       events.push(parsed);
       if (taskId && parsed.type === 'system' && parsed.subtype === 'init' && parsed.session_id) {
         setTaskSessionId(taskId, parsed.session_id);
       }
       watch.observe(parsed);
-      if (taskId && !violation) {
+      if (taskId && !violation && !parsed.unknown) {
         for (let normalized of normalizer.normalize(parsed)) pushTaskEvent(taskId, normalized);
       }
     };
@@ -359,7 +350,7 @@ export function runClaudeStreaming({
     child.once('exit', () => {
       exitedAt = Date.now();
     });
-    child.on('close', (code) => {
+    onRunClosed(child, { provider: 'claude', taskId, sessionId, resolve }, (code, signal) => {
       if (watchdog) watchdog.stop();
       untrackChild(child.pid);
       if (hubTmpDir) {
@@ -372,58 +363,26 @@ export function runClaudeStreaming({
 
       receiveLine(buffer);
 
+      let response = extractClaudeResponseText(answerEvents());
       let result = {
         sessionId: extractSessionId(events) ?? presetSessionId,
-        response: extractClaudeResponseText(answerEvents()),
+        response,
         stats: runStats(events, Boolean(sessionId), runGuard, previousSession, started),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
-        errors: extractStreamErrors(events, stderrData),
+        errors: extractStreamErrors(errorEvents(events, code === 0 && Boolean(response)), stderrData),
         exitCode: code,
+        providerLimit: reportedLimit(finalError(events), code ? ownError(stderrData) : ''),
         totalEvents: events.length,
+        ...(hasUnreadableLine(events) || hasAnswerBeforeError(events) ? { mayHaveActed: true } : {}),
         ...(violation ? { routeViolation: violation } : {}),
         ...(suspended ? { suspended } : {}),
-        ...runLimitRecord(watchdog),
+        ...runLimitRecord(watchdog, signal, hasFinalResult(events)),
         ...(exitedAt === null ? {} : { exitedAt }),
       };
 
-      if (!resolved && startFreshSessionOnMissing({
-        taskId,
-        sessionId,
-        resumeFallbackAttempted,
-        result,
-        missing: isMissingTranscript(events, result, sessionId, stderrData),
-        notice: `[RECOVER] Claude session ${sessionId} has no transcript; starting a fresh Claude session.`,
-      })) {
-        resolved = true;
-        runClaudeStreaming({
-          prompt: fallbackPrompt ?? prompt,
-          fallbackPrompt,
-          cwd,
-          model,
-          reasoningEffort,
-          approvalMode,
-          timeout,
-          taskId,
-          includeDirs,
-          readDirs,
-          allowedTools,
-          chat_id,
-          taskSecret,
-          systemPrompt,
-          teamInstructions: teamInstructionsText,
-          runContext,
-          newSessionId: randomUUID(),
-          stage,
-          hardTimeoutSeconds,
-          route,
-          runGuard,
-          resumeFallbackAttempted: true,
-        }).then(resolve);
-        return;
-      }
+      reportResumeFailure(result, 'claude', sessionId, isMissingTranscript(events, result, sessionId, stderrData), reportedSessionId(events));
 
-      // Cleared only when the run ends: the fresh-session retry above takes over the wakes still pending.
       clearWakes(controlFile);
       writeSessionTotals(result.sessionId, result.stats?.sessionTotals);
 

@@ -69,6 +69,10 @@ const ROUTING_PROPERTIES = {
     type: 'object',
     description: 'Route resolved by the Agent Portal from its layered resource policy (provider, model, tier, stage, ceiling, limits, sources). Agent Pool checks it against the same policy (enabled provider, exact allowed model and tier, tool ceiling, limits, login and quota) and never re-resolves it; a route that does not pass is refused.',
   },
+  recovery_attempt: {
+    type: 'boolean',
+    description: 'Allow at most one started provider attempt for a workflow recovery turn.',
+  },
   read_only: {
     type: 'boolean',
     description: 'Run read-only whatever the stage (an independent audit): edit and MCP write tools are refused, the shell stays. The policy\'s readOnlyStages make stages read-only by default.',
@@ -193,7 +197,6 @@ export function getToolDefinitions(ctx = {}) {
         },
         timeout: { type: 'number', description: 'Timeout in seconds. Default: 600 (10 minutes).' },
         session_id: { type: 'string', description: 'Resume an existing provider session/thread by ID. Supported by Antigravity, Codex, OpenCode, and Claude Code where available. Use list_sessions for Antigravity sessions.' },
-        fallback_prompt: { type: 'string', description: 'Full brief sent instead of prompt when the run starts a fresh session: a resumed session with no transcript, or a switch to another provider. Defaults to prompt.' },
         skill: { type: 'string', description: 'Activate a global or active workspace skill by name before executing the task. Use list_skills to see available skills.' },
         runner: { type: 'string', description: 'Runner ID from agent-pool.config.json. Default: "local". Use SSH runners for remote execution.' },
         policy: { type: 'string', description: 'Policy file for tool restrictions. Use built-in template name (e.g. "read-only", "safe-edit") or absolute path to .yaml policy file.' },

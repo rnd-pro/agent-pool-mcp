@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { getSlotLedger } from '../src/runner/slot-ledger.js';
 import {
   completeTask,
   createTask,
@@ -11,6 +12,7 @@ import {
   finishTask,
   formatTaskResult,
   getActiveTasks,
+  getTask,
   listAllTasks,
   listTaskState,
   pushTaskEvent,
@@ -76,6 +78,7 @@ describe('task results', () => {
     assert.equal(billingOf({ rateLimitType: 'overage' }), 'unknown');
     assert.equal(billingOf({ rateLimitType: 'seven_day_overage_included' }), 'unknown', 'its meaning is not documented');
     assert.equal(billingOf({ rateLimitType: 'five_hour' }), 'subscription');
+    assert.equal(billingOf({ rateLimitType: 'seven_day_fable' }), 'subscription');
     assert.equal(billingOf({ rateLimitType: 'seven_day' }), 'subscription');
     assert.equal(billingOf({ rateLimitType: 'seven_day', isUsingOverage: true }), 'unknown');
   });
@@ -279,6 +282,76 @@ describe('task results', () => {
     let finished = listTaskState().tasks.find((item) => item.id === 'soft-pid-task');
     assert.equal(finished.softTimeout, false);
     assert.equal(finished.pid, null);
+  });
+
+  it('cancels a soft-timed-out task that is finished on request, whatever its run reports late', () => {
+    createTask('soft-finished-task', 'slow prompt', null, 'plan', TEST_CWD);
+    setTaskPid('soft-finished-task', 2147483646);
+    completeTask('soft-finished-task', {
+      exitCode: null,
+      softTimeout: true,
+    });
+    finishTask('soft-finished-task');
+    updateTaskResult('soft-finished-task', {
+      exitCode: null,
+      signal: 'SIGTERM',
+      errors: [],
+    });
+    assert.equal(getTask('soft-finished-task').status, 'cancelled');
+  });
+
+  it('reads a stored record of a version without outcome fields', () => {
+    let results = path.join(getSlotLedger().dir, 'results');
+    fs.mkdirSync(results, { recursive: true });
+    for (let [status, isError] of [['done', undefined], ['error', true]]) {
+      let taskId = `stored-${status}`;
+      fs.writeFileSync(path.join(results, `${taskId}.json`), JSON.stringify({
+        taskId,
+        status,
+        result: {
+          sessionId: 'old-session',
+          response: 'Old answer',
+          stats: null,
+          toolCalls: [],
+          toolResults: [],
+          errors: [],
+          exitCode: status === 'done' ? 0 : 1,
+          totalEvents: 3,
+        },
+        error: status === 'done' ? null : 'old failure',
+        completedAt: 1,
+      }));
+      let { structuredContent } = formatTaskResult(taskId, { structured: true });
+      assert.equal(structuredContent.status, status);
+      assert.equal(structuredContent.result.response, 'Old answer');
+      assert.equal('outcome' in structuredContent.result, false);
+      let text = formatTaskResult(taskId);
+      assert.equal(text.isError, isError);
+      assert.match(text.content[0].text, status === 'done' ? /Old answer/ : /old failure/);
+    }
+  });
+
+  it('keeps a soft timeout live and exposes only the first settlement after reconnect', t => {
+    let id = 'diagnose-after-timeout';
+    let task = () => listAllTasks().find(item => item.id === id);
+    t.after(() => removeTask(id));
+    createTask(id, 'inspect', null, 'plan', TEST_CWD);
+    let response = 'RECOVERY_DECISION: {"runId":"earlier"}';
+    completeTask(id, { softTimeout: true, response });
+    assert.equal(task().status, 'running');
+    assert.equal(task().recoveryFinal, undefined);
+    let resumeFailure = { sessionId: 'lost-session', provider: 'kimi', evidence: 'uncertain' };
+    updateTaskResult(id, { exitCode: 1, resumeFailure, errors: ['unavailable'] });
+    completeTask(id, { response, exitCode: 0 });
+    assert.equal(task().status, 'error');
+    assert.deepEqual(task().resumeFailure, resumeFailure);
+    assert.equal(task().recoveryFinal, undefined);
+    let other = id + '-decision';
+    t.after(() => removeTask(other));
+    createTask(other, 'inspect', null, 'plan', TEST_CWD);
+    completeTask(other, { response, exitCode: 0 });
+    failTask(other, 'stale');
+    assert.equal(listAllTasks().find(item => item.id === other).recoveryFinal, response);
   });
 
   it('persists the late result of a soft-timed-out task', () => {

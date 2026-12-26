@@ -502,6 +502,21 @@ describe('launch preflight, login and quota, and observed models', () => {
     });
   });
 
+  it('does not spend a second provider start on a one-shot recovery after a real quota report', async () => {
+    fs.rmSync(AVAILABILITY, { force: true });
+    let resetsAt = Math.floor(Date.now() / 1000) + 3600;
+    script([init(), rateLimit({ status: 'rejected', rateLimitType: 'seven_day_haiku', resetsAt }),
+      { ...result([]), is_error: true, result: '429 rate_limit_error' }]);
+    let before = launches().length;
+    let id = await settle(await callTool('delegate_task', {
+      cwd: PROJECT, prompt: 'p', context_mode: 'off', resource_group: 'two-claude', recovery_attempt: true,
+    }));
+    assert.equal(launches().length - before, 1);
+    assert.equal(results.getTask(id).status, 'error');
+    assert.equal(results.getTask(id).result.providerLimit.until, resetsAt * 1000);
+    fs.rmSync(AVAILABILITY, { force: true });
+  });
+
   it('holds back only the model whose own window is used up', async () => {
     fs.rmSync(AVAILABILITY, { force: true });
     let resetsAt = Math.floor(Date.now() / 1000) + 3600;
@@ -551,6 +566,25 @@ describe('launch preflight, login and quota, and observed models', () => {
     let premium = await delegate('lead-designer');
     assert.equal(premium.structuredContent.routing.reason, 'tier_guard');
     assert.equal(launches().length, count);
+  });
+
+  it('pins a recovery to the second live profile and refuses a removed binding before launch', async () => {
+    fs.rmSync(AVAILABILITY, { force: true });
+    script([init('none', SONNET), result([SONNET])]);
+    let before = launches().length;
+    let resume = model => callTool('delegate_task', {
+      cwd: PROJECT, prompt: 'continue', context_mode: 'off', stage: 'execute', resource_group: 'two-claude',
+      session_id: 'stub-session', recovery_attempt: true,
+      resource_group_routes: [{ provider: 'claude', model, route: portalRoute({ model, tier: 'planning' }) }],
+    });
+    let response = await resume(SONNET);
+    assert.equal(response.structuredContent.routing.model, SONNET);
+    await settle(response);
+    let refused = await resume('removed-model');
+    assert.equal(refused.isError, true);
+    assert.match(refused.content[0].text, /no matching/);
+    assert.equal(launches().length - before, 1);
+    assert.ok(launches().at(-1).argv.includes('stub-session'));
   });
 
   it('keeps a group choice bound to the selected model and stage during admission', async () => {
@@ -621,7 +655,8 @@ describe('launch preflight, login and quota, and observed models', () => {
     assert.ok(Date.now() - started < 2500, 'the run was stopped at its init report, not finished');
     assert.equal(launches().length - before, 1, 'the fallback attempt was refused before it started');
     let events = JSON.stringify(task.liveEvents ?? []);
-    assert.match(events, /route_refused/);
+    assert.match(events, /route_violation/);
+    assert.doesNotMatch(events, /provider_fallback/);
     assert.match(events, /auth_mode/);
     let next = admission.evaluateHostAdmission({ provider: 'claude' });
     assert.equal(next.reason, 'auth_mode');

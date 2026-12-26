@@ -5,9 +5,9 @@
  * @module agent-pool/tools/results
  */
 
+import { isFailedRunResult, resultFailureReason } from '../runner/run-result.js';
 import { getBoardStore } from './board-store.js';
-import { persistTaskResult, recordSlotRelease } from '../runner/result-store.js';
-import { ledgerRedeem, ledgerRelease } from './task-ledger.js';
+import { ledgerRedeem, noteSlotRelease, persistEntry } from './task-ledger.js';
 import { taskStore, notifyTask, getTaskMeta, preview } from './task-store.js';
 
 export { setNotifyCallback, countStartedTasks } from './task-store.js';
@@ -156,6 +156,15 @@ export function setTaskWaiting(taskId, refusal) {
   } : null;
 }
 
+// A damaged board must not keep a task from starting, ending or being reported.
+function updateBoard(taskId, entry, updates) {
+  try {
+    getBoardStore(entry.cwd).updateNodeStatus(taskId, updates);
+  } catch (error) {
+    console.error(`[agent-pool] Could not update the board for ${taskId}: ${error.message}`);
+  }
+}
+
 /**
  * Associate a PID with a task (called after spawn).
  *
@@ -167,7 +176,7 @@ export function setTaskPid(taskId, pid) {
   if (entry) {
     entry.pid = pid;
     ledgerRedeem(entry, taskId, pid);
-    getBoardStore(entry.cwd).updateNodeStatus(taskId, { status: 'running', startedAt: new Date().toISOString() });
+    updateBoard(taskId, entry, { status: 'running', startedAt: new Date().toISOString() });
     notifyTask(taskId, 'pid', { pid, meta: getTaskMeta(taskId) });
   }
 }
@@ -219,6 +228,7 @@ const PLAN_WINDOWS = Object.freeze([
   'seven_day',
   'seven_day_opus',
   'seven_day_sonnet',
+  'seven_day_fable',
 ]);
 
 // Use the attempt that produced the result, including a provider fallback or late settlement.
@@ -242,28 +252,33 @@ function recordResult(entry, result) {
  * @param {object} result
  */
 export function completeTask(taskId, result) {
-  const entry = taskStore.get(taskId);
-  if (entry) {
-    entry.status = 'done';
+  let entry = taskStore.get(taskId);
+  if (!entry || entry.status !== 'running') return;
+  if (result?.softTimeout) {
     recordResult(entry, result);
-    entry.completedAt = Date.now();
-    entry.pid = result?.softTimeout ? entry.pid : null;
-    noteSlotRelease(taskId, entry);
-    if (result?.sessionId) entry.sessionId = result.sessionId;
-    if (entry.consultations && result?.stats) result.stats.consultations = entry.consultations;
-
-    const cost = result?.stats?.cost;
-    const tokens = result?.stats?.tokens?.total || result?.stats?.total_tokens;
-    getBoardStore(entry.cwd).updateNodeStatus(taskId, { status: 'done', completedAt: new Date().toISOString(), cost, tokens });
-    persistEntry(taskId, entry);
-
-    notifyTask(taskId, 'done', { ...result, meta: getTaskMeta(taskId) });
+    pushTaskEvent(taskId, { type: 'runner_warning', content: 'Still waiting for the CLI to finish.' });
+    return;
   }
+  if (isFailedRunResult(result)) return failTask(taskId, resultFailureReason(result), result);
+  entry.status = 'done';
+  recordResult(entry, result);
+  entry.completedAt = Date.now();
+  entry.pid = null;
+  noteSlotRelease(taskId, entry);
+  if (result?.sessionId) entry.sessionId = result.sessionId;
+  if (entry.consultations && result?.stats) result.stats.consultations = entry.consultations;
+
+  const cost = result?.stats?.cost;
+  const tokens = result?.stats?.tokens?.total || result?.stats?.total_tokens;
+  updateBoard(taskId, entry, { status: 'done', completedAt: new Date().toISOString(), cost, tokens });
+  persistEntry(taskId, entry);
+
+  notifyTask(taskId, 'done', { ...result, meta: getTaskMeta(taskId) });
 }
 
 /**
- * Update a task that already resolved via soft timeout with final complete data.
- * Only updates if the task is already 'done' with softTimeout flag.
+ * Settle a task that still runs after its soft timeout with the complete result of its run.
+ * Only replaces the provisional result of the same live task: a stopped task keeps its record.
  *
  * @param {string} taskId
  * @param {object} result - Full result from process completion
@@ -275,46 +290,14 @@ export function updateTaskResult(taskId, result) {
     return;
   }
 
-  if (entry && entry.status === 'done' && entry.result?.softTimeout) {
-    recordResult(entry, result);
-    entry.completedAt = Date.now();
-    entry.pid = null;
-    if (result?.sessionId) entry.sessionId = result.sessionId;
-
-    const cost = result?.stats?.cost;
-    const tokens = result?.stats?.tokens?.total || result?.stats?.total_tokens;
-    getBoardStore(entry.cwd).updateNodeStatus(taskId, { status: 'done', completedAt: new Date().toISOString(), cost, tokens });
-    persistEntry(taskId, entry);
-
-    notifyTask(taskId, 'done', { ...result, meta: getTaskMeta(taskId) });
-  }
-}
-
-// The slot release is observed after the task's record is written; its time is added to that record.
-function noteSlotRelease(taskId, entry) {
-  ledgerRelease(entry).then((released) => {
-    if (!released?.releasedAt) return;
-    try {
-      recordSlotRelease(taskId, released.releasedAt);
-    } catch (error) {
-      console.error(`[agent-pool] Could not record the slot release of ${taskId}: ${error.message}`);
-    }
-  });
-}
-
-// The result is on disk before the caller is notified (persist, then notify).
-function persistEntry(taskId, entry) {
+  if (entry.status !== 'running' || !entry.result?.softTimeout) return;
   try {
-    persistTaskResult({
-      taskId,
-      status: entry.status,
-      result: entry.result ?? null,
-      error: entry.error ?? null,
-      completedAt: entry.completedAt,
-    });
+    entry.onLateResult?.(result);
   } catch (error) {
-    console.error(`[agent-pool] Could not persist the result of ${taskId}: ${error.message}`);
+    failTask(taskId, `The late result could not be finished: ${error.message}`, result);
+    return;
   }
+  completeTask(taskId, result);
 }
 
 /**
@@ -325,8 +308,12 @@ function persistEntry(taskId, entry) {
  * @param {object|null} [result] - Structured failed provider result for diagnostics
  */
 export function failTask(taskId, errorMessage, result = null) {
-  const entry = taskStore.get(taskId);
+  let entry = taskStore.get(taskId);
   if (entry) {
+    if (entry.status !== 'running') return;
+    if (result?.outcome?.workflowResult) {
+      result = { ...result, outcome: { ...result.outcome, workflowResult: null } };
+    }
     entry.status = 'error';
     entry.error = errorMessage;
     recordResult(entry, result);
@@ -335,7 +322,7 @@ export function failTask(taskId, errorMessage, result = null) {
     noteSlotRelease(taskId, entry);
     if (result?.sessionId) entry.sessionId = result.sessionId;
 
-    getBoardStore(entry.cwd).updateNodeStatus(taskId, { status: 'error', completedAt: new Date().toISOString() });
+    updateBoard(taskId, entry, { status: 'error', completedAt: new Date().toISOString() });
     persistEntry(taskId, entry);
 
     notifyTask(taskId, 'error', { error: errorMessage, result, meta: getTaskMeta(taskId) });
@@ -378,29 +365,15 @@ export function getActiveTasks() {
   return `\n\n---\n📋 **Active tasks (${active.length})**:\n${active.join('\n')}`;
 }
 
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error.code === 'EPERM';
-  }
-}
-
 /**
- * Purge completed tasks that were never polled. A soft-timed-out task stays while its worker process lives, since its
- * late result may still arrive; once that process is gone the result will not come, so the task is purged.
+ * Purge ended tasks that were never polled. A task that still runs after its soft timeout is never purged: its outcome
+ * arrives when the output streams close, which a descendant can delay beyond the end of the worker process.
  * @param {number} [now]
- * @param {(pid: number) => boolean} [isAlive]
  */
-export function purgeExpiredTasks(now = Date.now(), isAlive = pidAlive) {
+export function purgeExpiredTasks(now = Date.now()) {
   for (const [taskId, entry] of taskStore) {
-    if (entry.result?.softTimeout && entry.pid) {
-      if (isAlive(entry.pid)) continue;
-      taskStore.delete(taskId);
-      continue;
-    }
-    if (entry.status !== 'running' && entry.completedAt && (now - entry.completedAt) > TASK_TTL_MS) {
+    if (entry.status === 'running') continue;
+    if (entry.completedAt && (now - entry.completedAt) > TASK_TTL_MS) {
       taskStore.delete(taskId);
     }
   }

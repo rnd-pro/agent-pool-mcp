@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process';
-import { reportedLimit, trackChild, untrackChild } from './process-manager.js';
+import { ownError, reportedLimit, trackChild, untrackChild } from './process-manager.js';
 import { withTeamInstructions } from './team-instructions.js';
 import {
   setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr,
 } from '../tools/results.js';
-import { readSessionStream, sessionDiagnostics } from './session-stream.js';
-import { runWithSessionRecovery } from './missing-session.js';
+import { errorEvents, hasUnreadableLine, readSessionStream, sessionDiagnostics } from './session-stream.js';
+import { reportResumeFailure, runSessionAttempt } from './missing-session.js';
+import { onRunClosed } from './run-close.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import {
@@ -80,7 +81,7 @@ function normalizeKimiEvent(ev) {
  * @returns {Promise<object>}
  */
 export function runKimiStreaming(options) {
-  return runWithSessionRecovery('Kimi', options, runKimiAttempt);
+  return runSessionAttempt('Kimi', options, runKimiAttempt);
 }
 
 function runKimiAttempt({
@@ -212,7 +213,7 @@ function runKimiAttempt({
     let flush = readSessionStream(child.stdout, stream, parsed => {
       events.push(parsed);
       if (taskId && parsed.session_id) setTaskSessionId(taskId, parsed.session_id);
-      publish(normalizeKimiEvent(parsed));
+      publish(parsed.unknown ? null : normalizeKimiEvent(parsed));
     });
 
     child.stderr.setEncoding('utf8').on('data', text => {
@@ -220,7 +221,7 @@ function runKimiAttempt({
       if (taskId) pushTaskStderr(taskId, text);
     });
 
-    child.on('close', (code) => {
+    onRunClosed(child, { provider: 'kimi', taskId, sessionId, resolve }, (code, signal) => {
       if (watchdog) watchdog.stop();
       untrackChild(child.pid);
       if (kimiHomeDir) {
@@ -240,16 +241,18 @@ function runKimiAttempt({
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
         // An answered turn stands: its stderr can quote the output of a tool.
-        errors: extractErrors(events).concat(code === 0 && response ? [] : diagnostics),
+        errors: extractErrors(errorEvents(events, code === 0 && response !== '')).concat(code === 0 && response ? [] : diagnostics),
         warnings: code === 0 && response ? diagnostics : [],
         exitCode: code,
-        providerLimit: reportedLimit(events),
+        providerLimit: reportedLimit(events, code ? ownError(stderrData) : ''),
         totalEvents: events.length,
-        ...runLimitRecord(watchdog),
+        ...(hasUnreadableLine(events) ? { mayHaveActed: true } : {}),
+        // The CLI prints the resume hint after the answer, at the end of the turn.
+        ...runLimitRecord(watchdog, signal, events.at(-1)?.type === 'session.resume_hint'),
       };
 
       if (resolved) {
-        if (taskId) updateTaskResult(taskId, result);
+        if (taskId) updateTaskResult(taskId, reportResumeFailure(result, 'kimi', sessionId));
         return;
       }
 

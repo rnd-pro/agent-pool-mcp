@@ -6,6 +6,7 @@
  */
 
 import { listChildrenForTask } from '../runner/process-manager.js';
+import { latestStop, recordStopProof } from '../runner/result-store.js';
 import {
   groupAlive,
   processEnd,
@@ -39,23 +40,24 @@ function taskTree(taskId) {
  * The processes that belong to a task tree, read before the stop with their start identity.
  * @param {string} taskId
  * @param {{readIdentity?: typeof readProcessIdentity}} [options]
- * @returns {{found: boolean, running: boolean, targets: Array<{pid: number, identity: object|null, exists: boolean}>}}
+ * @returns {{found: boolean, running: boolean, targets: Array<{pid: number, identity: object|null, exists: boolean}>, byTask?: Map<string, object[]>}}
  */
 export function snapshotStopTargets(taskId, { readIdentity = readProcessIdentity } = {}) {
   let entry = taskStore.get(taskId);
   if (!entry) return { found: false, running: false, targets: [] };
-  let pids = new Set();
+  let byTask = new Map();
   for (let id of taskTree(taskId)) {
-    let task = taskStore.get(id);
-    if (task?.pid) pids.add(task.pid);
-    for (let child of listChildrenForTask(id)) pids.add(child.pid);
+    let pids = new Set(listChildrenForTask(id).map(child => child.pid));
+    let pid = taskStore.get(id)?.pid;
+    if (pid) pids.add(pid);
+    let known = unprovenTargets.get(id) ?? [];
+    let targets = [...pids].filter(pid => !known.some(item => item.pid === pid)).map(pid => {
+      let identity = readIdentity(pid);
+      return { pid, identity, exists: identity !== null || processExists(pid) };
+    });
+    byTask.set(id, [...known, ...targets]);
   }
-  let known = unprovenTargets.get(taskId) ?? [];
-  let targets = [...pids].filter(pid => !known.some(item => item.pid === pid)).map(pid => {
-    let identity = readIdentity(pid);
-    return { pid, identity, exists: identity !== null || processExists(pid) };
-  });
-  return { found: true, running: entry.status === 'running', targets: [...known, ...targets] };
+  return { found: true, running: entry.status === 'running', targets: [...byTask.values()].flat(), byTask };
 }
 
 /**
@@ -101,9 +103,22 @@ export async function proveStop(snapshot, {
  */
 export async function stopTaskWithProof(taskId, stop, options = {}, deps = {}) {
   let snapshot = snapshotStopTargets(taskId, deps);
+  let stoppedIds = taskTree(taskId);
+  let task = taskStore.get(taskId);
+  // Known before the wait: another stop of the tree, at the same time or later, must prove the same processes.
+  for (let [id, targets] of snapshot.byTask ?? []) if (targets.length) unprovenTargets.set(id, targets);
   let result = stop(taskId, options);
   let proof = await proveStop(snapshot, deps);
-  if (proof.ended) unprovenTargets.delete(taskId);
-  else unprovenTargets.set(taskId, snapshot.targets);
+  if (proof.ended) for (let id of stoppedIds) unprovenTargets.delete(id);
+  try {
+    for (let id of stoppedIds) {
+      recordStopProof(id, proof);
+      let entry = taskStore.get(id);
+      if (entry?.status === 'cancelled' && entry.result) entry.result.stop = latestStop(entry.result.stop, proof);
+    }
+  } catch (error) {
+    console.error(`[agent-pool] Could not record the stop proof of ${taskId}: ${error.message}`);
+  }
+  if (task?.status === 'cancelled') proof = latestStop(task.result?.stop, proof);
   return { ...result, structuredContent: { stop: proof } };
 }

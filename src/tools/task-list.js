@@ -75,7 +75,15 @@ function buildTaskList() {
       promptBytes: entry.promptBytes,
       modelSha256: entry.modelSha256,
       resourceConfigSha256: entry.resourceConfigSha256,
-      sessionId: entry.sessionId,
+      sessionId: entry.sessionId ?? entry.result?.sessionId,
+      ...(entry.result?.resumeFailure ? { resumeFailure: entry.result.resumeFailure } : {}),
+      ...(entry.result?.sessionChange ? { sessionChange: entry.result.sessionChange } : {}),
+      ...(entry.result?.providerLimit ? { providerLimit: entry.result.providerLimit } : {}),
+      // A reconnect may miss the terminal notification. Never use event text as a decision.
+      ...(entry.status === 'done' && !entry.result?.softTimeout && !entry.result?.suspended
+        && typeof entry.result?.response === 'string' && entry.result.response.length <= 18000
+        && entry.result.response.trim().startsWith('RECOVERY_DECISION: ')
+        ? { recoveryFinal: entry.result.response.trim() } : {}),
       resourceGroup: entry.resourceGroup,
       waitingFor: entry.waitingFor ?? null,
       error: entry.error,

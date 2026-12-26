@@ -14,7 +14,7 @@ import os from 'node:os';
 import { hostSignalReader, parseDarwinVmStatAvailableBytes } from '../operations/host-signals.js';
 import { memoryConstraint } from '../operations/lease-scheduler.js';
 import { agentAdmissionMode, readHostResourcesPolicy } from '../operations/profiles.js';
-import { ERROR_TEXT, OVERLOADED, recordProviderObservation } from './provider-availability.js';
+import { ERROR_TEXT, LONGEST_WAIT_MS, OVERLOADED, recordProviderObservation } from './provider-availability.js';
 
 export { parseDarwinVmStatAvailableBytes };
 
@@ -88,6 +88,14 @@ function scheduleKillEscalation(pid, group = true) {
     }
   }, DEFAULT_KILL_GRACE_MS);
   timer.unref?.();
+}
+
+/**
+ * @param {import('node:child_process').ChildProcess} child
+ * @returns {boolean} whether the process is gone, by an exit code or by a signal
+ */
+export function hasEnded(child) {
+  return child.exitCode !== null || Boolean(child.signalCode);
 }
 
 /**
@@ -452,15 +460,27 @@ process.on('SIGINT', () => {
 // a successful answer never opens one.
 
 const HTTP_THROTTLE = /(?:^|\bhttp(?:\/[\d.]+)?\s+|\b(?:status(?:[ _-]?code)?|code|error)["']?\s*[:=]?\s*["']?)429(?=$|[ \t,}]|["']|:(?!\d))/im;
-const QUOTA_ERROR = /\b(?:too many requests|resource[ _]exhausted|quota[ _](?:exceeded|exhausted|reached)|rate[ _-]?limit(?:ed|[ _-](?:error|exceeded|reached|hit)))\b/i;
+const QUOTA_ERROR = /\b(?:too many requests|resource[ _]exhausted|quota[ _](?:exceeded|exhausted|reached)|exceeded your current quota|rate[ _-]?limit(?:ed|[ _-](?:error|exceeded|reached|hit)))\b/i;
 const RATE_LIMIT_STATUS = /^(?:error:\s*)?rate[ _-]?limit[.!]?\s*$/im;
 const HTTP_OVERLOAD = new RegExp(HTTP_THROTTLE.source.replace('429', '529'), 'im');
-const OVERLOAD_ERROR = /\boverloaded_error\b/i;
+const OVERLOAD_ERROR = /\boverloaded_error\b|\b529 overloaded\b/i;
+const OUT_OF_CREDITS = /\bout of (?:usage )?credits\b|\bcredit balance is too low\b|\binsufficient[ _](?:quota|credits|balance)\b|\bexceeded your current quota\b/i;
+// A limit with one of these ends by itself, also when its text speaks of the plan and the billing.
+const ENDS_BY_ITSELF = /\bresource[ _]exhausted\b|\bresets?(?:_at)?\b|retry[ _-]?(?:delay(?:ms)?|after)[:"'\s\\]*(?:\d|[a-z]{3}, \d)|\b(?:re)?try(?: again)?\s+(?:in|at|on)\s+(?:an?\b|\d|\w+ \d)/i;
+const LOG_PREFIX = /^(?:\d{4}-\d\d-\d\dT\S+\s+)?(?:ERROR\s+[\w:.]+:\s+|\[error\]\s*)?/i;
+const OWN_PREFIX = /^(?:(?:(?:api|llm|provider|http) ?)?error(?: code)?(?::\s*|\s+(?=\d{3}\b))|llm request failed:\s*)+/i;
+const OWN_ERROR = /^(?:\{|http\b|status\b|429\b|529\b|you(?:['’]ve (?:hit|reached)| have (?:hit|reached|exceeded|no|run out)|['’]re out| are out| exceeded)\b|your (?:workspace|organization|account|plan|credit|quota|usage)\b|credit balance\b|(?:claude (?:ai )?)?usage limit|rate[ _-]limit|(?:\d+-hour|daily|weekly|monthly|session) limit reached|out of (?:usage credits|credits|extra usage)\b|quota\b|resource[ _]exhausted|too many requests|insufficient|overloaded)/i;
+const QUOTED_FAILURE = /\bcommand failed\b|\bassert\w*|\bexpected (?:\d|status|to\b)|\b(?:npm|pnpm|yarn|npx) (?:run )?test|\btests? (?:log|output|run|suite|case|failed)\b/i;
+const NOTICE = /^(?:npm (?:notice|warn)\b|\(node:\d+\)|\(Use `node --trace|(?:an? )?(?:new )?(?:update|version)\b.*\bavailable\b|(?:checking for|downloading|installing) ?(?:updates?)?\s*(?:\.{3}|…))/i;
 const DEFAULT_RATE_LIMIT_MS = 60_000;
 const MAX_TEXT_WAIT_MS = 15 * 60_000;
-const USAGE_LIMIT = /\busage limit\b|\bhit your (?:[\w-]+ ){0,3}limit\b/i;
-const RELATIVE_RESET = /(?:resets?|try again)\s+in\s+(?:(\d+)\s*d[a-z]*)?[\s,]*(?:(\d+)\s*h[a-z]*)?[\s,]*(?:(\d+)\s*m(?!s)[a-z]*)?[\s,]*(?:(\d+)(?:\.\d+)?\s*s[a-z]*)?/i;
+const USAGE_LIMIT = /\busage limit\b|\bhit your (?:[\w'’-]+ ){0,3}limit\b|\breached your (?:(?:\d+-hour|daily|weekly|monthly|session) )?limit\b|\b(?:\d+-hour|daily|weekly|monthly|session) limit reached\b|\bout of extra usage\b/i;
+const MODEL_LIMIT = /\b(?:hit|reached) your (?:(?:[\w'’-]+ ){0,2}(opus|sonnet|haiku|fable) (?:[\d.]+ )?(?:[\w-]+ )?limit\b|(?:[\w-]+ ){0,2}limit for (?:claude )?(opus|sonnet|haiku|fable)\b)/i;
+const RELATIVE_RESET = /(?:resets?|(?:re)?try(?: again)?)\s+in\s+(?:(\d+)\s*d[a-z]*)?[\s,]*(?:(\d+)\s*h[a-z]*)?[\s,]*(?:(\d+)\s*m(?!s)[a-z]*)?[\s,]*(?:(\d+(?:\.\d+)?)\s*s[a-z]*)?/i;
 const CLOCK_RESET = /try again at (?:([a-z]{3,9} \d{1,2})(?:st|nd|rd|th)?,? (\d{4}),? )?((\d{1,2}):(\d{2})\s*([AP])M)/i;
+// Only a bare time, alone or with its zone: a day or an abbreviation behind it names another moment.
+const DAY_RESET = /\bresets?(?: at)? (\d{1,2})(?::(\d{2}))?\s*([ap])m(?=\s*(?:\(([^)]*)\)|[.;·∙•|"\n]|$))/i;
+const ZONE = /^(?:UTC|[A-Z][A-Za-z]+(?:\/[\w+-]+)+)$/;
 const DAY_MINUTES = 24 * 60;
 const RECENT_MINUTES = 60;
 // A clock time names a whole minute: wait until it is over, and a little longer.
@@ -468,10 +488,33 @@ const CLOCK_MARGIN_MS = 65_000;
 
 /**
  * @param {string} text
+ * @returns {boolean} whether only a person can end the refusal
+ */
+export function isOutOfCredits(text) {
+  return OUT_OF_CREDITS.test(text) && !ENDS_BY_ITSELF.test(text);
+}
+
+function isOverloadDiagnostic(text) {
+  return HTTP_OVERLOAD.test(text) || OVERLOAD_ERROR.test(text);
+}
+
+/**
+ * @param {string} text
  * @returns {boolean}
  */
 export function isRateLimitDiagnostic(text) {
-  return HTTP_THROTTLE.test(text) || USAGE_LIMIT.test(text) || QUOTA_ERROR.test(text) || RATE_LIMIT_STATUS.test(text);
+  return HTTP_THROTTLE.test(text) || USAGE_LIMIT.test(text) || MODEL_LIMIT.test(text) || QUOTA_ERROR.test(text) || RATE_LIMIT_STATUS.test(text);
+}
+
+/**
+ * The text from the first limit or overload it names, or null.
+ * @param {string} text
+ * @returns {string|null}
+ */
+export function limitExcerpt(text) {
+  let found = [OUT_OF_CREDITS, HTTP_OVERLOAD, OVERLOAD_ERROR, HTTP_THROTTLE, USAGE_LIMIT, MODEL_LIMIT, QUOTA_ERROR, RATE_LIMIT_STATUS]
+    .map(pattern => text.search(pattern)).filter(index => index >= 0);
+  return found.length ? text.slice(Math.min(...found)) : null;
 }
 
 // Counted in local wall-clock minutes, so midnight and a clock change need no case of their own.
@@ -486,16 +529,45 @@ function clockWaitMs([, day, year, clock, hour, minute, half], now) {
   return wait > 0 ? wait : DEFAULT_RATE_LIMIT_MS;
 }
 
+function minutesOfDay(at, timeZone) {
+  let parts = new Intl.DateTimeFormat('en-US', { timeZone, hour: 'numeric', minute: 'numeric', hourCycle: 'h23' }).formatToParts(at);
+  let read = type => Number(parts.find(part => part.type === type).value);
+  return read('hour') * 60 + read('minute');
+}
+
+/**
+ * The wait until the next time of day a text such as "resets 3:30pm (Europe/Berlin)" names. Null when that is not
+ * certain: no such time or zone, a clock change on the way, or a time that has just passed, so the text is old.
+ *
+ * @param {string} text
+ * @param {number} now
+ * @returns {number|null}
+ */
+function dayResetWaitMs(text, now) {
+  let [, hour, minute = '0', half, zone] = text.match(DAY_RESET) ?? [];
+  if (!hour || Number(hour) < 1 || Number(hour) > 12 || Number(minute) > 59 || (zone !== undefined && !ZONE.test(zone))) return null;
+  let named = (Number(hour) % 12 + (half.toLowerCase() === 'p' ? 12 : 0)) * 60 + Number(minute);
+  try {
+    let ahead = (named - minutesOfDay(now, zone) + DAY_MINUTES) % DAY_MINUTES;
+    let at = now - now % 60_000 + ahead * 60_000;
+    if (ahead >= DAY_MINUTES - RECENT_MINUTES || minutesOfDay(at, zone) !== named) return null;
+    return at + CLOCK_MARGIN_MS - now;
+  } catch (error) {
+    if (error instanceof RangeError) return null;
+    throw error;
+  }
+}
+
 /**
  * @param {string} text
  * @param {number} [now]
  * @returns {number|null}
  */
 export function parseRetryDelayMs(text, now = Date.now()) {
-  let ms = text.match(/retryDelayMs[:"'\s]*(\d+)/i);
+  let ms = text.match(/retryDelayMs[:"'\s\\]*(\d+)/i);
   if (ms) return Number(ms[1]);
-  let seconds = text.match(/retryDelay[:"'\s]*(\d+)s/i) || text.match(/Retry-After[:"'\s]*(\d+)/i);
-  if (seconds) return Number(seconds[1]) * 1000;
+  let seconds = text.match(/retryDelay[:"'\s\\]*(\d+(?:\.\d+)?)s/i) || text.match(/Retry-After[:"'\s\\]*(\d+)/i);
+  if (seconds) return Math.ceil(Number(seconds[1]) * 1000);
   let date = text.match(/Retry-After[:"'\s]*([a-z]{3}, \d\d [a-z]{3} \d{4} \d\d:\d\d:\d\d GMT)/i);
   if (date) {
     let at = Date.parse(date[1]);
@@ -503,13 +575,15 @@ export function parseRetryDelayMs(text, now = Date.now()) {
   }
   let [, days, hours, minutes, secs] = (text.match(RELATIVE_RESET) ?? []).map(part => Number(part) || 0);
   let relative = (((days * 24 + hours) * 60 + minutes) * 60 + secs) * 1000;
-  if (relative > 0) return relative;
+  if (relative > 0) return Math.ceil(relative);
   let clock = text.match(CLOCK_RESET);
   if (clock) {
     let wait = clockWaitMs(clock, now);
     if (wait > 0) return wait;
   }
-  let reset = text.match(/reset(?:s|_at|s_at)?[^0-9]{0,12}(\d{10,13})\b/i);
+  let dayReset = dayResetWaitMs(text, now);
+  if (dayReset !== null) return dayReset;
+  let reset = text.match(/reset(?:s|_at|s_at)?[^0-9]{0,12}(\d{10,13})\b/i) ?? text.match(/\blimit reached\|(\d{10,13})\b/i);
   if (!reset) return null;
   let raw = Number(reset[1]);
   let at = raw < 1e12 ? raw * 1000 : raw;
@@ -517,39 +591,89 @@ export function parseRetryDelayMs(text, now = Date.now()) {
 }
 
 /**
- * The limit named by the provider's error event that ended the run. An error the run went on after, tool
- * output and answers are never read here.
+ * @typedef {object} ProviderLimitReport
+ * @property {number|null} until epoch ms of the reported reset, null when unknown
+ * @property {string} [model] the model family the text names: only its models are limited
+ * @property {'credits'} [kind] the account has no credits left: only a person can end it. Without a kind the limit ends by itself
+ */
+
+/**
+ * @param {string} text an error of the provider itself, never an answer or the output of a tool
+ * @returns {ProviderLimitReport|undefined} nothing for an overload: it is no limit of the account
+ */
+function limitOf(text) {
+  if (isOutOfCredits(text)) return { until: null, kind: 'credits' };
+  if (isOverloadDiagnostic(text) || !(isRateLimitDiagnostic(text) || OUT_OF_CREDITS.test(text))) return undefined;
+  let waitMs = parseRetryDelayMs(text);
+  let model = text.match(MODEL_LIMIT)?.slice(1).find(Boolean)?.toLowerCase();
+  return {
+    until: waitMs > 0 && waitMs < LONGEST_WAIT_MS ? Date.now() + waitMs : null,
+    ...(model ? { model } : {}),
+  };
+}
+
+/**
+ * The CLI's own error at the end of a text that can also hold other output, such as stderr. Only indented lines (a
+ * stack, a detail) and notices of npm or Node may follow it. The limit has to come first in it: a text that names
+ * something else before, or a test, can quote the output of a command.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+export function ownError(text) {
+  let last = String(text ?? '').trimEnd().split(/\r?\n(?=\S)/).findLast(entry => !NOTICE.test(entry)) ?? '';
+  last = last.replace(LOG_PREFIX, '');
+  return OWN_ERROR.test(last.replace(OWN_PREFIX, '')) && !QUOTED_FAILURE.test(last.split('\n')[0]) ? last : '';
+}
+
+/**
+ * @param {string} text
+ * @returns {boolean} whether each line is a notice of the CLI or its tools about themselves
+ */
+export function isNotice(text) {
+  return text.split('\n').every(line => !line.trim() || NOTICE.test(line.trim()));
+}
+
+/**
+ * The limit named by the provider's error event that ended the run, or else by the CLI's own error text. An error the
+ * run went on after, tool output and answers are never read here, and a line that was no event says nothing about it.
  *
  * @param {object[]} events the run's stream events
- * @returns {{until: number|null}|undefined}
+ * @param {string} [ownText] from `ownError`
+ * @returns {ProviderLimitReport|undefined}
  */
-export function reportedLimit(events) {
-  let last = events.findLast(event => event.type !== 'result' && event.role !== 'meta');
-  if (last?.type !== 'error' && last?.type !== 'turn.failed') return undefined;
+export function reportedLimit(events, ownText = '') {
+  let last = events.findLast(event => event.type !== 'result' && event.role !== 'meta'
+    && !event.unreadable && !event.plainText);
+  if (last?.type !== 'error' && last?.type !== 'turn.failed') return limitOf(ownText);
   let { message, error } = last;
   let text = [message, error?.message ?? error, error?.data && JSON.stringify(error.data)]
     .filter(part => typeof part === 'string')
     .join('\n');
-  if (!isRateLimitDiagnostic(text)) return undefined;
-  let waitMs = parseRetryDelayMs(text);
-  return { until: waitMs === null ? null : Date.now() + waitMs };
+  return limitOf(text || ownText);
 }
 
 /**
  * Hold the provider of a failed run back when the run ended on a limit.
  *
- * @param {{exitCode?: number, errors?: string[], stderr?: string, softTimeout?: boolean, providerLimit?: {until: number|null}}} result
+ * @param {{exitCode?: number, errors?: string[], stderr?: string, softTimeout?: boolean, providerLimit?: ProviderLimitReport}} result
  * @param {string} provider
+ * @param {string|null} [model] the model that ran
  * @returns {boolean}
  */
-export function recordRateLimitFromResult(result, provider) {
+export function recordRateLimitFromResult(result, provider, model = null) {
   if (!result || result.softTimeout) return false;
   let errors = Array.isArray(result.errors) ? result.errors : [];
   if (!result.exitCode && !errors.length) return false;
-  let limit = result.providerLimit ? { type: 'usage_limit', until: result.providerLimit.until } : null;
+  // No wait ends this one.
+  if (result.providerLimit?.kind === 'credits') return false;
+  let { until, model: named } = result.providerLimit ?? {};
+  let limit = result.providerLimit ? { type: 'usage_limit', until } : null;
+  // The reset of one model is of that model only. When another one ran, it says nothing certain about this run.
+  if (named) limit = model?.includes(named) ? { type: `usage_limit_${named}`, until } : { type: 'usage_limit', until: null };
   if (!limit) {
     let text = [...errors, result.stderr].join('\n');
-    let overloaded = HTTP_OVERLOAD.test(text) || OVERLOAD_ERROR.test(text);
+    let overloaded = isOverloadDiagnostic(text);
     if (!overloaded && !isRateLimitDiagnostic(text)) return false;
     let waitMs = parseRetryDelayMs(text);
     limit = overloaded && waitMs === null ? { type: OVERLOADED } : {

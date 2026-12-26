@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { trackChild, killGroup, reportedLimit, untrackChild } from './process-manager.js';
+import { hasEnded, isNotice, ownError, trackChild, killGroup, reportedLimit, untrackChild } from './process-manager.js';
 import { getRunner, loadConfig, withRouteHardLimit } from './config.js';
 import { buildSshSpawn, parseRemotePid } from './ssh.js';
 import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
@@ -10,7 +10,10 @@ import { createAntigravityEnv, cleanupTmpConfig, createProviderRuntimeEnv } from
 import { resolvePortalUrl } from './url-resolver.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { withTeamInstructions } from './team-instructions.js';
-import { sessionDiagnostic, startFreshSessionOnMissing } from './missing-session.js';
+import { sessionDiagnostic, reportResumeFailure } from './missing-session.js';
+import { onRunClosed } from './run-close.js';
+import { isCutOffEvent, readEvent } from './session-stream.js';
+import { boundedProcessError } from './process-error.js';
 import { createAntigravityStreamNormalizer } from './antigravity-stream.js';
 import { antigravityRunControls, countAntigravityGuardRefusals } from './antigravity-run-guard.js';
 import { readModelRouting } from './model-routing.js';
@@ -135,17 +138,7 @@ function buildAntigravityArgs({
   return args;
 }
 
-function parseJsonEvent(line) {
-  let jsonStr = line.trim();
-  let braceIdx = jsonStr.indexOf('{');
-  if (braceIdx > 0) jsonStr = jsonStr.substring(braceIdx);
-  if (!jsonStr.startsWith('{')) return null;
-  try {
-    return JSON.parse(jsonStr);
-  } catch {
-    return null;
-  }
-}
+const isStreamEvent = event => typeof (event.event ?? event.type) === 'string';
 
 function extractResponse(events, plainText, deltaText) {
   let resultResponse = events.find((e) => e.type === 'result')?.response;
@@ -224,7 +217,7 @@ function buildRunResult({
   sessionId,
   softTimeout,
   timeoutSeconds,
-  stopped,
+  end,
   runGuard,
   resumed,
   violation,
@@ -236,21 +229,24 @@ function buildRunResult({
     .filter((e) => e.type === 'error')
     .map((e) => e.message || JSON.stringify(e));
   if (stderrData && code !== 0) errors.push(stderrData);
+  // Other text outside the event stream can be an answer, also of a failed run.
+  let notice = code > 0 && isNotice(plainText) ? plainText.trim() : '';
 
   return {
     sessionId: initEvent?.session_id || resultEvent?.session_id || sessionId || null,
-    response: extractResponse(events, plainText, deltaText),
+    response: extractResponse(events, notice ? '' : plainText, deltaText),
+    ...(notice ? { warnings: [`The CLI printed outside its event stream: ${boundedProcessError(notice, code)}`] } : {}),
     stats: buildAntigravityStats({ resultEvent, initEvent, events, runGuard, resumed }),
     toolCalls: extractToolCalls(events),
     toolResults: extractToolResults(events),
     errors,
     exitCode: code,
     // A bare JSON line of the output can look like an error event: only the CLI's own result counts.
-    providerLimit: reportedLimit(events.filter(e => e.final)),
+    providerLimit: reportedLimit(events.filter(e => e.final), code ? ownError(stderrData) : ''),
     totalEvents: events.length,
     softTimeout: Boolean(softTimeout),
     ...(timeoutSeconds ? { timeoutSeconds } : {}),
-    ...(stopped ? { stopped } : {}),
+    ...end,
     ...(violation ? { routeViolation: violation } : {}),
     ...(suspended ? { suspended } : {}),
   };
@@ -258,7 +254,6 @@ function buildRunResult({
 
 export function runAntigravityStreaming({
   prompt,
-  fallbackPrompt = null,
   cwd,
   model,
   approvalMode,
@@ -273,7 +268,6 @@ export function runAntigravityStreaming({
   teamInstructions = null,
   runContext = null,
   hardTimeoutSeconds = null,
-  resumeFallbackAttempted = false,
   route = null,
   runGuard = null,
 }) {
@@ -286,6 +280,8 @@ export function runAntigravityStreaming({
     let config = withRouteHardLimit(loadConfig(), hardTimeoutSeconds);
     let effectiveTimeout = timeout ?? config.limits.timeout;
     let timeoutMs = effectiveTimeout * 1000;
+    // Read once: a settings file that is damaged later must not break the reading of the output.
+    let routingPolicy = route?.model ? readModelRouting() : null;
 
     let spawnCmd;
     let spawnArgs;
@@ -389,10 +385,15 @@ export function runAntigravityStreaming({
     let resolved = false;
     let hasReceivedData = false;
     let stepCount = 0;
+    let limitSteps = null;
     let normalizeEvent = createAntigravityStreamNormalizer();
     let pendingFailure = null;
+    // Only the CLI's own result line ends an answer; a later step starts the next one.
+    let isAnswered = false;
+    // A tool that only started, or the cut-off line of one, leaves no record of its own.
+    let mayHaveActed = false;
     let violation = null;
-    let resumeOnly = Boolean(sessionId && !resumeFallbackAttempted);
+    let resumeOnly = Boolean(sessionId);
     // The answer text streamed so far: the response of a run that ends before its result line.
     let deltaText = '';
 
@@ -401,7 +402,7 @@ export function runAntigravityStreaming({
       let verdict = observedModelVerdict(modelName, {
         route,
         subagentModel: null,
-        policy: readModelRouting(),
+        policy: routingPolicy,
       });
       if (verdict !== 'unauthorized') return;
       violation = {
@@ -419,7 +420,7 @@ export function runAntigravityStreaming({
           actual: [modelName],
         });
       }
-      if (child.pid && child.exitCode === null) killGroup(child.pid);
+      if (child.pid && !hasEnded(child)) killGroup(child.pid);
     }
 
     function acceptLine(parsed) {
@@ -429,8 +430,11 @@ export function runAntigravityStreaming({
           && !parsed.result.response && parsed.result.conversation_id === sessionId;
         if (resumeOnly) pendingFailure = parsed.result.error;
       }
+      if (parsed.event === 'step_update' && parsed.step_update?.step_type === 'tool') mayHaveActed = true;
       let step = parsed.event === 'step_update' && parsed.step_update?.step_type === 'agent_response' ? parsed.step_update : null;
       deltaText += step?.text_delta ?? '';
+      if (parsed.event === 'result') isAnswered = parsed.result?.status !== 'ERROR' && !parsed.result?.error;
+      else if (parsed.event === 'step_update') isAnswered = false;
       if (
         parsed.event === 'result'
         || step?.state === 'DONE'
@@ -438,8 +442,9 @@ export function runAntigravityStreaming({
         || (parsed.type === 'message' && parsed.role === 'assistant')
       ) {
         stepCount++;
-        if (stepCount >= config.limits.maxSteps && child.exitCode === null) {
+        if (stepCount >= config.limits.maxSteps && !hasEnded(child)) {
           console.error(`[antigravity-runner] MAX STEPS (${config.limits.maxSteps}) reached — killing PID ${child.pid}`);
+          limitSteps = config.limits.maxSteps;
           killGroup(child.pid);
         }
       }
@@ -480,7 +485,7 @@ export function runAntigravityStreaming({
       let errMsg = `Failed to start agent process: ${err.message}`;
       if (taskId) pushTaskStderr(taskId, errMsg);
 
-      resolve({
+      resolve(reportResumeFailure({
         sessionId: null,
         response: '',
         stats: null,
@@ -490,7 +495,7 @@ export function runAntigravityStreaming({
         exitCode: -1,
         totalEvents: 0,
         softTimeout: false,
-      });
+      }, 'antigravity', sessionId));
     });
 
     child.stdout.on('data', (chunk) => {
@@ -520,12 +525,13 @@ export function runAntigravityStreaming({
           }
         }
 
-        let parsed = parseJsonEvent(trimmed);
+        let parsed = readEvent(trimmed, isStreamEvent);
         if (parsed) {
           acceptLine(parsed);
           continue;
         }
 
+        if (isCutOffEvent(trimmed)) mayHaveActed = true;
         plainText += `${line}\n`;
         if (taskId) {
           pushTaskEvent(taskId, {
@@ -548,7 +554,7 @@ export function runAntigravityStreaming({
     child.once('exit', () => {
       exitedAt = Date.now();
     });
-    child.on('close', (code) => {
+    onRunClosed(child, { provider: 'antigravity', taskId, sessionId, resolve }, (code, signal) => {
       if (watchdog) watchdog.stop();
       if (child.pid) untrackChild(child.pid);
 
@@ -559,10 +565,11 @@ export function runAntigravityStreaming({
 
       let trimmed = buffer.trim();
       if (trimmed) {
-        let parsed = parseJsonEvent(trimmed);
+        let parsed = readEvent(trimmed, isStreamEvent);
         if (parsed) {
           acceptLine(parsed);
         } else {
+          if (isCutOffEvent(trimmed)) mayHaveActed = true;
           plainText += buffer;
           if (taskId) {
             pushTaskEvent(taskId, {
@@ -585,43 +592,13 @@ export function runAntigravityStreaming({
         resumed: Boolean(sessionId),
         violation,
         suspended,
-        ...runLimitRecord(watchdog),
+        end: runLimitRecord(watchdog, signal, isAnswered, limitSteps),
       });
       if (exitedAt !== null) result.exitedAt = exitedAt;
-      if (!resolved && startFreshSessionOnMissing({
-        taskId,
-        sessionId,
-        resumeFallbackAttempted,
-        result,
-        missing: resumeOnly && result.exitCode > 0 && !plainText.trim() && result.errors.length > 0
+      if (mayHaveActed) result.mayHaveActed = true;
+      reportResumeFailure(result, 'antigravity', sessionId, resumeOnly && result.exitCode > 0 && !plainText.trim() && result.errors.length > 0
           && result.errors.every(message =>
-            sessionDiagnostic(message) === `conversation "${sessionId}" not found`),
-        notice: `[RECOVER] Antigravity conversation ${sessionId} was not found; starting a fresh Antigravity conversation.`,
-      })) {
-        resolved = true;
-        runAntigravityStreaming({
-          prompt: fallbackPrompt ?? prompt,
-          fallbackPrompt,
-          cwd,
-          model,
-          approvalMode,
-          timeout,
-          sessionId: null,
-          taskId,
-          runner: runnerId,
-          policy,
-          includeDirs,
-          chat_id,
-          taskSecret,
-          teamInstructions,
-          runContext,
-          hardTimeoutSeconds,
-          route,
-          runGuard,
-          resumeFallbackAttempted: true,
-        }).then(resolve);
-        return;
-      }
+            sessionDiagnostic(message) === `conversation "${sessionId}" not found`));
       clearWakes(controlFile);
       if (taskId && pendingFailure) {
         pushTaskEvent(taskId, { type: 'error', message: pendingFailure });

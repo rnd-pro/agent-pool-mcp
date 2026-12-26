@@ -1,11 +1,15 @@
-import { killGroup } from './process-manager.js';
+import { hasEnded, killGroup } from './process-manager.js';
 import { runCeilingSeconds } from './config.js';
+
+/** How long a stopped process and its group have to end and to print their last output. */
+const STOPPED_OUTPUT_MS = 10_000;
 
 /**
  * @typedef {object} RunLimitStop
- * @property {'inactivity'|'ceiling'} reason the limit that stopped the run
- * @property {number} limitSeconds the limit that was reached
- * @property {number} elapsedSeconds time from the start of the process to the stop
+ * @property {'inactivity'|'ceiling'|'steps'} reason the limit that stopped the run
+ * @property {number} [limitSeconds] the time limit that was reached
+ * @property {number} [elapsedSeconds] time from the start of the process to the stop at a time limit
+ * @property {number} [limitSteps] the step limit that was reached
  */
 
 /**
@@ -32,16 +36,23 @@ export function createProcessWatchdog(timeoutMs, onSoftTimeout, config, child) {
   let inactivityMs = Math.min(timeoutMs * multiplier, config.limits.hardTimeoutMax * 1000);
   let ceilingMs = runCeilingSeconds(config.limits.hardTimeoutMax, config) * 1000;
 
+  // Without this a descendant outside the process group keeps the run, and its slot, open for as long as it lives.
+  function closeOutput() {
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+  }
+
   function stopRun(reason, limitMs, elapsedMs) {
+    // It ended by itself; only a descendant still holds its output.
+    if (hasEnded(child)) return closeOutput();
     stopped = {
       reason,
       limitSeconds: limitMs / 1000,
       elapsedSeconds: Math.round(elapsedMs / 1000),
     };
-    if (child.exitCode === null) {
-      console.error(`[timeout-manager] RUN LIMIT (${reason}): stopping PID ${child.pid} after ${stopped.elapsedSeconds}s`);
-      killGroup(child.pid);
-    }
+    console.error(`[timeout-manager] RUN LIMIT (${reason}): stopping PID ${child.pid} after ${stopped.elapsedSeconds}s`);
+    killGroup(child.pid);
+    limitTimer = setTimeout(closeOutput, STOPPED_OUTPUT_MS);
   }
 
   function checkRunLimit() {
@@ -90,17 +101,27 @@ export function createProcessWatchdog(timeoutMs, onSoftTimeout, config, child) {
  * @returns {string}
  */
 export function describeRunLimit(stop) {
+  if (stop.reason === 'steps') return `The run was stopped at its limit of ${stop.limitSteps} steps.`;
   return stop.reason === 'ceiling'
     ? `The run was stopped at its ${stop.limitSeconds}s ceiling after ${stop.elapsedSeconds}s.`
     : `The run was stopped after ${stop.limitSeconds}s without output (${stop.elapsedSeconds}s in total).`;
 }
 
 /**
- * The run limit stop of a finished process, for its result; empty when the process was not stopped by the limit.
+ * How a finished process ended, for its result: its signal, the run limit that stopped it, and whether the pool only
+ * cleaned up a process that had given its complete final answer.
  *
  * @param {{stopped: RunLimitStop|null}|null} watchdog
- * @returns {{stopped?: RunLimitStop}}
+ * @param {string|null} signal
+ * @param {boolean} isAnswered the stream ended with the end of an answered turn
+ * @param {number|null} [limitSteps] the step limit at which the pool stopped the process
+ * @returns {{stopped?: RunLimitStop, signal?: string, answeredBeforeStop?: boolean}}
  */
-export function runLimitRecord(watchdog) {
-  return watchdog?.stopped ? { stopped: watchdog.stopped } : {};
+export function runLimitRecord(watchdog, signal, isAnswered, limitSteps = null) {
+  let stopped = limitSteps ? { reason: 'steps', limitSteps } : watchdog?.stopped;
+  return {
+    ...(stopped ? { stopped } : {}),
+    ...(signal ? { signal } : {}),
+    ...(isAnswered && stopped ? { answeredBeforeStop: true } : {}),
+  };
 }
