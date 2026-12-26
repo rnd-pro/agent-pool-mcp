@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { loadConfig, resetConfig } from '../src/runner/config.js';
-import { availabilityRefusal } from '../src/runner/provider-availability.js';
+import { availabilityRefusal, recordProviderObservation } from '../src/runner/provider-availability.js';
 import { createServer } from '../src/server.js';
 import { consultPeer } from '../src/tools/consult.js';
 import { createGroup } from '../src/tools/groups.js';
@@ -219,6 +219,30 @@ describe('the end of a run', () => {
       stub(name, PARTIAL[name] + HOLD);
       assert.equal((await run(PROFILES[name])).status, 'error');
     }
+  });
+
+  it('starts another profile only after a run that did nothing, and keeps the text it had', async () => {
+    let said = phase => ({ type: 'item.completed', item: { type: 'agent_message', phase, text: 'Files removed.' } });
+    let tool = { type: 'item.started', item: { id: 'tool', type: 'command_execution', command: 'ls', status: 'in_progress' } };
+    let begun = { type: 'turn.started' };
+    let limit = { type: 'turn.failed', error: { message: 'HTTP 429 Too Many Requests' } };
+    let lost = { type: 'turn.failed', error: { message: 'stream disconnected' } };
+    for (let [events, next, response] of [
+      [[begun, lost], 1],
+      [[begun, { type: 'item.completed', item: { type: 'reasoning', text: 'Thinking' } }, lost], 1],
+      [[begun, said('commentary'), lost], 0, 'Files removed.'],
+      [[begun, said(), begun, lost], 0, 'Files removed.'],
+      [[begun, tool, lost], 0, ''],
+      [[begun, said('commentary'), limit], 0, 'Files removed.'],
+    ]) {
+      stub('codex', `${print(...events)} process.exitCode = 1;`);
+      let task = await run(CODEX, { provider: 'mock' });
+      assert.equal(fallbacks(task), next, JSON.stringify(events));
+      assert.equal(task.status, next ? 'done' : 'error');
+      if (!next) assert.equal(task.result.response, response);
+    }
+    // The reported limit must not hold back the runs of the other tests.
+    recordProviderObservation('codex', { rateLimit: { status: 'allowed', rateLimitType: 'usage_limit' } });
   });
 
   // Silent until it is stopped: the soft timeout comes first, the run limit directly after it.

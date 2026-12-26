@@ -89,6 +89,13 @@ function finalTurn(events) {
   return { status, finalAnswer };
 }
 
+// Reasoning, an error or an item without text changes nothing; any other item, also one that only started, may have.
+function mayHaveActed(events) {
+  return events.some(({ type, item }) => type === 'turn.completed'
+    || (type.startsWith('item.') && item && !['reasoning', 'error'].includes(item.type)
+      && (item.type !== 'agent_message' || item.text?.trim())));
+}
+
 function workflowMarker(text) {
   let matches = text.matchAll(/^[ \t]*WORKFLOW_RESULT:[ \t]*([a-z_]+)[ \t]*\r?$/gim);
   return [...matches].at(-1)?.[1].toLowerCase() ?? null;
@@ -142,7 +149,9 @@ export function codexSnapshot(events, startedAt, sessionId, exit) {
   let result = exit ? settlement(events, records, startedAt, threadId, exit, tools) : null;
   return {
     sessionId: threadId,
-    response: result ? result.outcome.turn.finalAnswer : extractResponseText(events),
+    response: result?.outcome.turn.status === 'completed'
+      ? result.outcome.turn.finalAnswer : extractResponseText(events),
+    ...(mayHaveActed(events) ? { mayHaveActed: true } : {}),
     stats: extractStats(events, startedAt, sessionId, records),
     ...history,
     ...(result ? { ...result, providerLimit: reportedLimit(events) } : {

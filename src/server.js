@@ -1427,7 +1427,8 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       let unsafeRetry = task?.status !== 'running' || (taskOpts.sessionId && task.pid)
         || result?.stopped || result?.suspended || result?.unpackFailed || (result?.response && !limited)
         || result?.toolCalls?.length || result?.toolResults?.length
-        || result?.outcome?.tools.length || (result?.exitCode === null && !result.routeViolation) || (result?.bootstrapStalled && !result.nothingStarted);
+        || result?.outcome?.tools.length || result?.mayHaveActed
+        || (result?.exitCode === null && !result.routeViolation) || (result?.bootstrapStalled && !result.nothingStarted);
       if (unsafeRetry || !isFailedRunResult(result) || index >= routedProfiles.length - 1) {
         return result;
       }
