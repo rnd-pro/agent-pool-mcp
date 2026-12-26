@@ -65,14 +65,18 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id, status:
   it('reports the opencode session id at launch when resumed, and as the stream names it', async () => {
     let { runOpencodeStreaming } = await import('../src/runner/opencode-runner.js');
     let taskId = '3f9b6e4c-8a2d-4d7e-9b0f-7c1e3a4b5d6e';
-    let notified = await collectSessions(taskId, () => runOpencodeStreaming({
-      prompt: 'hello',
-      cwd: tmpDir,
-      timeout: 5,
-      taskId,
-      sessionId: 'ses-recorded-1',
-    }));
+    let result;
+    let notified = await collectSessions(taskId, async () => {
+      result = await runOpencodeStreaming({
+        prompt: 'hello',
+        cwd: tmpDir,
+        timeout: 5,
+        taskId,
+        sessionId: 'ses-recorded-1',
+      });
+    });
     assert.deepEqual(notified, ['ses-recorded-1', 'ses-opencode-1']);
+    assert.equal(result.sessionChange.actualSessionId, 'ses-opencode-1');
   });
 
   it('reports the antigravity session id as its init event names it', async () => {

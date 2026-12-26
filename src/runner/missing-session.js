@@ -1,6 +1,33 @@
 import { stripVTControlCharacters } from 'node:util';
 import { pushTaskEvent } from '../tools/results.js';
 
+// These CLIs continue a conversation under its own id: a new one comes only with a fork, which the pool never asks for.
+const KEEPS_SESSION_ID = new Set(['claude', 'codex']);
+
+/**
+ * Record that a resumed run went on under another session id. Its answer stands; its owner decides what the id means.
+ * @param {object} result
+ * @param {string} provider
+ * @param {string} sessionId the session the run was asked to resume
+ * @param {string|null} actualSessionId the session the run reported
+ */
+function reportSessionChange(result, provider, sessionId, actualSessionId) {
+  if (!actualSessionId || actualSessionId === sessionId) return;
+  let isKnown = KEEPS_SESSION_ID.has(provider);
+  result.sessionChange = {
+    provider,
+    requestedSessionId: sessionId,
+    actualSessionId,
+    evidence: isKnown ? 'other_session' : 'uncertain',
+  };
+  result.warnings = [
+    ...(result.warnings ?? []),
+    isKnown
+      ? 'The run answered in another session than the one it was asked to resume, so it may lack the earlier conversation.'
+      : 'The run reported another session id than the one it was asked to resume. Whether it continued that conversation is uncertain.',
+  ];
+}
+
 /**
  * Report evidence about the requested conversation. Only its owner can decide
  * whether the provider was correct and what, if anything, to run next.
@@ -8,11 +35,16 @@ import { pushTaskEvent } from '../tools/results.js';
  * @param {string} provider
  * @param {string|null} sessionId
  * @param {boolean} missing exact provider diagnostic before work
+ * @param {string|null} [actualSessionId] the session the run reported
  * @returns {object}
  */
-export function reportResumeFailure(result, provider, sessionId, missing = false) {
-  if (!sessionId || result.softTimeout || result.suspended || result.routeViolation || result.stopped) return result;
-  if (!missing && result.exitCode === 0 && !result.errors?.length) return result;
+export function reportResumeFailure(result, provider, sessionId, missing = false, actualSessionId = result.sessionId) {
+  if (!sessionId || result.softTimeout) return result;
+  if (result.suspended || result.routeViolation || result.stopped
+    || (!missing && result.exitCode === 0 && !result.errors?.length)) {
+    reportSessionChange(result, provider.toLowerCase(), sessionId, actualSessionId);
+    return result;
+  }
   let clean = !result.response && !result.toolCalls?.length && !result.toolResults?.length
     && !result.outcome?.tools?.length && !result.mayHaveActed && (!result.sessionId || result.sessionId === sessionId);
   result.resumeFailure = {

@@ -21,10 +21,18 @@ const SHORT_TEXT_LIMIT = 160;
 
 /**
  * @param {object[]} events
+ * @returns {string|null} the session id the CLI named itself
+ */
+export function reportedSessionId(events) {
+  return events.find(event => event.session_id)?.session_id ?? null;
+}
+
+/**
+ * @param {object[]} events
  * @returns {string|null}
  */
 export function extractSessionId(events) {
-  return events.find(event => event.session_id)?.session_id
+  return reportedSessionId(events)
     ?? events.find(event => event.message?.id)?.message?.id
     ?? null;
 }

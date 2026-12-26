@@ -444,6 +444,63 @@ describe('the end of a run', () => {
     }
   });
 
+  const SESSIONS = {
+    codex: 'thread',
+    claude: 'session',
+    opencode: 'session',
+    kimi: 'session',
+    agy: 'conversation',
+  };
+  const NAMED = {
+    ...ANSWERED,
+    claude: print({ type: 'system', subtype: 'init', session_id: 'session' }) + ANSWERED.claude,
+    opencode: print({ type: 'step_start', sessionID: 'session' }) + ANSWERED.opencode,
+  };
+
+  async function resume(name, sessionId) {
+    createGroup(ROOT, {
+      name: 'resumed',
+      profiles: [PROFILES[name], { provider: 'mock' }],
+    });
+    let response = await call('delegate_task', {
+      cwd: ROOT,
+      prompt: 'go',
+      context_mode: 'off',
+      resource_group: 'resumed',
+      session_id: sessionId,
+    });
+    let task = getTask(response.structuredContent?.taskId);
+    assert.ok(task, response.content[0].text);
+    await until(() => task.status !== 'running', 'the task ended');
+    return task;
+  }
+
+  it('keeps the answer of a resumed run under another session id and names both ids', async () => {
+    for (let [name, actual] of Object.entries(SESSIONS)) {
+      stub(name, NAMED[name]);
+      let same = await resume(name, actual);
+      assert.equal(same.status, 'done', same.error);
+      assert.equal(same.result.sessionChange, undefined, name);
+
+      let other = await resume(name, 'requested-id');
+      assert.equal(other.status, 'done', other.error);
+      assert.equal(other.result.response, 'Answer');
+      assert.equal(other.result.resumeFailure, undefined);
+      assert.equal(fallbacks(other), 0);
+      assert.deepEqual(other.result.sessionChange, {
+        provider: PROFILES[name].provider,
+        requestedSessionId: 'requested-id',
+        actualSessionId: actual,
+        evidence: ['codex', 'claude'].includes(name) ? 'other_session' : 'uncertain',
+      });
+      assert.equal(other.result.warnings.length, 1);
+      assert.doesNotMatch(other.result.warnings[0], /requested-id/);
+    }
+    // Without a session id in the output nothing is known.
+    stub('claude', print({ type: 'assistant', message: { id: 'message', content: [] } }) + ANSWERED.claude);
+    assert.equal((await resume('claude', 'requested-id')).result.sessionChange, undefined);
+  });
+
   it('completes the record of a late result and keeps the rate limit it reports', async () => {
     let limited = {
       claude: print({ type: 'error', message: 'HTTP 429 Too Many Requests' }),

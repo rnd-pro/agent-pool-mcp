@@ -29,6 +29,7 @@ import { clearWakes } from './run-wakes.js';
 import {
   createClaudeStreamNormalizer,
   extractSessionId,
+  reportedSessionId,
   extractStreamErrors,
   hasFinalResult,
   extractToolCalls,
@@ -383,7 +384,7 @@ export function runClaudeStreaming({
         ...(exitedAt === null ? {} : { exitedAt }),
       };
 
-      reportResumeFailure(result, 'claude', sessionId, isMissingTranscript(events, result, sessionId, stderrData));
+      reportResumeFailure(result, 'claude', sessionId, isMissingTranscript(events, result, sessionId, stderrData), reportedSessionId(events));
 
       clearWakes(controlFile);
       writeSessionTotals(result.sessionId, result.stats?.sessionTotals);
