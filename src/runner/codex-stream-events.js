@@ -159,7 +159,7 @@ export function codexTurnDiagnostics(events, stderrData, code, records = [], sta
   }
   if (code === 0 && completed && !errors.length) {
     let warnings = new Set();
-    let recoveredStderr = foldToolEchoes(stderrData, records, startedAt, warnings);
+    let recoveredStderr = foldToolEchoes(stripCompletedTurnTracing(stderrData), records, startedAt, warnings);
     if (isRecoveredStderr(recoveredStderr, warnings)) {
       return warnings.size ? { errors, warnings: [...warnings] } : { errors };
     }
@@ -238,6 +238,35 @@ function hasCompletedFinalTurn(events) {
     }
   }
   return completed;
+}
+
+// Codex emits structured tracing to stderr even when it exits successfully. Tool
+// input/output records may contain literal newlines; only consume their continuation
+// when it has the known tracing footer. Never swallow a separate timestamped ERROR,
+// an unterminated log's unknown continuation, or an ordinary unstructured error.
+const TRACE_HEADER = /^\d{4}-\d\d-\d\dT\S+\s+(TRACE|DEBUG|INFO|WARN|ERROR)\s+([\w.:]+?)(?=\{|:\s)/;
+const MULTILINE_TRACE_TARGETS = new Set(['session_loop', 'code_mode.grpc.callback']);
+const TRACE_FOOTER = /\bterminal\.type=\S+\s+model=\S+\s+slug=\S+\s*$/;
+
+function stripCompletedTurnTracing(stderr) {
+  let lines = stderr.split('\n');
+  let kept = [];
+  for (let i = 0; i < lines.length; i++) {
+    let header = TRACE_HEADER.exec(lines[i].trim());
+    if (!header || header[1] === 'ERROR') {
+      kept.push(lines[i]);
+      continue;
+    }
+    if (MULTILINE_TRACE_TARGETS.has(header[2]) && !TRACE_FOOTER.test(lines[i])) {
+      for (let j = i + 1; j < lines.length && !TRACE_HEADER.test(lines[j].trim()); j++) {
+        if (TRACE_FOOTER.test(lines[j])) {
+          i = j;
+          break;
+        }
+      }
+    }
+  }
+  return kept.join('\n');
 }
 
 function isRecoveredStderr(stderrData, warnings) {

@@ -221,6 +221,37 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     }
   });
 
+  it('does not fail a completed turn for timestamped Codex tracing and bounded multiline tool logs', () => {
+    let events = [
+      { type: 'turn.started' },
+      { type: 'item.completed', item: { type: 'agent_message', text: 'WORKFLOW_RESULT: completed' } },
+      { type: 'turn.completed', usage: {} },
+    ];
+    let stamp = '2026-12-25T23:42:10.261816Z';
+    let trace = [
+      stamp + ' INFO codex.exec{otel.kind="internal"}: codex_cloud_config::service: Cloud config bundle load completed (none)',
+      stamp + ' WARN app_server.request{otel.kind="server"}: codex_skills::interface: ignoring icon path',
+      stamp + ' INFO code_mode.grpc.callback{session.id=example}: tool finished output=Wall time: 0.10 seconds',
+      'Output:',
+      '  {"ok":true,"recorded":true}',
+      ' terminal.type=dumb model=gpt-example slug=gpt-example',
+      stamp + ' INFO session_loop{thread_id=example}: tool response code=example',
+      ' output=Script completed',
+      ' terminal.type=dumb model=gpt-example slug=gpt-example',
+    ].join('\n');
+    assert.deepEqual(codexTurnDiagnostics(events, trace, 0).errors, []);
+    for (let failure of [
+      'Error: unexpected failure',
+      stamp + ' ERROR codex_core::session: transport failed',
+      stamp + ' INFO code_mode.grpc.callback{session.id=example}: incomplete output\nError: unexpected failure',
+    ]) {
+      assert.ok(codexTurnDiagnostics(events, trace + '\n' + failure, 0).errors.length, failure);
+    }
+    assert.ok(codexTurnDiagnostics(events, trace, 1).errors.length);
+    assert.ok(codexTurnDiagnostics(events.slice(0, 2), trace, 0).errors.length);
+    assert.ok(codexTurnDiagnostics([...events, { type: 'turn.failed', message: 'failed' }], trace, 0).errors.length);
+  });
+
   it('retains recovered diagnostics without failing a completed turn', async () => {
     let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
     for (let diagnostic of [
