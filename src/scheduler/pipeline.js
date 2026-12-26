@@ -253,6 +253,11 @@ export function cancelRun(cwd, runId) {
   const run = getRun(cwd, runId);
   if (!run || run.status !== 'running') return false;
 
+  // Before the kill: the daemon would take the stopped processes for failed ones.
+  writeSignal(cwd, runId, {
+    type: 'CANCEL_RUN',
+  });
+
   // Kill running processes immediately (side-effect safe)
   for (const [name, step] of Object.entries(run.steps)) {
     if (step.status === 'running') {
@@ -263,11 +268,6 @@ export function cancelRun(cwd, runId) {
       }
     }
   }
-
-  // Write signal file — daemon will apply the state change
-  writeSignal(cwd, runId, {
-    type: 'CANCEL_RUN',
-  });
 
   return true;
 }

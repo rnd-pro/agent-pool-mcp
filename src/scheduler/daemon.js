@@ -761,7 +761,23 @@ function spawnStep(stepDef, run, runId, bounceReason) {
       if (stderr.length < 4000) stderr += chunk.toString();
     });
 
-    child.on('close', (code) => {
+    const recordExit = (code, signal) => {
+      const currentRun = runCache.get(runId);
+      const step = currentRun?.steps[stepDef.name];
+      // A process stopped for a bounce says nothing about the attempt that follows it.
+      if (!step?.pids?.includes(child.pid)) return;
+      if (code !== 0) {
+        step.exitCode = code ?? 1;
+        step.error = withDoubts(boundedProcessError(stderr || (signal ? `Process was ended by ${signal}` : ''), code));
+      } else if (step.exitCode === null) {
+        step.exitCode = 0;
+        step.error = null;
+      }
+      persistRun(runId, currentRun);
+    };
+    // A descendant can hold the streams open, which delays the close.
+    child.once('exit', recordExit);
+    child.on('close', (code, signal) => {
       const check = claude?.finish(extractResponse(provider, stdout).events) ?? null;
       // Update step exit code in in-memory state directly (same process)
       const currentRun = runCache.get(runId);
@@ -780,16 +796,8 @@ function spawnStep(stepDef, run, runId, bounceReason) {
           step.error = check.error;
           persistRun(runId, currentRun);
         });
-      } else if (currentRun?.steps[stepDef.name]) {
-        if (code !== 0) {
-          currentRun.steps[stepDef.name].exitCode = code;
-          currentRun.steps[stepDef.name].error = withDoubts(boundedProcessError(stderr, code));
-        } else if (currentRun.steps[stepDef.name].exitCode === null) {
-          currentRun.steps[stepDef.name].exitCode = 0;
-          currentRun.steps[stepDef.name].error = null;
-        }
-        // Write-through to disk
-        persistRun(runId, currentRun);
+      } else {
+        recordExit(code, signal);
       }
       console.error(`[pipeline] Step "${stepDef.name}" [pid ${child.pid}] exited (code: ${code}, run: ${runId})`);
     });
@@ -989,6 +997,12 @@ function tickPipelines() {
         let livingPids = 0;
         for (const pid of pids) if (isAlive(pid)) livingPids++;
 
+        // The exit of a process this daemon did not start is unknown.
+        if (livingPids === 0 && step.exitCode === null) {
+          step.exitCode = 1;
+          step.error = 'The process ended without a known exit code.';
+        }
+
         const isParallel = pids.length > 1;
 
         if (isParallel) {
@@ -1023,7 +1037,7 @@ function tickPipelines() {
             // Process is dead — did agent signal?
             if (!step.signaled) {
               // Auto-fallback: check exit code
-              if (step.exitCode === 0 || step.exitCode === null) {
+              if (step.exitCode === 0) {
                 // Treat as success (agent forgot to signal)
                 step.status = 'success';
                 step.completedAt = new Date().toISOString();
