@@ -118,4 +118,28 @@ describe('the end of a run', () => {
       if (!next) assert.match(task.error, /bootstrap stalled/);
     }
   });
+
+  it('ends a failed consultation as an error with its reason, and keeps an empty answer as it is', async () => {
+    let consult = profile => consultPeer({
+      ...profile,
+      cwd: ROOT,
+      context: 'Shop',
+      proposal: 'Pack the orders',
+      wait: true,
+    }, ROOT);
+    let broken = "process.stderr.write('Error: broken setup\\n'); process.exitCode = 1;";
+    for (let [name, profile] of [['claude', CLAUDE], ['codex', CODEX]]) {
+      stub(name, broken);
+      let answer = await consult(profile);
+      assert.equal(answer.structuredContent?.status, 'error', answer.content[0].text);
+      assert.match(answer.structuredContent.error, /broken setup/);
+      assert.equal(answer.isError, true);
+    }
+    stub('claude', print({
+      type: 'result',
+      result: '',
+      is_error: false,
+    }));
+    assert.equal((await consult(CLAUDE)).structuredContent.status, 'done');
+  });
 });
