@@ -1,6 +1,9 @@
 import { killGroup } from './process-manager.js';
 import { runCeilingSeconds } from './config.js';
 
+/** How long a stopped process and its group have to end and to print their last output. */
+const STOPPED_OUTPUT_MS = 10_000;
+
 /**
  * @typedef {object} RunLimitStop
  * @property {'inactivity'|'ceiling'|'steps'} reason the limit that stopped the run
@@ -33,9 +36,15 @@ export function createProcessWatchdog(timeoutMs, onSoftTimeout, config, child) {
   let inactivityMs = Math.min(timeoutMs * multiplier, config.limits.hardTimeoutMax * 1000);
   let ceilingMs = runCeilingSeconds(config.limits.hardTimeoutMax, config) * 1000;
 
+  // Without this a descendant outside the process group keeps the run, and its slot, open for as long as it lives.
+  function closeOutput() {
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+  }
+
   function stopRun(reason, limitMs, elapsedMs) {
     // It ended by itself; only a descendant still holds its output.
-    if (child.exitCode !== null) return;
+    if (child.exitCode !== null) return closeOutput();
     stopped = {
       reason,
       limitSeconds: limitMs / 1000,
@@ -43,6 +52,7 @@ export function createProcessWatchdog(timeoutMs, onSoftTimeout, config, child) {
     };
     console.error(`[timeout-manager] RUN LIMIT (${reason}): stopping PID ${child.pid} after ${stopped.elapsedSeconds}s`);
     killGroup(child.pid);
+    limitTimer = setTimeout(closeOutput, STOPPED_OUTPUT_MS);
   }
 
   function checkRunLimit() {

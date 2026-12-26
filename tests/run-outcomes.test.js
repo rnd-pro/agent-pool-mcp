@@ -315,6 +315,20 @@ describe('the end of a run', () => {
     assert.equal((await run(PROFILES.agy)).status, 'done');
   });
 
+  it('settles a run at its limit when only a detached descendant holds the output', async () => {
+    loadConfig().limits.hardTimeoutMultiplier = 0.001;
+    let held = "require('node:child_process').spawn('sleep', ['8'], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] }).unref();";
+    for (let [name, profile] of Object.entries(PROFILES)) {
+      stub(name, held + ANSWERED[name]);
+      let startedAt = Date.now();
+      let task = await run(profile);
+      assert.ok(Date.now() - startedAt < 5000, name);
+      assert.equal(task.status, 'done', task.error);
+      assert.equal(task.result.response, 'Answer');
+      assert.equal(task.result.stopped, undefined);
+    }
+  });
+
   // Silent until it is stopped: the soft timeout comes first, the run limit directly after it.
   async function runPastSoftTimeout(name, late) {
     stub(name, `process.on('SIGTERM', () => setTimeout(() => {\n${late}\n}, 300));${HOLD}`);
