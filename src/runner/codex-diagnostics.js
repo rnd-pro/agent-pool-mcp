@@ -82,7 +82,7 @@ function directFailure(lines, index, parts) {
  * @param {string} stderr
  * @param {object} evidence
  * @param {boolean} eligible
- * @returns {{errors: string[], warnings?: string[], tools: object[]}}
+ * @returns {{errors: string[], ownText: string, warnings?: string[], tools: object[]}}
  */
 export function classifyDiagnostics(stderr, evidence, eligible) {
   let lines = stderr.split(/\r?\n/);
@@ -91,10 +91,14 @@ export function classifyDiagnostics(stderr, evidence, eligible) {
   let warnings = new Set();
   let tools = [];
   let errors = [];
+  // After an entry about a tool, plain lines can be its output until the next entry of the log.
+  let own = [];
+  let isQuoting = false;
   for (let i = 0; i < lines.length; i++) {
     let line = lines[i].trim();
     if (!line || line === STDIN) continue;
     let header = TRACE_HEADER.exec(line);
+    if (header) isQuoting = false;
     if (header && header[1] !== 'ERROR') {
       i = traceEnd(lines, i, header[2], warnings);
       continue;
@@ -115,6 +119,7 @@ export function classifyDiagnostics(stderr, evidence, eligible) {
       }
     }
     if (tool) {
+      isQuoting = true;
       tools.push(tool);
       // The output of a failed command belongs to it, up to the next entry of the log. A patch echo needs its proof.
       while (tool.status === 'failed' && tool.name !== 'apply_patch' && i + 1 < lines.length
@@ -125,11 +130,13 @@ export function classifyDiagnostics(stderr, evidence, eligible) {
       else errors.push(tool.status === 'denied'
         ? 'Tool call blocked by PreToolUse hook.' : tool.name + ' failed. ' + notice);
     } else if (line.includes('codex_core::tools::router: error=') && header) {
+      isQuoting = true;
       errors.push('Unverified Codex tool error. Inspect the invocation and its session record.');
     } else {
       errors.push(line);
+      if (!isQuoting) own.push(line);
     }
   }
   if (errors.length && warnings.delete(CATALOG_NOTICE)) errors.push(CATALOG_NOTICE);
-  return { errors, tools, ...(warnings.size && eligible ? { warnings: [...warnings] } : {}) };
+  return { errors, tools, ownText: own.join('\n'), ...(warnings.size && eligible ? { warnings: [...warnings] } : {}) };
 }

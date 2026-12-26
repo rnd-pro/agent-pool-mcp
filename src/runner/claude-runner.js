@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { trackChild, untrackChild } from './process-manager.js';
+import { ownError, reportedLimit, trackChild, untrackChild } from './process-manager.js';
 import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
 import { reportResumeFailure } from './missing-session.js';
 import { onRunClosed } from './run-close.js';
@@ -32,6 +32,8 @@ import {
   extractSessionId,
   reportedSessionId,
   extractStreamErrors,
+  finalError,
+  hasAnswerBeforeError,
   hasFinalResult,
   extractToolCalls,
   extractToolResults,
@@ -377,8 +379,9 @@ export function runClaudeStreaming({
         toolResults: extractToolResults(events),
         errors: extractStreamErrors(events, stderrData),
         exitCode: code,
+        providerLimit: reportedLimit(finalError(events), code ? ownError(stderrData) : ''),
         totalEvents: events.length,
-        ...(hasUnreadableLine(events) ? { mayHaveActed: true } : {}),
+        ...(hasUnreadableLine(events) || hasAnswerBeforeError(events) ? { mayHaveActed: true } : {}),
         ...(violation ? { routeViolation: violation } : {}),
         ...(suspended ? { suspended } : {}),
         ...runLimitRecord(watchdog, signal, hasFinalResult(events)),

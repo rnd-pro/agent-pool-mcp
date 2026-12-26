@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { reportedLimit, trackChild, untrackChild } from './process-manager.js';
+import { ownError, reportedLimit, trackChild, untrackChild } from './process-manager.js';
 import { withTeamInstructions } from './team-instructions.js';
 import {
   setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr,
@@ -244,7 +244,7 @@ function runKimiAttempt({
         errors: extractErrors(events).concat(code === 0 && response ? [] : diagnostics),
         warnings: code === 0 && response ? diagnostics : [],
         exitCode: code,
-        providerLimit: reportedLimit(events),
+        providerLimit: reportedLimit(events, code ? ownError(stderrData) : ''),
         totalEvents: events.length,
         ...(hasUnreadableLine(events) ? { mayHaveActed: true } : {}),
         // The CLI prints the resume hint after the answer, at the end of the turn.

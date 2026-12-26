@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { hasEnded, trackChild, killGroup, reportedLimit, untrackChild } from './process-manager.js';
+import { hasEnded, ownError, trackChild, killGroup, reportedLimit, untrackChild } from './process-manager.js';
 import {
   setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr,
 } from '../tools/results.js';
@@ -368,7 +368,7 @@ function runOpencodeAttempt({
         toolResults: extractToolResults(events),
         errors,
         exitCode: code,
-        providerLimit: reportedLimit(events),
+        providerLimit: reportedLimit(events, code ? ownError(stderrData) : ''),
         totalEvents: events.length,
         ...(mayHaveActed(events) ? { mayHaveActed: true } : {}),
         // Only the last step of an answer finishes with this reason.

@@ -2,7 +2,7 @@
  * Task notifications, partial results and final diagnostics from Codex's JSONL event stream.
  * @module agent-pool/runner/codex-stream-events
  */
-import { limitExcerpt, reportedLimit } from './process-manager.js';
+import { limitExcerpt, ownError, reportedLimit } from './process-manager.js';
 import { hasUnreadableLine, sessionDiagnostics } from './session-stream.js';
 import { codexBilling, readTurnRecords, responseTokens } from './codex-turn.js';
 import { privateSessionField } from '../tools/session-fields.js';
@@ -140,7 +140,8 @@ function settlement(events, records, startedAt, threadId, exit, tools) {
     tools: [...outcomes.values()],
     workflowResult: errors.length ? null : workflowMarker(turn.finalAnswer),
   };
-  return { errors, outcome, ...(diagnostics.warnings ? { warnings: diagnostics.warnings } : {}) };
+  let providerLimit = errors.length ? reportedLimit(events, ownError(diagnostics.ownText)) : undefined;
+  return { errors, outcome, providerLimit, ...(diagnostics.warnings ? { warnings: diagnostics.warnings } : {}) };
 }
 
 /**
@@ -165,7 +166,7 @@ export function codexSnapshot(events, startedAt, sessionId, exit) {
     ...(mayHaveActed(events) ? { mayHaveActed: true } : {}),
     stats: extractStats(events, startedAt, sessionId, records),
     ...history,
-    ...(result ? { ...result, providerLimit: reportedLimit(events) } : {
+    ...(result ? result : {
       outcome: {
         process: { code: null, signal: null, timeout: 'soft' },
         turn: { status: 'pending', finalAnswer: '' },

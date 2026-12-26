@@ -4,7 +4,7 @@
  * @module agent-pool/tools/task-error-hints
  */
 
-import { isRateLimitDiagnostic } from '../runner/process-manager.js';
+import { isOutOfCredits, isRateLimitDiagnostic } from '../runner/process-manager.js';
 
 /**
  * Classify error text and return a retry hint for the calling agent.
@@ -17,6 +17,9 @@ export function classifyError(errorText, provider = null) {
 
   if (lower.includes('bootstrap stalled') || lower.includes('no substantive jsonl event')) {
     return '🔄 **Bootstrap stalled.** Retry the task; if it repeats, inspect Codex CLI auth, stale session state, and the runner stderr.';
+  }
+  if (isOutOfCredits(errorText)) {
+    return 'The provider account has no credits left. A person must add credits or choose another provider; waiting does not help.';
   }
   if (isRateLimitDiagnostic(errorText)) {
     return '🔄 **Rate limited.** Check the provider reset time and task status before retrying.';

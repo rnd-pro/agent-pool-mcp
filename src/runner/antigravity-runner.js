@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { hasEnded, trackChild, killGroup, reportedLimit, untrackChild } from './process-manager.js';
+import { hasEnded, ownError, trackChild, killGroup, reportedLimit, untrackChild } from './process-manager.js';
 import { getRunner, loadConfig, withRouteHardLimit } from './config.js';
 import { buildSshSpawn, parseRemotePid } from './ssh.js';
 import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
@@ -247,7 +247,7 @@ function buildRunResult({
     errors,
     exitCode: code,
     // A bare JSON line of the output can look like an error event: only the CLI's own result counts.
-    providerLimit: reportedLimit(events.filter(e => e.final)),
+    providerLimit: reportedLimit(events.filter(e => e.final), code ? ownError(stderrData) : ''),
     totalEvents: events.length,
     softTimeout: Boolean(softTimeout),
     ...(timeoutSeconds ? { timeoutSeconds } : {}),

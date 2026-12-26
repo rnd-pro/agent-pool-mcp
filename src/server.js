@@ -351,6 +351,33 @@ function errorResponseText(response) {
   return response?.content?.map((item) => item.text).filter(Boolean).join('\n') || 'Provider is unavailable';
 }
 
+/**
+ * Keep the limit a failed attempt ended on, and leave it on the result for the caller's retry cap: only one the provider
+ * reported itself. A limit of a window is kept already, for its own window and models only.
+ *
+ * @param {object|null} result
+ * @param {{provider: string, model?: string|null}} profile
+ * @param {boolean} [isRecorded] whether the attempt can hold back its provider
+ */
+function settleProviderLimit(result, { provider, model }, isRecorded = true) {
+  if (!result) return;
+  let limit = () => availabilityRefusal(provider, { model });
+  if (isRecorded && limit()?.reason !== 'quota') recordRateLimitFromResult(result, provider);
+  let isFailed = isFailedRunResult(result);
+  let isReported = Boolean(result.providerLimit);
+  if (isFailed && result.providerLimit?.kind === 'credits') return;
+  let refusal = isFailed ? limit() : null;
+  result.providerLimit = refusal?.terminal === false && (refusal.reported || isReported) ? { until: refusal.until } : undefined;
+}
+
+/**
+ * @param {object} result of a run that ended on a limit
+ * @returns {boolean} whether it answered more than the text of that limit
+ */
+function hasOwnAnswer({ response, errors }) {
+  return Boolean(response?.trim()) && !errors?.some(error => String(error).includes(response.trim()));
+}
+
 function makeProviderFailureResult(reason) {
   return {
     exitCode: -1,
@@ -1389,7 +1416,8 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
         if (running) running.onLateResult = (late) => {
           late.provider = profile.provider;
           checkAttemptRoute(late, profile.routing, attempt.runGuard);
-          if (availabilityRefusal(profile.provider, { model: profile.model })?.reason !== 'quota') recordRateLimitFromResult(late, profile.provider);
+          late.effortCheck ??= effortCheck(profile.reasoningEffort ?? null, null);
+          settleProviderLimit(late, profile);
         };
         try {
           result = await runFn(attemptOpts);
@@ -1418,22 +1446,17 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
         if (routeCheck.stop) return result;
       }
 
-      // A failed attempt that reports a rate limit holds back its provider only.
-      // A limit the provider reported itself is kept already, for its own window and models only.
-      let limit = () => availabilityRefusal(profile.provider, { model: profile.model });
-      if (preflight.ok && limit()?.reason !== 'quota') recordRateLimitFromResult(result, profile.provider);
+      settleProviderLimit(result, profile, preflight.ok);
       lastResult = result;
       let task = getTask(taskId);
       // A limited provider answers with its limit text: that is not the work of a run.
-      let refusal = isFailedRunResult(result) ? limit() : null;
-      let limited = refusal?.terminal === false;
-      // The caller's retry cap skips a run that ended here: only a limit the provider reported and the pool keeps.
-      if (result) result.providerLimit = limited && refusal.reported ? { until: refusal.until } : undefined;
+      let isLimitAnswer = result?.providerLimit && !hasOwnAnswer(result);
       // A resumed conversation or a recovery turn gets one start: its orchestrator decides what follows. Any other run
       // moves on only when it did nothing, or when its answer is the limit text of its provider.
       let unsafeRetry = task?.status !== 'running' || (started && (args.recovery_attempt === true || taskOpts.sessionId))
         || result?.resumeFailure || result?.routeViolation
-        || result?.stopped || result?.suspended || (result?.response && !(limited && refusal.reported))
+        || result?.stopped || result?.suspended || (result?.response && !isLimitAnswer)
+        || result?.providerLimit?.kind === 'credits'
         || result?.toolCalls?.length || result?.toolResults?.length
         || result?.outcome?.tools.length || result?.mayHaveActed
         || result?.exitCode === null || (result?.bootstrapStalled && !result.nothingStarted);
