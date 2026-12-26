@@ -408,17 +408,19 @@ function pidAlive(pid) {
 /**
  * Purge completed tasks that were never polled. A soft-timed-out task stays while its worker process lives, since its
  * late result may still arrive; once that process is gone the result will not come, so the task is purged.
+ * A task that still runs after its soft timeout is never purged: its outcome arrives when the output streams close.
  * @param {number} [now]
  * @param {(pid: number) => boolean} [isAlive]
  */
 export function purgeExpiredTasks(now = Date.now(), isAlive = pidAlive) {
   for (const [taskId, entry] of taskStore) {
+    if (entry.status === 'running') continue;
     if (entry.result?.softTimeout && entry.pid) {
       if (isAlive(entry.pid)) continue;
       taskStore.delete(taskId);
       continue;
     }
-    if (entry.status !== 'running' && entry.completedAt && (now - entry.completedAt) > TASK_TTL_MS) {
+    if (entry.completedAt && (now - entry.completedAt) > TASK_TTL_MS) {
       taskStore.delete(taskId);
     }
   }
