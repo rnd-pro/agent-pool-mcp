@@ -6,7 +6,8 @@ import path from 'node:path';
 
 import { selectStreamingRunner } from '../src/runner/provider-runners.js';
 import { getPortalStatePath } from '../src/runtime/paths.js';
-import { createTask, failTask, removeTask, setNotifyCallback } from '../src/tools/results.js';
+import { createGroup } from '../src/tools/groups.js';
+import { createTask, failTask, getTask, removeTask, setNotifyCallback } from '../src/tools/results.js';
 
 const SESSION = '1b2c3d4e-0000-4000-8000-00000000b001';
 const TASK = '1b2c3d4e-0000-4000-8000-00000000b002';
@@ -94,13 +95,77 @@ console.log(JSON.stringify(resumed && !found
     assert.match(notices.join('\n'), /was unpacked/);
   });
 
-  it('says why and starts a fresh session when the archive is damaged', async () => {
+  it('starts nothing, says why and keeps the archive when that is damaged', async () => {
     let dir = getPortalStatePath('conversation-archive');
     for (let name of fs.readdirSync(dir)) if (name.endsWith('.tar.zst')) fs.writeFileSync(path.join(dir, name), 'damaged');
+    let before = fs.readdirSync(dir);
     let result = await run();
-    assert.equal(result.response, 'fresh');
-    assert.deepEqual(started().map(launch => launch.resumed), [true, false]);
-    assert.match(notices[0], /could not be restored/);
+    assert.deepEqual(started(), []);
+    assert.equal(result.exitCode, 1);
+    assert.match(result.errors[0], /could not be unpacked/);
+    assert.match(notices[0], /could not be unpacked/);
+    assert.deepEqual(fs.readdirSync(dir), before);
+  });
+
+  it('ends a delegated run without another profile, and goes on with the conversation once the archive is repaired', async () => {
+    let { createServer } = await import('../src/server.js');
+    let handler = createServer()._requestHandlers.get('tools/call');
+    setNotifyCallback(null);
+    createGroup(root, {
+      name: 'three-profiles',
+      profiles: [
+        {
+          provider: 'claude',
+          model: 'claude-haiku-5-5',
+        },
+        {
+          provider: 'claude',
+          model: 'claude-sonnet-5-5',
+        },
+        {
+          provider: 'mock',
+        },
+      ],
+    });
+    async function delegate() {
+      let response = await handler({
+        method: 'tools/call',
+        params: {
+          name: 'delegate_task',
+          arguments: {
+            cwd: root,
+            prompt: 'go on',
+            context_mode: 'off',
+            resource_group: 'three-profiles',
+            session_id: SESSION,
+          },
+        },
+      }, {});
+      let task = getTask(response.structuredContent?.taskId);
+      assert.ok(task, response.content[0].text);
+      for (let i = 0; i < 500 && ['running', 'queued'].includes(task.status); i += 1) await new Promise(resolve => setTimeout(resolve, 20));
+      return task;
+    }
+
+    let dir = getPortalStatePath('conversation-archive');
+    let archive = path.join(dir, fs.readdirSync(dir).find(name => name.endsWith('.tar.zst')));
+    let packed = fs.readFileSync(archive);
+    fs.writeFileSync(archive, 'damaged');
+    let failed = await delegate();
+    assert.equal(failed.status, 'error');
+    assert.match(failed.error, /^Nothing was started: .* could not be unpacked\. Its archive is kept\./);
+    assert.equal(failed.sessionId, SESSION);
+    assert.deepEqual(started(), []);
+    assert.deepEqual(failed.liveEvents.filter(event => event.type === 'provider_fallback'), []);
+
+    fs.writeFileSync(archive, packed);
+    let resumed = await delegate();
+    assert.equal(resumed.status, 'done');
+    assert.equal(resumed.result.response, 'resumed');
+    assert.deepEqual(started(), [{
+      resumed: true,
+      found: true,
+    }]);
   });
 
   it('goes on with the packed one when a fragment is in its place, and says so', async () => {

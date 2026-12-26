@@ -2,9 +2,22 @@ import { getTask, pushTaskEvent } from '../tools/results.js';
 import { runClaudeStreaming } from './claude-runner.js';
 import { conversationFolders, earlierArchives, restoreConversation } from './conversation-archive.js';
 
+function endedBefore(sessionId, exitCode, error) {
+  return {
+    sessionId,
+    response: '',
+    stats: null,
+    toolCalls: [],
+    toolResults: [],
+    errors: [error],
+    exitCode,
+    totalEvents: 0,
+  };
+}
+
 /**
- * Runs one Claude Code turn. A conversation that was packed is unpacked first. When that fails, the turn starts all
- * the same: without its conversation file the CLI reports the session as missing, and the runner starts a fresh one.
+ * Runs one Claude Code turn. A conversation that was packed is unpacked first. When that fails, nothing starts: a fresh
+ * session would go on without what it is asked about, and the archive stays for a later attempt.
  *
  * @param {Parameters<typeof runClaudeStreaming>[0]} options
  * @returns {Promise<object>}
@@ -27,20 +40,16 @@ export async function runClaudeConversation(options) {
       say(`The saved conversation of Claude session ${sessionId} lacks turns that are in another archive or were packed before, so they can be missing in this run. Both are kept.`);
     }
   } catch (error) {
-    console.error(`[agent-pool] Packed session ${sessionId} was not restored: ${error.message}`);
-    say(`The packed conversation of Claude session ${sessionId} could not be restored: ${error.message}. The run goes on with what is in its place, or starts a fresh session.`);
+    let reason = `Nothing was started: the packed conversation of Claude session ${sessionId} could not be unpacked. Its archive is kept. ${error.message}`;
+    console.error(`[agent-pool] ${reason}`);
+    say(reason);
+    return {
+      ...endedBefore(sessionId, 1, reason),
+      unpackFailed: true,
+    };
   }
   // Unpacking takes time, and the task can be stopped meanwhile.
   let task = taskId ? getTask(taskId) : null;
-  if (task && task.status !== 'running') return {
-    sessionId,
-    response: '',
-    stats: null,
-    toolCalls: [],
-    toolResults: [],
-    errors: ['The task ended before its conversation was unpacked.'],
-    exitCode: null,
-    totalEvents: 0,
-  };
+  if (task && task.status !== 'running') return endedBefore(sessionId, null, 'The task ended before its conversation was unpacked.');
   return runClaudeStreaming(options);
 }
