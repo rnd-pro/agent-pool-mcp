@@ -474,6 +474,17 @@ export function isRateLimitDiagnostic(text) {
   return HTTP_THROTTLE.test(text) || USAGE_LIMIT.test(text) || QUOTA_ERROR.test(text) || RATE_LIMIT_STATUS.test(text);
 }
 
+/**
+ * The text from the first limit or overload it names, or null.
+ * @param {string} text
+ * @returns {string|null}
+ */
+export function limitExcerpt(text) {
+  let found = [HTTP_OVERLOAD, OVERLOAD_ERROR, HTTP_THROTTLE, USAGE_LIMIT, QUOTA_ERROR, RATE_LIMIT_STATUS]
+    .map(pattern => text.search(pattern)).filter(index => index >= 0);
+  return found.length ? text.slice(Math.min(...found)) : null;
+}
+
 // Counted in local wall-clock minutes, so midnight and a clock change need no case of their own.
 function clockWaitMs([, day, year, clock, hour, minute, half], now) {
   if (day) return Date.parse(`${day}, ${year} ${clock}`) + CLOCK_MARGIN_MS - now;

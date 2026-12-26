@@ -264,3 +264,19 @@ it('shortens stderr texts and takes the task secret out of them', () => {
   assert.ok(result.errors.join('').length <= 2000);
   assert.doesNotMatch(JSON.stringify(result), new RegExp(secret));
 });
+
+it('sees a limit behind the shortened text, and shortens and redacts error events too', () => {
+  let secret = 'task-secret-value';
+  let noise = 'Error: something noisy happened\n'.repeat(200);
+  let limited = snapshot(`${noise}Error: HTTP 429 Too Many Requests\n${noise}`, { code: 1 }, EVENTS.slice(0, 2));
+  assert.equal(limited.errors.length, 2);
+  assert.match(limited.errors[1], /^HTTP 429/);
+  assert.ok(limited.errors.every(text => text.length <= 2000));
+  assert.equal(recordRateLimitFromResult(limited, 'codex'), true);
+  let message = `refused ${secret} ${'x'.repeat(1e5)}`;
+  let event = snapshot('', { code: 1, taskSecret: secret }, [{ type: 'turn.failed', message }]);
+  failed(event);
+  assert.match(event.errors[0], /^refused \[redacted\]/);
+  assert.ok(event.errors.join('').length <= 2000);
+  assert.doesNotMatch(JSON.stringify(event), new RegExp(secret));
+});

@@ -2,7 +2,7 @@
  * Task notifications, partial results and final diagnostics from Codex's JSONL event stream.
  * @module agent-pool/runner/codex-stream-events
  */
-import { reportedLimit } from './process-manager.js';
+import { limitExcerpt, reportedLimit } from './process-manager.js';
 import { sessionDiagnostics } from './session-stream.js';
 import { codexBilling, readTurnRecords, responseTokens } from './codex-turn.js';
 import { privateSessionField } from '../tools/session-fields.js';
@@ -101,12 +101,20 @@ function workflowMarker(text) {
   return [...matches].at(-1)?.[1].toLowerCase() ?? null;
 }
 
+// Shortened for display. A limit named beyond that keeps an entry of its own, so the provider is still held back.
+function boundedErrors(text, code, taskSecret) {
+  let shown = sessionDiagnostics(text, code, taskSecret);
+  let limit = limitExcerpt(text);
+  if (limit && !limitExcerpt(shown.join())) shown.push(...sessionDiagnostics(limit, code, taskSecret));
+  return shown;
+}
+
 function settlement(events, records, startedAt, threadId, exit, tools) {
   let { code, signal = null, timeout = null, stderrData = '', taskSecret } = exit;
   let evidence = invocationEvidence(records, startedAt, threadId);
   let turn = finalTurn(events);
   if (evidence.turnId) turn.id = evidence.turnId;
-  let errors = extractErrors(events);
+  let errors = extractErrors(events).flatMap(text => boundedErrors(text, code, taskSecret));
   // A run limit only cleaned up a process that had completed its turn.
   let answered = Boolean(timeout) && turn.status === 'completed';
   let clean = answered || (code === 0 && !signal && !timeout);
@@ -117,7 +125,7 @@ function settlement(events, records, startedAt, threadId, exit, tools) {
     errors.push('Codex did not complete a turn with a final assistant response.');
   }
   let diagnostics = classifyDiagnostics(stderrData, evidence, clean && !errors.length);
-  errors.push(...sessionDiagnostics(diagnostics.errors.join('\n'), code, taskSecret));
+  errors.push(...boundedErrors(diagnostics.errors.join('\n'), code, taskSecret));
   if (!clean && !errors.length) {
     errors.push(`Codex exited with code ${code}. Check the CLI configuration.`);
   }
