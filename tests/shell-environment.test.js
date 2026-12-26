@@ -1,9 +1,10 @@
 // What the shells of an agent run see: a stub of each provider CLI records its arguments and environment, and starts a
-// shell the way the CLI does (Claude Code: CLAUDE_ENV_FILE before the command; Codex: shell_environment_policy.filters;
+// shell the way the CLI does (Claude Code: CLAUDE_ENV_FILE before the command; Codex: shell_environment_policy.set;
 // Kimi Code: its own environment). Every path is a temporary folder of the test.
 import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -43,8 +44,11 @@ const SHELLS = {
     return JSON.parse(shell.stdout);
   },
   codex: ({ args, env }) => {
-    let excluded = args.map(arg => /^shell_environment_policy\.filters\.(\w+)="exclude"$/.exec(arg)?.[1]).filter(Boolean);
-    return Object.fromEntries(Object.entries(env).filter(([name]) => !excluded.includes(name)));
+    let set = args.map(arg => /^shell_environment_policy\.set\.(\w+)=""$/.exec(arg)?.[1]).filter(Boolean);
+    return {
+      ...env,
+      ...Object.fromEntries(set.map(name => [name, ''])),
+    };
   },
   kimi: ({ env }) => env,
 };
@@ -171,9 +175,9 @@ describe('the shells of an agent run', () => {
   }
 
   it('Claude Code and Codex keep the paths for themselves, their hooks and MCP servers', async () => {
-    for (let provider of ['claude', 'codex']) {
+    for (let [provider, home] of [['claude', 'CLAUDE_CONFIG_DIR'], ['codex', 'CODEX_HOME']]) {
       let { env } = await launch(provider);
-      for (let name of ['PORTAL_STATE_DIR', 'AGENT_POOL_PROFILE_DIR', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME']) {
+      for (let name of ['PORTAL_STATE_DIR', 'AGENT_POOL_PROFILE_DIR', home]) {
         assert.equal(env[name], process.env[name], `${provider} ${name}`);
       }
     }
@@ -186,6 +190,21 @@ describe('the shells of an agent run', () => {
     let shellEnv = SHELLS.claude(await launch('claude'));
     assert.equal(shellEnv.OWN_SETTING, 'kept');
     assert.equal(shellEnv.PORTAL_STATE_DIR, undefined);
+    assert.equal(shellEnv.CLAUDE_ENV_FILE, own, 'a run started from this shell finds the script of the user again');
+
+    // A pool that Claude Code starts as an MCP server has the environment of the process, not of its shells.
+    Object.assign(process.env, (await launch('claude')).env);
+    assert.equal(SHELLS.claude(await launch('claude')).OWN_SETTING, 'kept');
+  });
+
+  it('Codex leaves the other rules of the shell policy to the configuration of the user', async () => {
+    let { args, env } = await launch('codex');
+    let policy = args.filter(arg => arg.startsWith('shell_environment_policy'));
+    assert.ok(policy.length);
+    // Filters replace an `exclude` or `include_only` list of the user, so what it hides would be visible.
+    for (let arg of policy) assert.match(arg, /^shell_environment_policy\.set\.\w+=""$/);
+    // Empty is not the default for each of them, so they are not there at all.
+    for (let name of ['CLAUDE_CONFIG_DIR', 'KIMI_CODE_HOME']) assert.equal(env[name], undefined);
   });
 
   it('a command with paths or a home of its own does not reach the ledger of the installation', async () => {
@@ -222,11 +241,105 @@ describe('the shells of an agent run', () => {
   it('a lost reference stops agent-pool op instead of opening a second ledger', async () => {
     let shellEnv = SHELLS.claude(await launch('claude'));
     let status = op(shellEnv, ['status'], {
-      [RUN_HOST_ENV]: path.join(dir, 'missing.json'),
+      [RUN_HOST_ENV]: path.join(path.dirname(shellEnv[RUN_HOST_ENV]), 'missing.json'),
     });
     assert.equal(status.status, 2);
     assert.match(status.stderr, /cannot be read/);
   });
+
+  it('keeps the reference in a private folder outside the temporary and the working folder', async () => {
+    let { env } = await launch('claude');
+    let folder = path.dirname(env[RUN_HOST_ENV]);
+    assert.equal(folder, path.join(os.homedir(), '.config', 'agent-pool', 'run-host'));
+    assert.equal(fs.statSync(folder).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(env[RUN_HOST_ENV]).mode & 0o777, 0o600);
+    assert.equal(path.dirname(env.CLAUDE_ENV_FILE), path.join(import.meta.dirname, '..', 'src', 'runner'));
+  });
+
+  it('refuses a changed or linked reference, and a new launch replaces it', async () => {
+    let launched = await launch('claude');
+    let file = launched.env[RUN_HOST_ENV];
+    let original = fs.readFileSync(file, 'utf8');
+    let status = () => op(SHELLS.claude(launched), ['status']);
+    assert.equal(status().status, 0);
+
+    fs.writeFileSync(file, JSON.stringify({
+      ...JSON.parse(original),
+      PATH: dir,
+    }));
+    assert.equal(status().status, 2);
+    await launch('claude');
+    assert.equal(fs.readFileSync(file, 'utf8'), original);
+
+    let elsewhere = path.join(dir, 'elsewhere.json');
+    fs.renameSync(file, elsewhere);
+    fs.symlinkSync(elsewhere, file);
+    assert.equal(status().status, 2);
+    await launch('claude');
+    assert.equal(fs.lstatSync(file).isFile(), true);
+    assert.equal(status().status, 0);
+  });
+
+  it('takes only absolute ledger paths from a reference', () => {
+    let folder = path.join(os.homedir(), '.config', 'agent-pool', 'run-host');
+    let content = JSON.stringify({
+      PATH: dir,
+      PORTAL_STATE_DIR: live,
+      PORTAL_CONFIG_PATH: 'relative.json',
+      AGENT_POOL_LEDGER_DIR: 7,
+    });
+    let file = path.join(folder, `${crypto.createHash('sha256').update(content).digest('hex')}.json`);
+    fs.mkdirSync(folder, {
+      recursive: true,
+      mode: 0o700,
+    });
+    fs.writeFileSync(file, content, {
+      mode: 0o600,
+    });
+    let script = `
+      let { adoptRunHost } = await import(${JSON.stringify(new URL('../src/runner/shell-environment.js', import.meta.url).href)});
+      let env = { ${RUN_HOST_ENV}: ${JSON.stringify(file)} };
+      adoptRunHost(env);
+      console.log(JSON.stringify(env));
+    `;
+    let run = spawnSync(NODE, ['--input-type=module', '-e', script], {
+      encoding: 'utf8',
+    });
+    assert.deepEqual(JSON.parse(run.stdout), {
+      [RUN_HOST_ENV]: file,
+      PORTAL_STATE_DIR: live,
+    }, run.stderr);
+  });
+
+  for (let [label, spoil] of [
+    ['open to others', folder => fs.chmodSync(folder, 0o777)],
+    ['a link', (folder) => {
+      fs.renameSync(folder, `${folder}-real`);
+      fs.symlinkSync(`${folder}-real`, folder);
+    }],
+  ]) {
+    it(`a folder that is ${label}: the run starts without the paths, and agent-pool op stops`, async (t) => {
+      let folder = path.dirname((await launch('claude')).env[RUN_HOST_ENV]);
+      t.after(() => {
+        for (let name of [folder, `${folder}-real`]) {
+          fs.rmSync(name, {
+            recursive: true,
+            force: true,
+          });
+        }
+      });
+      spoil(folder);
+      let logged = t.mock.method(console, 'error', () => {});
+      for (let provider of Object.keys(RUNNERS)) {
+        let shellEnv = SHELLS[provider](await launch(provider));
+        assert.doesNotMatch(Object.values(shellEnv).join('\n'), /live-state|live-profile/);
+        let status = op(shellEnv, ['status']);
+        assert.equal(status.status, 2);
+        assert.match(status.stderr, /must be a real folder of this user/);
+      }
+      assert.ok(logged.mock.calls.some(call => /agent-pool op will not work/.test(call.arguments[0])));
+    });
+  }
 
   it('an isolated run drops the reference together with the paths', () => {
     for (let name of [...HARNESS_PATH_VARIABLES, RUN_HOST_ENV]) assert.ok(HARNESS_CLEAR_VARIABLES.includes(name));
