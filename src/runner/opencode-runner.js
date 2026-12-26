@@ -4,7 +4,7 @@ import {
   setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr,
 } from '../tools/results.js';
 import { readSessionStream, sessionDiagnostics } from './session-stream.js';
-import { runWithSessionRecovery } from './missing-session.js';
+import { reportResumeFailure, runSessionAttempt } from './missing-session.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import { createOpenCodeEnv, cleanupTmpConfig, createProviderRuntimeEnv } from './provider-config.js';
@@ -167,7 +167,7 @@ function normalizeEvent(ev) {
  * @returns {Promise<object>}
  */
 export function runOpencodeStreaming(options) {
-  return runWithSessionRecovery('OpenCode', options, runOpencodeAttempt);
+  return runSessionAttempt('OpenCode', options, runOpencodeAttempt);
 }
 
 function runOpencodeAttempt({
@@ -375,7 +375,7 @@ function runOpencodeAttempt({
 
       if (resolved) {
         // Was already resolved via soft timeout — update final result
-        if (taskId) updateTaskResult(taskId, result);
+        if (taskId) updateTaskResult(taskId, reportResumeFailure(result, 'opencode', sessionId));
         return;
       }
 

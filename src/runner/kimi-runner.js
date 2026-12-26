@@ -5,7 +5,7 @@ import {
   setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr,
 } from '../tools/results.js';
 import { readSessionStream, sessionDiagnostics } from './session-stream.js';
-import { runWithSessionRecovery } from './missing-session.js';
+import { reportResumeFailure, runSessionAttempt } from './missing-session.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import {
@@ -80,7 +80,7 @@ function normalizeKimiEvent(ev) {
  * @returns {Promise<object>}
  */
 export function runKimiStreaming(options) {
-  return runWithSessionRecovery('Kimi', options, runKimiAttempt);
+  return runSessionAttempt('Kimi', options, runKimiAttempt);
 }
 
 function runKimiAttempt({
@@ -250,7 +250,7 @@ function runKimiAttempt({
       };
 
       if (resolved) {
-        if (taskId) updateTaskResult(taskId, result);
+        if (taskId) updateTaskResult(taskId, reportResumeFailure(result, 'kimi', sessionId));
         return;
       }
 

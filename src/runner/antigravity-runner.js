@@ -10,7 +10,7 @@ import { createAntigravityEnv, cleanupTmpConfig, createProviderRuntimeEnv } from
 import { resolvePortalUrl } from './url-resolver.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { withTeamInstructions } from './team-instructions.js';
-import { sessionDiagnostic, startFreshSessionOnMissing } from './missing-session.js';
+import { sessionDiagnostic, reportResumeFailure } from './missing-session.js';
 import { createAntigravityStreamNormalizer } from './antigravity-stream.js';
 import { antigravityRunControls, countAntigravityGuardRefusals } from './antigravity-run-guard.js';
 import { readModelRouting } from './model-routing.js';
@@ -258,7 +258,6 @@ function buildRunResult({
 
 export function runAntigravityStreaming({
   prompt,
-  fallbackPrompt = null,
   cwd,
   model,
   approvalMode,
@@ -273,7 +272,6 @@ export function runAntigravityStreaming({
   teamInstructions = null,
   runContext = null,
   hardTimeoutSeconds = null,
-  resumeFallbackAttempted = false,
   route = null,
   runGuard = null,
 }) {
@@ -395,7 +393,7 @@ export function runAntigravityStreaming({
     // Only the CLI's own result line ends an answer; a later step starts the next one.
     let isAnswered = false;
     let violation = null;
-    let resumeOnly = Boolean(sessionId && !resumeFallbackAttempted);
+    let resumeOnly = Boolean(sessionId);
     // The answer text streamed so far: the response of a run that ends before its result line.
     let deltaText = '';
 
@@ -594,41 +592,10 @@ export function runAntigravityStreaming({
         end: runLimitRecord(watchdog, signal, isAnswered, limitSteps),
       });
       if (exitedAt !== null) result.exitedAt = exitedAt;
-      if (!resolved && startFreshSessionOnMissing({
-        taskId,
-        sessionId,
-        resumeFallbackAttempted,
-        result,
-        missing: resumeOnly && result.exitCode > 0 && !plainText.trim() && result.errors.length > 0
+      reportResumeFailure(result, 'antigravity', sessionId, resumeOnly && result.exitCode > 0 && !plainText.trim() && result.errors.length > 0
           && result.errors.every(message =>
-            sessionDiagnostic(message) === `conversation "${sessionId}" not found`),
-        notice: `[RECOVER] Antigravity conversation ${sessionId} was not found; starting a fresh Antigravity conversation.`,
-      })) {
-        resolved = true;
-        runAntigravityStreaming({
-          prompt: fallbackPrompt ?? prompt,
-          fallbackPrompt,
-          cwd,
-          model,
-          approvalMode,
-          timeout,
-          sessionId: null,
-          taskId,
-          runner: runnerId,
-          policy,
-          includeDirs,
-          chat_id,
-          taskSecret,
-          teamInstructions,
-          runContext,
-          hardTimeoutSeconds,
-          route,
-          runGuard,
-          resumeFallbackAttempted: true,
-        }).then(resolve);
-        return;
-      }
-      clearWakes(controlFile);
+            sessionDiagnostic(message) === `conversation "${sessionId}" not found`));
+
       if (taskId && pendingFailure) {
         pushTaskEvent(taskId, { type: 'error', message: pendingFailure });
       }

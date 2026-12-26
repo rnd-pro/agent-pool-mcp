@@ -88,7 +88,7 @@ defaults to `~/.agent-portal/bench/shturman/`.
 
 ### Session reporting
 - **Launch**: a resumed run reports its session id when it spawns; a new run reports the id its stream names (Claude Code: the preset id at spawn, then its init event; Codex: the thread id). Kimi, OpenCode and Antigravity report the id the stream carries. Each id is sent to its task when it differs from the id last reported (`tools/results.js`, `setTaskSessionId`).
-- **Missing transcript**: a Claude Code, Codex or Antigravity resume whose session has no transcript starts one fresh session under a new id and records a `[RECOVER]` event (`runner/missing-session.js`). The fresh run sends `fallback_prompt` when the caller gives one, otherwise `prompt`; the Portal sends the full brief there, because a resume sends only a delta. A provider switch that drops the session sends the same brief. Kimi and OpenCode have no such fallback: their CLIs are not installed on the verification host, so no missing-session signal was measured.
+- **Failed resume**. Claude Code, Codex, Antigravity, Kimi and OpenCode return evidence through the existing task result. The caller owns the decision to recover. A soft timeout keeps the task running until the CLI settles. The first terminal result wins, including cancellation. See [Sessions](GUIDE.md#sessions).
 
 ### Process Management
 - **Detached Spawn**: Workers are spawned in their own process groups.

@@ -46,6 +46,11 @@ export async function runClaudeConversation(options) {
     return {
       ...endedBefore(sessionId, 1, reason),
       unpackFailed: true,
+      resumeFailure: {
+        provider: 'claude',
+        sessionId,
+        evidence: 'archive_error',
+      },
     };
   }
   // Unpacking takes time, and the task can be stopped meanwhile.

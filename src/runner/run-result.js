@@ -7,6 +7,7 @@ import { describeRunLimit } from './timeout-manager.js';
 export function isFailedRunResult(result) {
   if (!result) return true;
   if (result.softTimeout) return false;
+  if (result.resumeFailure) return true;
   if (Array.isArray(result.errors) && result.errors.length > 0) return true;
   if (result.answeredBeforeStop && result.response) return false;
   // A CLI can handle the stop at a limit and still exit with code 0.

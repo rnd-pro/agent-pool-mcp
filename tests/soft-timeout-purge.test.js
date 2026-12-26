@@ -40,19 +40,19 @@ describe('cleanup of soft-timed-out tasks', () => {
     removeTask(TASK_ID);
   });
 
-  it('keeps a soft-timed-out task while its worker pid is alive', () => {
+  it('keeps a soft-timed-out task after its worker process has ended, and purges it once it is settled', () => {
     softTimedOutTask();
+    let later = Date.now() + 60 * 60 * 1000;
 
-    purgeExpiredTasks(Date.now(), () => true);
-
+    purgeExpiredTasks(later);
     assert.equal(isListed(), true);
-  });
 
-  it('purges a soft-timed-out task once its worker pid is no longer alive', () => {
-    softTimedOutTask();
-
-    purgeExpiredTasks(Date.now(), () => false);
-
+    updateTaskResult(TASK_ID, {
+      exitCode: 0,
+      response: 'Answer',
+      errors: [],
+    });
+    purgeExpiredTasks(later);
     assert.equal(isListed(), false);
   });
 
@@ -78,7 +78,7 @@ describe('cleanup of soft-timed-out tasks', () => {
       outcome: outcome(null, 'soft', 'pending'),
     });
 
-    purgeExpiredTasks(Date.now(), () => false);
+    purgeExpiredTasks();
     updateTaskResult(TASK_ID, {
       exitCode: 0,
       errors: [],
