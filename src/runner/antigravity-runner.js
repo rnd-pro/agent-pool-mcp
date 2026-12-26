@@ -392,6 +392,8 @@ export function runAntigravityStreaming({
     let limitSteps = null;
     let normalizeEvent = createAntigravityStreamNormalizer();
     let pendingFailure = null;
+    // Only the CLI's own result line ends an answer; a later step starts the next one.
+    let isAnswered = false;
     let violation = null;
     let resumeOnly = Boolean(sessionId && !resumeFallbackAttempted);
     // The answer text streamed so far: the response of a run that ends before its result line.
@@ -432,6 +434,8 @@ export function runAntigravityStreaming({
       }
       let step = parsed.event === 'step_update' && parsed.step_update?.step_type === 'agent_response' ? parsed.step_update : null;
       deltaText += step?.text_delta ?? '';
+      if (parsed.event === 'result') isAnswered = parsed.result?.status !== 'ERROR' && !parsed.result?.error;
+      else if (parsed.event === 'step_update') isAnswered = false;
       if (
         parsed.event === 'result'
         || step?.state === 'DONE'
@@ -587,7 +591,7 @@ export function runAntigravityStreaming({
         resumed: Boolean(sessionId),
         violation,
         suspended,
-        end: runLimitRecord(watchdog, signal, events.at(-1)?.type === 'result', limitSteps),
+        end: runLimitRecord(watchdog, signal, isAnswered, limitSteps),
       });
       if (exitedAt !== null) result.exitedAt = exitedAt;
       if (!resolved && startFreshSessionOnMissing({

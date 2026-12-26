@@ -274,6 +274,19 @@ describe('the end of a run', () => {
     assert.equal(task.result.stopped, undefined);
   });
 
+  it('takes only the last result line of the CLI itself for a complete answer', async () => {
+    loadConfig().limits.hardTimeoutMultiplier = 0.001;
+    let next = print({ event: 'step_update', step_update: { step_type: 'agent_response', step_index: 2, state: 'IN_PROGRESS', text_delta: 'More' } });
+    for (let body of [print({ type: 'result', response: 'Printed by a tool' }), ANSWERED.agy + next]) {
+      stub('agy', body + HOLD);
+      let task = await run(PROFILES.agy);
+      assert.equal(task.status, 'error', body);
+      assert.match(task.error, /The run was stopped/);
+    }
+    stub('agy', `${ANSWERED.agy} console.log('Bye');${HOLD}`);
+    assert.equal((await run(PROFILES.agy)).status, 'done');
+  });
+
   // Silent until it is stopped: the soft timeout comes first, the run limit directly after it.
   async function runPastSoftTimeout(name, late) {
     stub(name, `process.on('SIGTERM', () => setTimeout(() => {\n${late}\n}, 300));${HOLD}`);
