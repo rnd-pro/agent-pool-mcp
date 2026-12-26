@@ -33,7 +33,7 @@ import { accessOfTaskScope, taskScopeOf } from './runner/agent-access.js';
 import { READ_DIRS_PROVIDER, readDirRefusal, readDirsIgnored, readDirsNotice } from './runner/read-dirs.js';
 import { mergeStringLists, runApprovalMode } from './runner/run-profile.js';
 import { narrowedToolList } from './runner/tool-record.js';
-import { describeRunLimit } from './runner/timeout-manager.js';
+import { isFailedRunResult, resultFailureReason } from './runner/run-result.js';
 import { unguardedWorkerRefusal } from './runner/worker-guard.js';
 import { getSlotLedger } from './runner/slot-ledger.js';
 import { getTaskSecretStore } from './runner/task-secret-store.js';
@@ -361,23 +361,6 @@ function makeProviderFailureResult(reason) {
     totalEvents: 0,
     softTimeout: false,
   };
-}
-
-function isFailedRunResult(result) {
-  if (!result) return true;
-  if (result.softTimeout) return false;
-  if (result.exitCode !== undefined && result.exitCode !== null && result.exitCode !== 0) return true;
-  return Array.isArray(result.errors) && result.errors.length > 0;
-}
-
-function resultFailureReason(result) {
-  if (result?.stopped) return describeRunLimit(result.stopped);
-  let error = Array.isArray(result?.errors) ? result.errors.find(Boolean) : null;
-  if (error) return String(error).split('\n')[0].slice(0, 220);
-  if (result?.exitCode !== undefined && result.exitCode !== null && result.exitCode !== 0) {
-    return `exit code ${result.exitCode}`;
-  }
-  return 'provider attempt failed';
 }
 
 function isUnknownOpenCodeModel(provider, effectiveModel, knownIds) {
@@ -1436,7 +1419,8 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       if (result) result.providerLimit = limited && refusal.reported ? { until: refusal.until } : undefined;
       let unsafeRetry = task?.status !== 'running' || (taskOpts.sessionId && task.pid)
         || result?.stopped || result?.suspended || (result?.response && !limited)
-        || result?.toolCalls?.length || result?.toolResults?.length;
+        || result?.toolCalls?.length || result?.toolResults?.length
+        || result?.outcome?.tools.length || result?.outcome?.process.code === null;
       if (unsafeRetry || !isFailedRunResult(result) || index >= routedProfiles.length - 1) {
         return result;
       }

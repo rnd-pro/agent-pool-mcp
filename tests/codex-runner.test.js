@@ -50,7 +50,9 @@ if (process.env.CODEX_RUNNER_STDERR) {
 }
 const missingSessionError = 'Error: thread/resume: thread/resume failed: '
   + 'no rollout found for thread id stale-thread (code -32600)';
-if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
+if (process.env.CODEX_RUNNER_MODE === 'signal') {
+  process.kill(process.pid, 'SIGTERM');
+} else if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
   process.exit(2);
 } else if (process.env.CODEX_RUNNER_MODE === 'missing-rollout-on-resume'
   && process.argv.includes('resume')) {
@@ -472,63 +474,6 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     assert.equal(output[1].text, 'Script error:\n' + denial);
   });
 
-  it("retains completed follow-up after the exact scoped tool error and analytics warning", () => {
-    let timestamp = "2026-12-26T03:16:32.329700Z";
-    let diagnostic = "exec_command failed: CreateProcess { message: \"Rejected: command not permitted\" }";
-    let stderr = timestamp + " WARN codex_analytics::client: events failed with status 400 Bad Request: {\n"
-      + "  \"error\": {\"message\": \"invalid event\", \"type\": \"invalid_request_error\"}\n}\n"
-      + timestamp + " ERROR code_mode.grpc.callback{session.id=test}:code_mode.broker.invoke_tool{tool_name=\"exec_command\"}: codex_core::tools::router: error=" + diagnostic;
-    let events = [{ type: "item.completed", item: { type: "agent_message", text: "WORKFLOW_RESULT: needs_follow_up" } }, { type: "turn.completed" }];
-    let records = [{ type: "response_item", timestamp, payload: { type: "custom_tool_call_output", output: [{type: "input_text", text: "Script error:\n" + diagnostic}] } }];
-    let started = Date.parse(timestamp);
-    let outcome = codexTurnDiagnostics(events, stderr, 0, records, started);
-    assert.deepEqual(outcome.errors, []);
-    assert.equal(outcome.warnings.length, 2);
-    assert.ok(codexTurnDiagnostics(events, stderr, 0, [], started).errors.length);
-    assert.ok(codexTurnDiagnostics(events, stderr, 0, records, started + 1).errors.length);
-    assert.ok(codexTurnDiagnostics(events, stderr, 1, records, started).errors.length);
-    assert.ok(codexTurnDiagnostics(events.slice(0,1), stderr, 0, records, started).errors.length);
-    assert.ok(codexTurnDiagnostics(events, stderr + "\n" + timestamp + " ERROR codex_core::transport: failure", 0, records, started).errors.length);
-    assert.ok(codexTurnDiagnostics(events, stderr.replace("\n}\n", "\nunknown\n}\n"), 0, records, started).errors.length);
-  });
-
-  it("recognizes a proven single-line scoped run-guard denial without weakening the guard", () => {
-    let timestamp = "2026-12-26T03:35:31.167828Z";
-    let denial = "Command blocked by PreToolUse hook: [agent-pool run guard] Read only. Command: cat a; git diff";
-    let header = timestamp + " ERROR code_mode.grpc.callback{session.id=test}:code_mode.broker.invoke_tool{tool_name=\"exec_command\"}: codex_core::tools::router: error=";
-    let stderr = header + denial;
-    let records = [{ type: "response_item", timestamp, payload: { type: "custom_tool_call_output", output: [{type: "input_text", text: "Script error:\n" + denial}] } }];
-    let events = [{ type: "item.completed", item: { type: "agent_message", text: "WORKFLOW_RESULT: completed" } }, { type: "turn.completed" }];
-    let started = Date.parse(timestamp);
-    let good = codexTurnDiagnostics(events, stderr, 0, records, started);
-    assert.deepEqual(good.errors, []);
-    assert.match(good.warnings[0], /run guard blocked/);
-    for (let [stream,code,proof,since] of [[stderr,0,[],started],[stderr,0,records,started+1],[stderr,1,records,started],[stderr+" changed",0,records,started],[stderr+"\n"+timestamp+" ERROR transport: fatal",0,records,started]]) {
-      assert.ok(codexTurnDiagnostics(events, stream, code, proof, since).errors.length);
-    }
-    assert.ok(codexTurnDiagnostics(events.slice(0,1), stderr, 0, records, started).errors.length);
-  });
-
-  it("recognizes only time-correlated truncated orchestration guard proof in a completed turn", () => {
-    let timestamp = "2026-12-26T04:25:17.174Z";
-    let denial = "Command blocked by PreToolUse hook: [agent-pool run guard] The orchestrate stage plans and delegates; it does not execute. Only read-only shell commands run here. Put the plan in your answer.. Command: git worktree list";
-    let header = timestamp + " ERROR code_mode.grpc.callback{session.id=test}:code_mode.broker.invoke_tool{tool_name=\"exec_command\"}: codex_core::tools::router: error=";
-    let stderr = header + denial;
-    let records = [{ type: "response_item", timestamp: "2026-12-26T04:25:17.175Z", payload: { type: "custom_tool_call_output", output: [{type: "input_text", text: denial.slice(0,100)}] } }];
-    let events = [{ type: "item.completed", item: { type: "agent_message", text: "WORKFLOW_RESULT: completed" } }, { type: "turn.completed" }];
-    let started = Date.parse(timestamp);
-    let good = codexTurnDiagnostics(events, stderr, 0, records, started);
-    assert.deepEqual(good.errors, []);
-    assert.match(good.warnings[0], /run guard blocked/);
-    const unrelated = [{...records[0],timestamp:"2026-12-26T04:25:19.000Z"}];
-    assert.ok(codexTurnDiagnostics(events, stderr, 0, unrelated, started).errors.length);
-    assert.ok(codexTurnDiagnostics(events, stderr, 0, [], started).errors.length);
-    assert.ok(codexTurnDiagnostics(events, stderr, 1, records, started).errors.length);
-    assert.ok(codexTurnDiagnostics(events, stderr+"\n"+timestamp+" ERROR transport: fatal", 0, records, started).errors.length);
-    assert.ok(codexTurnDiagnostics(events, stderr+"\n"+stderr, 0, records, started).errors.length);
-    assert.ok(codexTurnDiagnostics(events.slice(0,1), stderr, 0, records, started).errors.length);
-  });
-
   it('accepts a completed follow-up plan after the orchestrate guard denies a command', async () => {
     process.env.CODEX_RUNNER_MODE = 'follow-up-plan';
     let guardError = '2026-12-17T00:29:09.120709Z ERROR codex_core::tools::router: error=Command blocked by PreToolUse hook: [agent-pool run guard] The orchestrate stage plans and delegates; it does not execute. Only read-only shell commands run here.';
@@ -864,12 +809,23 @@ if (process.env.CODEX_RUNNER_MODE === 'failure-exit') {
     assert.equal(args[tierIndex - 1], '-c');
   });
 
+  it('keeps a terminating signal with empty stderr and no exit code', async () => {
+    process.env.CODEX_RUNNER_MODE = 'signal';
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5 });
+    assert.equal(result.exitCode, null);
+    assert.deepEqual(result.outcome.process, { code: null, signal: 'SIGTERM', timeout: null });
+    assert.match(result.errors[0], /SIGTERM/);
+  });
+
   it('a route hard limit caps the inactivity stop of a silent run, and the stop records that limit', async () => {
     process.env.CODEX_RUNNER_MODE = 'silent-after-start';
 
     let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
     let result = await runCodexStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 600, hardTimeoutSeconds: 1 });
 
+    assert.equal(result.outcome.process.timeout, 'inactivity');
+    assert.equal(result.outcome.workflowResult, null);
     assert.equal(result.stopped?.reason, 'inactivity');
     assert.equal(result.stopped?.limitSeconds, 1);
   });

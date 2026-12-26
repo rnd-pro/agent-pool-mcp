@@ -18,7 +18,7 @@ function sessionResult(taskId, entry) {
   if (entry?.result && ['done', 'error'].includes(status)) {
     for (let key of [
       'response', 'errors', 'warnings', 'exitCode', 'toolCalls', 'toolResults', 'stats', 'effortCheck',
-      'routeViolation', 'routeCheck', 'suspended', 'projectTransactions',
+      'routeViolation', 'routeCheck', 'suspended', 'projectTransactions', 'outcome',
     ]) {
       if (entry.result[key] !== undefined) result[key] = entry.result[key];
     }
