@@ -749,7 +749,7 @@ if (process.env.CODEX_RUNNER_MODE === 'signal') {
     }
   });
 
-  it('falls back to a fresh Codex thread when resume rollout is missing', async () => {
+  it('reports the missing Codex rollout and keeps the original scope without replay', async () => {
     let argsFile = path.join(tmpDir, 'args-missing-rollout.json');
     let envFile = path.join(tmpDir, 'env-missing-rollout.json');
     process.env.CODEX_RUNNER_ARGS_FILE = argsFile;
@@ -769,16 +769,13 @@ if (process.env.CODEX_RUNNER_MODE === 'signal') {
       timeout: 5,
     });
 
-    assert.equal(result.exitCode, 0);
-    assert.equal(result.sessionId, 'thread-test');
-    assert.equal(result.response, 'Codex response');
-
+    assert.ok(result.exitCode > 0);
+    assert.deepEqual(result.resumeFailure, { provider: 'codex', sessionId: 'stale-thread', evidence: 'missing_reported' });
     let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
-    assert.deepEqual(args.slice(0, 7), [
-      '-a', 'never', 'exec', '--json', '--skip-git-repo-check', '-s', 'workspace-write',
-    ]);
-    assert.equal(args.includes('stale-thread'), false);
-    assert.equal(args.at(-1), 'FULL-BRIEF', 'the fresh thread receives the fallback brief');
+    assert.equal(args[3], 'resume');
+    assert.ok(args.includes('stale-thread'));
+    assert.ok(args.includes('sandbox_mode="workspace-write"'));
+    assert.match(args.at(-1), /continue$/);
     assert.equal(JSON.parse(fs.readFileSync(envFile, 'utf8')).taskIdentityPreserved, true);
     assert.ok(args.some(arg => arg.includes(
       'env_http_headers={"X-Agent-Portal-Task-Secret"="AGENT_PORTAL_TASK_SECRET"}',

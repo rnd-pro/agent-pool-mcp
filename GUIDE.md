@@ -101,13 +101,17 @@ delegate_task_readonly({
 ## Sessions
 Manage provider sessions. Use `session_id` with `delegate_task` when a provider supports resuming.
 
-Kimi and OpenCode can start one fresh session if a resume fails with an explicit
-missing-session error for the requested ID before any work begins. The retry
-uses the full fallback prompt when supplied and keeps the same task permissions,
-model and limits. An ambiguous error, timeout, tool call or partial response
-prevents an automatic replay. The task records the recovery and new session ID.
-A read-only orchestration run can use the board action `complete_card` only
-for its own card with an open completion decision. This action does not commit files.
+Each request attempts the specified conversation once. A failed resume can
+return `result.resumeFailure` with the provider, requested `sessionId` and
+evidence. `missing_reported` means the provider reported that exact session
+missing before work began. `archive_error` means the saved conversation could
+not be restored. `uncertain` requires investigation. Check the prior transcript,
+work and artifacts before deciding how to continue. A `fallback_prompt` cannot
+authorize another launch.
+
+A board recovery attempt permits one provider start. A retry of the original
+session must still match the current resource group and permissions. Read-only
+diagnostic turns may inspect the board and return their decision.
 
 **Example:**
 list_sessions({ cwd: "/project" })

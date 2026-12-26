@@ -1032,7 +1032,12 @@ describe('read-only stage guard (configurable, off by default)', () => {
     assert.equal(claudeRunGuard({ stage: 'audit' }, configured).readOnly, true);
     assert.equal(claudeRunGuard({ stage: 'execute' }, configured).readOnly, false);
     assert.equal(claudeRunGuard({ stage: 'audit', readOnly: true }, policy).readOnly, true);
-    assert.equal(claudeRunGuard({ stage: 'orchestrate', readOnly: true }, policy).readOnly, false, 'orchestrate keeps its stricter guard');
+    let diagnostic = claudeRunGuard({ stage: 'orchestrate', readOnly: true }, policy);
+    assert.ok(diagnostic.readOnly && diagnostic.orchestrateOnly);
+    assert.match(decideToolUse({ tool_name: 'Bash', tool_input: { command: 'npm test' } }, diagnostic), /orchestrate/);
+    assert.match(decideToolUse({
+      tool_name: 'mcp__portal__workflow_board', tool_input: { action: 'decompose' },
+    }, diagnostic), /read-only/);
   });
 
   it('removes the edit tools and hooks edits, MCP tools and the shell', () => {

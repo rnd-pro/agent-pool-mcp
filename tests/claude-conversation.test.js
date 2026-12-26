@@ -94,12 +94,12 @@ console.log(JSON.stringify(resumed && !found
     assert.match(notices.join('\n'), /was unpacked/);
   });
 
-  it('says why and starts a fresh session when the archive is damaged', async () => {
+  it('reports a damaged archive without launching Claude', async () => {
     let dir = getPortalStatePath('conversation-archive');
     for (let name of fs.readdirSync(dir)) if (name.endsWith('.tar.zst')) fs.writeFileSync(path.join(dir, name), 'damaged');
     let result = await run();
-    assert.equal(result.response, 'fresh');
-    assert.deepEqual(started().map(launch => launch.resumed), [true, false]);
+    assert.equal(result.resumeFailure.evidence, 'archive_error');
+    assert.deepEqual(started(), []);
     assert.match(notices[0], /could not be restored/);
   });
 

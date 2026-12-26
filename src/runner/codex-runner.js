@@ -3,7 +3,7 @@ import { killGroup, trackChild, untrackChild } from './process-manager.js';
 import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { codexRunControls } from './codex-run-guard.js';
-import { sessionDiagnostic, startFreshSessionOnMissing } from './missing-session.js';
+import { sessionDiagnostic, reportResumeFailure } from './missing-session.js';
 import { createProcessWatchdog, runLimitRecord } from './timeout-manager.js';
 import { createProviderRuntimeEnv } from './provider-config.js';
 import { resolvePortalUrl } from './url-resolver.js';
@@ -79,12 +79,9 @@ function isMissingRollout(result, sessionId) {
 }
 
 /**
- * Runs one Codex turn as a child process. A resumed thread with no rollout restarts once in a fresh thread,
- * sending `fallbackPrompt` when the caller gives one.
- *
+ * Runs one codex turn and reports failed resumes to the caller.
  * @param {object} options
- * @param {string} options.prompt the task text sent to the fresh thread when no fallbackPrompt is given
- * @param {string|null} [options.fallbackPrompt] the brief a fresh thread receives after a missing rollout
+ * @param {string} options.prompt
  * @param {string} options.cwd
  * @param {string|null} [options.model]
  * @param {string|null} [options.reasoningEffort]
@@ -97,12 +94,11 @@ function isMissingRollout(result, sessionId) {
  * @param {string|null} [options.taskSecret]
  * @param {string|null} [options.teamInstructions]
  * @param {object|null} [options.runContext]
- * @param {boolean} [options.resumeFallbackAttempted] true when this run is already the fresh retry
  * @param {number|null} [options.hardTimeoutSeconds]
  * @param {object|null} [options.runGuard]
  * @returns {Promise<object>} the run result
  */
-export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, reasoningEffort, serviceTier, approvalMode, timeout, sessionId, taskId, chat_id, taskSecret, teamInstructions = null, runContext = null, resumeFallbackAttempted = false, hardTimeoutSeconds = null, runGuard = null }) {
+export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, serviceTier, approvalMode, timeout, sessionId, taskId, chat_id, taskSecret, teamInstructions = null, runContext = null, hardTimeoutSeconds = null, runGuard = null }) {
   return new Promise((resolve, reject) => {
     let normalizedReasoningEffort;
     let normalizedServiceTier;
@@ -364,35 +360,7 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
       // The effort the run really used comes from Codex's session file (the JSON stream does not carry it).
       result.effortCheck = effortCheck(normalizedReasoningEffort, readCodexEffectiveEffort(result.sessionId));
 
-      if (!resolved && startFreshSessionOnMissing({
-        taskId,
-        sessionId,
-        resumeFallbackAttempted,
-        result,
-        missing: isMissingRollout(result, sessionId),
-        notice: '[RECOVER] Codex resume session was missing; retrying in a fresh Codex thread.',
-      })) {
-        resolved = true;
-        runCodexStreaming({
-          prompt: fallbackPrompt ?? prompt,
-          cwd,
-          model,
-          reasoningEffort,
-          serviceTier,
-          approvalMode,
-          timeout,
-          sessionId: null,
-          taskId,
-          chat_id,
-          taskSecret,
-          teamInstructions,
-          runContext,
-          resumeFallbackAttempted: true,
-          hardTimeoutSeconds,
-          runGuard,
-        }).then(resolve, reject);
-        return;
-      }
+      reportResumeFailure(result, 'codex', sessionId, isMissingRollout(result, sessionId));
 
       if (resolved) {
         if (taskId && provisional) updateTaskResult(taskId, result);

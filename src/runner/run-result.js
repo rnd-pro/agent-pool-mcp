@@ -7,6 +7,7 @@ import { describeRunLimit } from './timeout-manager.js';
 export function isFailedRunResult(result) {
   if (!result) return true;
   if (result.softTimeout) return false;
+  if (result.resumeFailure || (result.exitCode === null && !result.suspended)) return true;
   if (result.outcome) {
     let { process, turn } = result.outcome;
     if (process.code !== 0 || process.signal || process.timeout || turn.status !== 'completed') return true;

@@ -81,16 +81,15 @@ describe('antigravity runs with a missing conversation', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('restarts once in a fresh conversation with the fallback brief', async () => {
+  it('reports missing evidence without starting a new conversation', async () => {
     let { runAntigravityStreaming } = await import('../src/runner/antigravity-runner.js');
     let result = await runAntigravityStreaming(runOptions());
 
     let calls = readCalls();
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 1);
     assert.ok(calls[0].includes('--conversation'));
-    assert.ok(!calls[1].includes('--conversation'));
-    assert.ok(calls[1][calls[1].indexOf('-p') + 1].includes(FALLBACK_PROMPT));
-    assert.match(result.response, /fresh answer/);
+    assert.equal(result.resumeFailure.evidence, 'missing_reported');
+    assert.equal(result.resumeFailure.sessionId, MISSING_CONVERSATION_ID);
   });
 
   it('does not restart for a failure that is not a missing conversation', async () => {

@@ -3,9 +3,7 @@ import { runClaudeStreaming } from './claude-runner.js';
 import { conversationFolders, earlierArchives, restoreConversation } from './conversation-archive.js';
 
 /**
- * Runs one Claude Code turn. A conversation that was packed is unpacked first. When that fails, the turn starts all
- * the same: without its conversation file the CLI reports the session as missing, and the runner starts a fresh one.
- *
+ * Unpack the requested archive before launching Claude. A failed restore stops this attempt.
  * @param {Parameters<typeof runClaudeStreaming>[0]} options
  * @returns {Promise<object>}
  */
@@ -28,7 +26,13 @@ export async function runClaudeConversation(options) {
     }
   } catch (error) {
     console.error(`[agent-pool] Packed session ${sessionId} was not restored: ${error.message}`);
-    say(`The packed conversation of Claude session ${sessionId} could not be restored: ${error.message}. The run goes on with what is in its place, or starts a fresh session.`);
+    let message = 'The packed conversation of Claude session ' + sessionId + ' could not be restored: ' + error.message;
+    say(message);
+    return {
+      sessionId, response: '', stats: null, toolCalls: [], toolResults: [],
+      errors: [message], exitCode: null, totalEvents: 0,
+      resumeFailure: { provider: 'claude', sessionId, evidence: 'archive_error' },
+    };
   }
   // Unpacking takes time, and the task can be stopped meanwhile.
   let task = taskId ? getTask(taskId) : null;

@@ -244,31 +244,27 @@ function recordResult(entry, result) {
  */
 export function completeTask(taskId, result) {
   let entry = taskStore.get(taskId);
-  if (entry && result?.outcome) {
-    if (entry.status !== 'running') return;
-    if (result.softTimeout) {
-      recordResult(entry, result);
-      pushTaskEvent(taskId, { type: 'runner_warning', content: 'Still waiting for the CLI to finish.' });
-      return;
-    }
-    if (isFailedRunResult(result)) return failTask(taskId, resultFailureReason(result), result);
-  }
-  if (entry) {
-    entry.status = 'done';
+  if (!entry || entry.status !== 'running') return;
+  if (result?.softTimeout) {
     recordResult(entry, result);
-    entry.completedAt = Date.now();
-    entry.pid = result?.softTimeout ? entry.pid : null;
-    noteSlotRelease(taskId, entry);
-    if (result?.sessionId) entry.sessionId = result.sessionId;
-    if (entry.consultations && result?.stats) result.stats.consultations = entry.consultations;
-
-    const cost = result?.stats?.cost;
-    const tokens = result?.stats?.tokens?.total || result?.stats?.total_tokens;
-    getBoardStore(entry.cwd).updateNodeStatus(taskId, { status: 'done', completedAt: new Date().toISOString(), cost, tokens });
-    persistEntry(taskId, entry);
-
-    notifyTask(taskId, 'done', { ...result, meta: getTaskMeta(taskId) });
+    pushTaskEvent(taskId, { type: 'runner_warning', content: 'Still waiting for the CLI to finish.' });
+    return;
   }
+  if (isFailedRunResult(result)) return failTask(taskId, resultFailureReason(result), result);
+  entry.status = 'done';
+  recordResult(entry, result);
+  entry.completedAt = Date.now();
+  entry.pid = null;
+  noteSlotRelease(taskId, entry);
+  if (result?.sessionId) entry.sessionId = result.sessionId;
+  if (entry.consultations && result?.stats) result.stats.consultations = entry.consultations;
+
+  const cost = result?.stats?.cost;
+  const tokens = result?.stats?.tokens?.total || result?.stats?.total_tokens;
+  getBoardStore(entry.cwd).updateNodeStatus(taskId, { status: 'done', completedAt: new Date().toISOString(), cost, tokens });
+  persistEntry(taskId, entry);
+
+  notifyTask(taskId, 'done', { ...result, meta: getTaskMeta(taskId) });
 }
 
 /**
@@ -285,26 +281,9 @@ export function updateTaskResult(taskId, result) {
     return;
   }
 
-  if (entry.status === 'running' && entry.result?.softTimeout && entry.result.outcome) {
-    completeTask(taskId, result);
-    return;
-  }
-  if (entry.status === 'done' && entry.result?.softTimeout) {
-    recordResult(entry, result);
-    entry.completedAt = Date.now();
-    entry.pid = null;
-    if (result?.sessionId) entry.sessionId = result.sessionId;
-
-    const cost = result?.stats?.cost;
-    const tokens = result?.stats?.tokens?.total || result?.stats?.total_tokens;
-    getBoardStore(entry.cwd).updateNodeStatus(taskId, { status: 'done', completedAt: new Date().toISOString(), cost, tokens });
-    persistEntry(taskId, entry);
-
-    notifyTask(taskId, 'done', { ...result, meta: getTaskMeta(taskId) });
-  }
+  if (entry.status === 'running' && entry.result?.softTimeout) completeTask(taskId, result);
 }
 
-// The slot release is observed after the task's record is written; its time is added to that record.
 function noteSlotRelease(taskId, entry) {
   ledgerRelease(entry).then((released) => {
     if (!released?.releasedAt) return;
@@ -341,7 +320,7 @@ function persistEntry(taskId, entry) {
 export function failTask(taskId, errorMessage, result = null) {
   let entry = taskStore.get(taskId);
   if (entry) {
-    if (result?.outcome && entry.status !== 'running') return;
+    if (entry.status !== 'running') return;
     if (result?.outcome?.workflowResult) {
       result = { ...result, outcome: { ...result.outcome, workflowResult: null } };
     }
