@@ -5,6 +5,7 @@
  * @module agent-pool/tools/results
  */
 
+import { isFailedRunResult, resultFailureReason } from '../runner/run-result.js';
 import { getBoardStore } from './board-store.js';
 import { persistTaskResult, recordSlotRelease } from '../runner/result-store.js';
 import { ledgerRedeem, ledgerRelease } from './task-ledger.js';
@@ -242,7 +243,16 @@ function recordResult(entry, result) {
  * @param {object} result
  */
 export function completeTask(taskId, result) {
-  const entry = taskStore.get(taskId);
+  let entry = taskStore.get(taskId);
+  if (entry && result?.outcome) {
+    if (entry.status !== 'running') return;
+    if (result.softTimeout) {
+      recordResult(entry, result);
+      pushTaskEvent(taskId, { type: 'runner_warning', content: 'Still waiting for the CLI to finish.' });
+      return;
+    }
+    if (isFailedRunResult(result)) return failTask(taskId, resultFailureReason(result), result);
+  }
   if (entry) {
     entry.status = 'done';
     recordResult(entry, result);
@@ -263,7 +273,7 @@ export function completeTask(taskId, result) {
 
 /**
  * Update a task that already resolved via soft timeout with final complete data.
- * Only updates if the task is already 'done' with softTimeout flag.
+ * Only replaces the provisional result of the same live task.
  *
  * @param {string} taskId
  * @param {object} result - Full result from process completion
@@ -275,7 +285,11 @@ export function updateTaskResult(taskId, result) {
     return;
   }
 
-  if (entry && entry.status === 'done' && entry.result?.softTimeout) {
+  if (entry.status === 'running' && entry.result?.softTimeout && entry.result.outcome) {
+    completeTask(taskId, result);
+    return;
+  }
+  if (entry.status === 'done' && entry.result?.softTimeout) {
     recordResult(entry, result);
     entry.completedAt = Date.now();
     entry.pid = null;
@@ -325,8 +339,12 @@ function persistEntry(taskId, entry) {
  * @param {object|null} [result] - Structured failed provider result for diagnostics
  */
 export function failTask(taskId, errorMessage, result = null) {
-  const entry = taskStore.get(taskId);
+  let entry = taskStore.get(taskId);
   if (entry) {
+    if (result?.outcome && entry.status !== 'running') return;
+    if (result?.outcome?.workflowResult) {
+      result = { ...result, outcome: { ...result.outcome, workflowResult: null } };
+    }
     entry.status = 'error';
     entry.error = errorMessage;
     recordResult(entry, result);

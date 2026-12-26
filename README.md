@@ -39,6 +39,17 @@ Codex tasks can pass model-specific `reasoningEffort` and `serviceTier` values.
 The same canonical fields are supported by resource-group profiles, scheduled
 tasks, and pipeline steps and are validated by the installed Codex CLI.
 
+For a settled Codex task, the structured task result includes `result.outcome`.
+Its `process` records the exit code, signal and timeout. A soft timeout keeps the
+task running. The `turn` contains the final assistant answer and completion status.
+Each entry in `tools` identifies a call and its outcome (`success`, `failed` or
+`denied`). A nested tool can also identify its parent call. A recovered refusal
+stays visible in the tool outcomes and warnings. The task can still finish.
+
+`workflowResult` reports the last standalone `WORKFLOW_RESULT` marker in the final
+answer, or `null` if absent or the run failed. A workflow scheduler decides what
+happens next. The same result is available after restarting the pool.
+
 ### Pipelines — Sequential Task Chains
 
 Multi-step workflows with automatic handoff between steps:

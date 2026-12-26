@@ -11,11 +11,7 @@ import { resolvePortalUrl } from './url-resolver.js';
 import { TASK_SECRET_ENV } from './task-secret-store.js';
 import { withTeamInstructions } from './team-instructions.js';
 import { readTurnRecords, resumePrompt } from './codex-turn.js';
-import {
-  codexSnapshot,
-  filteredStderrErrors,
-  normalizeCodexEvent,
-} from './codex-stream-events.js';
+import { codexSnapshot, normalizeCodexEvent } from './codex-stream-events.js';
 import { effortCheck, readCodexEffectiveEffort } from './codex-effective-effort.js';
 
 const TASK_SECRET_HEADER = 'X-Agent-Portal-Task-Secret';
@@ -216,15 +212,16 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
 
     let events = [];
     let stderrData = '';
-    let stderrOffset = 0;
     let buffer = '';
     let resolved = false;
     let hasReceivedData = false;
     let bootstrapTimer = null;
-    let bootstrapStalled = false;
+    let provisional = false;
 
     let watchdog = createProcessWatchdog(timeoutMs, () => {
+      if (resolved) return;
       resolved = true;
+      provisional = true;
       stopBootstrapWatchdog();
       let snapshot = codexSnapshot(events, startedAt, sessionId);
       resolve({
@@ -246,15 +243,14 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
     function failBootstrapStall() {
       if (resolved) return;
       resolved = true;
-      bootstrapStalled = true;
       if (watchdog) watchdog.stop();
       stopBootstrapWatchdog();
 
       let seconds = Number(config.limits.bootstrapTimeout ?? 120);
-      let errors = filteredStderrErrors(stderrData);
-      let stderrTail = errors.join('\n').split('\n').slice(-3).join('\n');
-      let details = stderrTail ? ` Last stderr:\n${stderrTail}` : '';
-      let errMsg = `Codex bootstrap stalled: no substantive JSONL event within ${seconds}s.${details}`;
+      let snapshot = codexSnapshot(events, startedAt, sessionId, {
+        code: null, timeout: 'bootstrap', stderrData,
+      });
+      let errMsg = `Codex bootstrap stalled: no substantive JSONL event within ${seconds}s.`;
 
       killGroup(child.pid);
 
@@ -268,9 +264,9 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
       }
 
       resolve({
-        ...codexSnapshot(events, startedAt, sessionId),
+        ...snapshot,
         response: '',
-        errors: [errMsg, ...errors],
+        errors: [errMsg, ...snapshot.errors],
         exitCode: -1,
         softTimeout: false,
         bootstrapStalled: true,
@@ -294,11 +290,7 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
       if (taskId) pushTaskStderr(taskId, errMsg);
 
       resolve({
-        sessionId: null,
-        response: '',
-        stats: null,
-        toolCalls: [],
-        toolResults: [],
+        ...codexSnapshot([], startedAt, null, { code: -1 }),
         errors: [errMsg],
         exitCode: -1,
         totalEvents: 0,
@@ -327,6 +319,7 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
       for (let event of [notifications].flat()) pushTaskEvent(taskId, event);
     }
 
+    child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
       if (watchdog) watchdog.kick();
       if (!hasReceivedData && taskId) {
@@ -338,27 +331,21 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
         });
       }
 
-      buffer += chunk.toString();
+      buffer += chunk;
       let lines = buffer.split('\n');
       buffer = lines.pop();
 
       for (let line of lines) receiveLine(line);
     });
 
+    child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk) => {
       // Stderr can contain repeated diagnostics while Codex is otherwise stalled.
       // Only JSONL stdout events count as substantive progress for the inactivity watchdog.
-      stderrData += chunk.toString();
-      // Wait for whole lines so a split catalog diagnostic never exposes its URL or body.
-      let end = stderrData.lastIndexOf('\n') + 1;
-      if (!taskId || end <= stderrOffset) return;
-      for (let message of filteredStderrErrors(stderrData.slice(stderrOffset, end))) {
-        pushTaskStderr(taskId, message + '\n');
-      }
-      stderrOffset = end;
+      stderrData += chunk;
     });
 
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       if (watchdog) watchdog.stop();
       stopBootstrapWatchdog();
       untrackChild(child.pid);
@@ -366,7 +353,9 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
       receiveLine(buffer);
 
       let result = {
-        ...codexSnapshot(events, startedAt, sessionId, { stderrData, code }),
+        ...codexSnapshot(events, startedAt, sessionId, {
+          stderrData, code, signal, timeout: watchdog?.stopped?.reason,
+        }),
         exitCode: code,
         ...runLimitRecord(watchdog),
       };
@@ -409,7 +398,7 @@ export function runCodexStreaming({ prompt, fallbackPrompt = null, cwd, model, r
       }
 
       if (resolved) {
-        if (taskId && !bootstrapStalled) updateTaskResult(taskId, result);
+        if (taskId && provisional) updateTaskResult(taskId, result);
         return;
       }
 
