@@ -724,6 +724,31 @@ You're out of extra usage. You've hit your monthly spend limit. You're out of us
     fs.rmSync(AVAILABILITY, { force: true });
   });
 
+  it('holds back only the model a limit names, and only when that model ran', async () => {
+    let haiku = { provider: 'claude', model: 'claude-haiku-4-5' };
+    let minutes = model => {
+      let refusal = availabilityRefusal('claude', { model });
+      return refusal ? Math.round((refusal.until - Date.now()) / 60_000) : null;
+    };
+    for (let [text, sonnetWait, haikuWait] of [
+      [`You've hit your Sonnet limit · resets ${CLOCK}`, 'clock', null],
+      ["You've reached your Sonnet limit for this week. Switch models?", 5, null],
+      [`You've hit your Opus limit · resets ${CLOCK}`, 5, 5],
+      ["You've reached your Fable limit for this week", 5, 5],
+      [`You've hit your weekly limit · resets ${CLOCK}`, 'clock', 'clock'],
+    ]) {
+      fs.rmSync(AVAILABILITY, { force: true });
+      stub('claude', `if (process.argv.some(arg => arg.includes('haiku'))) { ${ANSWERED.claude} } else { ${refused(text)} process.exitCode = 1; }`);
+      let task = await run(CLAUDE, haiku);
+      let matches = (wait, expected) => (expected === 'clock' ? wait >= 175 && wait <= 182 : wait === expected);
+      assert.ok(matches(minutes(CLAUDE.model), sonnetWait), `${text}: ${minutes(CLAUDE.model)}`);
+      assert.ok(matches(minutes(haiku.model), haikuWait), `${text}: ${minutes(haiku.model)}`);
+      assert.equal(task.status, haikuWait ? 'error' : 'done', text);
+      assert.equal(fallbacks(task), haikuWait === null ? 1 : fallbacks(task), text);
+    }
+    fs.rmSync(AVAILABILITY, { force: true });
+  });
+
   it('starts another profile on a limit without work, and none on an overload or after work', async () => {
     let limited = refused('API Error: 429 Rate limit exceeded');
     for (let [name, body, next] of [
@@ -826,6 +851,26 @@ You're out of extra usage. You've hit your monthly spend limit. You're out of us
     let answered = await run(PROFILES.agy, { provider: 'mock' });
     assert.equal(fallbacks(answered), 0);
     assert.equal(answered.result.response, 'I changed the file as asked.');
+  });
+
+  it('takes JSON of an unknown kind for an error only when the run has no normal end with an answer', async () => {
+    let unknown = print({ level: 'info', msg: 'x' });
+    for (let [name, answer] of Object.entries(ANSWERED)) {
+      stub(name, unknown + answer);
+      let task = await run(PROFILES[name]);
+      assert.equal(task.status, 'done', `${name}: ${task.error}`);
+      assert.deepEqual(task.result.errors, [], name);
+      assert.ok(!task.liveEvents.some(event => event.type === 'error'), name);
+      stub(name, `${unknown} process.exitCode = 1;`);
+      let failed = await run(PROFILES[name], { provider: 'mock' });
+      assert.equal(failed.status, 'error', name);
+      assert.equal(fallbacks(failed), 0, name);
+      if (name === 'agy') continue;
+      stub(name, unknown);
+      assert.equal((await run(PROFILES[name])).status, 'error', `${name}: no answer`);
+      stub(name, `console.log('{"type":"cut'); ${answer}`);
+      assert.equal((await run(PROFILES[name])).status, 'error', `${name}: a cut-off line`);
+    }
   });
 
   it('takes a plain line of the output for no work and no limit, in every runner', async () => {

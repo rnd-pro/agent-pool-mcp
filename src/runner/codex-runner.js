@@ -305,7 +305,7 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
       let index = events.length;
       events.push(parsed);
       if (isBootstrapProgressEvent(parsed)) stopBootstrapWatchdog();
-      if (!taskId) return;
+      if (!taskId || parsed.unknown) return;
       if (parsed.type === 'thread.started' && parsed.thread_id) setTaskSessionId(taskId, parsed.thread_id);
       let notifications = normalizeCodexEvent(parsed, index, taskSecret);
       if (!notifications) return;

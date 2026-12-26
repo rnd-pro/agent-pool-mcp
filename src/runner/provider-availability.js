@@ -64,7 +64,7 @@ export const ERROR_TEXT = 'error_text';
 // No quota window is longer than a week; a later reset is a wrong number.
 export const LONGEST_WAIT_MS = 8 * 24 * 60 * MINUTE_MS;
 // A window of one model family (`seven_day_opus`) leaves the provider's other models free.
-const MODEL_WINDOW = /_(opus|sonnet|haiku)$/;
+const MODEL_WINDOW = /_(opus|sonnet|haiku|fable)$/;
 const UNKNOWN_RESET_WAIT = {
   baseMs: 5 * MINUTE_MS,
   maxMs: 60 * MINUTE_MS,

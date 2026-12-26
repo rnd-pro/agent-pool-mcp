@@ -4,7 +4,7 @@ import { withTeamInstructions } from './team-instructions.js';
 import {
   setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr,
 } from '../tools/results.js';
-import { hasUnreadableLine, readSessionStream, sessionDiagnostics } from './session-stream.js';
+import { errorEvents, hasUnreadableLine, readSessionStream, sessionDiagnostics } from './session-stream.js';
 import { reportResumeFailure, runSessionAttempt } from './missing-session.js';
 import { onRunClosed } from './run-close.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
@@ -213,7 +213,7 @@ function runKimiAttempt({
     let flush = readSessionStream(child.stdout, stream, parsed => {
       events.push(parsed);
       if (taskId && parsed.session_id) setTaskSessionId(taskId, parsed.session_id);
-      publish(normalizeKimiEvent(parsed));
+      publish(parsed.unknown ? null : normalizeKimiEvent(parsed));
     });
 
     child.stderr.setEncoding('utf8').on('data', text => {
@@ -241,7 +241,7 @@ function runKimiAttempt({
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
         // An answered turn stands: its stderr can quote the output of a tool.
-        errors: extractErrors(events).concat(code === 0 && response ? [] : diagnostics),
+        errors: extractErrors(errorEvents(events, code === 0 && response !== '')).concat(code === 0 && response ? [] : diagnostics),
         warnings: code === 0 && response ? diagnostics : [],
         exitCode: code,
         providerLimit: reportedLimit(events, code ? ownError(stderrData) : ''),

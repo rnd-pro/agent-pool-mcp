@@ -469,12 +469,13 @@ const OUT_OF_CREDITS = /\bout of (?:usage )?credits\b|\bcredit balance is too lo
 const ENDS_BY_ITSELF = /\bresource[ _]exhausted\b|\bresets?(?:_at)?\b|retry[ _-]?(?:delay(?:ms)?|after)[:"'\s\\]*(?:\d|[a-z]{3}, \d)|\b(?:re)?try(?: again)?\s+(?:in|at|on)\s+(?:an?\b|\d|\w+ \d)/i;
 const LOG_PREFIX = /^(?:\d{4}-\d\d-\d\dT\S+\s+)?(?:ERROR\s+[\w:.]+:\s+|\[error\]\s*)?/i;
 const OWN_PREFIX = /^(?:(?:(?:api|llm|provider|http) ?)?error(?: code)?(?::\s*|\s+(?=\d{3}\b))|llm request failed:\s*)+/i;
-const OWN_ERROR = /^(?:\{|http\b|status\b|429\b|529\b|you(?:['’]ve hit| have (?:hit|exceeded|no|run out)|['’]re out| are out| exceeded)\b|your (?:workspace|organization|account|plan|credit|quota|usage)\b|credit balance\b|(?:claude (?:ai )?)?usage limit|rate[ _-]limit|(?:\d+-hour|daily|weekly|monthly|session) limit reached|out of (?:usage credits|credits|extra usage)\b|quota\b|resource[ _]exhausted|too many requests|insufficient|overloaded)/i;
+const OWN_ERROR = /^(?:\{|http\b|status\b|429\b|529\b|you(?:['’]ve (?:hit|reached)| have (?:hit|reached|exceeded|no|run out)|['’]re out| are out| exceeded)\b|your (?:workspace|organization|account|plan|credit|quota|usage)\b|credit balance\b|(?:claude (?:ai )?)?usage limit|rate[ _-]limit|(?:\d+-hour|daily|weekly|monthly|session) limit reached|out of (?:usage credits|credits|extra usage)\b|quota\b|resource[ _]exhausted|too many requests|insufficient|overloaded)/i;
 const QUOTED_FAILURE = /\bcommand failed\b|\bassert\w*|\bexpected (?:\d|status|to\b)|\b(?:npm|pnpm|yarn|npx) (?:run )?test|\btests? (?:log|output|run|suite|case|failed)\b/i;
 const NOTICE = /^(?:npm (?:notice|warn)\b|\(node:\d+\)|\(Use `node --trace|(?:an? )?(?:new )?(?:update|version)\b.*\bavailable\b|(?:checking for|downloading|installing) ?(?:updates?)?\s*(?:\.{3}|…))/i;
 const DEFAULT_RATE_LIMIT_MS = 60_000;
 const MAX_TEXT_WAIT_MS = 15 * 60_000;
 const USAGE_LIMIT = /\busage limit\b|\bhit your (?:[\w'’-]+ ){0,3}limit\b|\b(?:\d+-hour|daily|weekly|monthly|session) limit reached\b|\bout of extra usage\b/i;
+const MODEL_LIMIT = /\b(?:hit|reached) your (?:(?:[\w'’-]+ ){0,2}(opus|sonnet|haiku|fable) (?:[\d.]+ )?(?:[\w-]+ )?limit\b|(?:[\w-]+ ){0,2}limit for (?:claude )?(opus|sonnet|haiku|fable)\b)/i;
 const RELATIVE_RESET = /(?:resets?|(?:re)?try(?: again)?)\s+in\s+(?:(\d+)\s*d[a-z]*)?[\s,]*(?:(\d+)\s*h[a-z]*)?[\s,]*(?:(\d+)\s*m(?!s)[a-z]*)?[\s,]*(?:(\d+(?:\.\d+)?)\s*s[a-z]*)?/i;
 const CLOCK_RESET = /try again at (?:([a-z]{3,9} \d{1,2})(?:st|nd|rd|th)?,? (\d{4}),? )?((\d{1,2}):(\d{2})\s*([AP])M)/i;
 // Only a bare time, alone or with its zone: a day or an abbreviation behind it names another moment.
@@ -502,7 +503,7 @@ function isOverloadDiagnostic(text) {
  * @returns {boolean}
  */
 export function isRateLimitDiagnostic(text) {
-  return HTTP_THROTTLE.test(text) || USAGE_LIMIT.test(text) || QUOTA_ERROR.test(text) || RATE_LIMIT_STATUS.test(text);
+  return HTTP_THROTTLE.test(text) || USAGE_LIMIT.test(text) || MODEL_LIMIT.test(text) || QUOTA_ERROR.test(text) || RATE_LIMIT_STATUS.test(text);
 }
 
 /**
@@ -511,7 +512,7 @@ export function isRateLimitDiagnostic(text) {
  * @returns {string|null}
  */
 export function limitExcerpt(text) {
-  let found = [OUT_OF_CREDITS, HTTP_OVERLOAD, OVERLOAD_ERROR, HTTP_THROTTLE, USAGE_LIMIT, QUOTA_ERROR, RATE_LIMIT_STATUS]
+  let found = [OUT_OF_CREDITS, HTTP_OVERLOAD, OVERLOAD_ERROR, HTTP_THROTTLE, USAGE_LIMIT, MODEL_LIMIT, QUOTA_ERROR, RATE_LIMIT_STATUS]
     .map(pattern => text.search(pattern)).filter(index => index >= 0);
   return found.length ? text.slice(Math.min(...found)) : null;
 }
@@ -592,6 +593,7 @@ export function parseRetryDelayMs(text, now = Date.now()) {
 /**
  * @typedef {object} ProviderLimitReport
  * @property {number|null} until epoch ms of the reported reset, null when unknown
+ * @property {string} [model] the model family the text names: only its models are limited
  * @property {'credits'} [kind] the account has no credits left: only a person can end it. Without a kind the limit ends by itself
  */
 
@@ -603,7 +605,11 @@ function limitOf(text) {
   if (isOutOfCredits(text)) return { until: null, kind: 'credits' };
   if (isOverloadDiagnostic(text) || !(isRateLimitDiagnostic(text) || OUT_OF_CREDITS.test(text))) return undefined;
   let waitMs = parseRetryDelayMs(text);
-  return { until: waitMs > 0 && waitMs < LONGEST_WAIT_MS ? Date.now() + waitMs : null };
+  let model = text.match(MODEL_LIMIT)?.slice(1).find(Boolean)?.toLowerCase();
+  return {
+    until: waitMs > 0 && waitMs < LONGEST_WAIT_MS ? Date.now() + waitMs : null,
+    ...(model ? { model } : {}),
+  };
 }
 
 /**
@@ -652,15 +658,19 @@ export function reportedLimit(events, ownText = '') {
  *
  * @param {{exitCode?: number, errors?: string[], stderr?: string, softTimeout?: boolean, providerLimit?: ProviderLimitReport}} result
  * @param {string} provider
+ * @param {string|null} [model] the model that ran
  * @returns {boolean}
  */
-export function recordRateLimitFromResult(result, provider) {
+export function recordRateLimitFromResult(result, provider, model = null) {
   if (!result || result.softTimeout) return false;
   let errors = Array.isArray(result.errors) ? result.errors : [];
   if (!result.exitCode && !errors.length) return false;
   // No wait ends this one.
   if (result.providerLimit?.kind === 'credits') return false;
-  let limit = result.providerLimit ? { type: 'usage_limit', until: result.providerLimit.until } : null;
+  let { until, model: named } = result.providerLimit ?? {};
+  let limit = result.providerLimit ? { type: 'usage_limit', until } : null;
+  // The reset of one model is of that model only. When another one ran, it says nothing certain about this run.
+  if (named) limit = model?.includes(named) ? { type: `usage_limit_${named}`, until } : { type: 'usage_limit', until: null };
   if (!limit) {
     let text = [...errors, result.stderr].join('\n');
     let overloaded = isOverloadDiagnostic(text);

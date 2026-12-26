@@ -30,7 +30,8 @@ export function readEvent(line, isEvent) {
 
 /**
  * One line of a CLI's event stream. A line that is no event becomes an error event with a mark: `unreadable` for a
- * cut-off event, `plainText` for a notice or banner, which shows no work of the run.
+ * line that can hide the record of a tool, with `unknown` when it is complete JSON of no known kind, `plainText` for a
+ * notice or banner, which shows no work of the run.
  *
  * @param {string} line
  * @param {string} cli
@@ -38,9 +39,12 @@ export function readEvent(line, isEvent) {
  * @returns {Record<string, any>}
  */
 export function parseEventLine(line, cli, isEvent) {
-  return readEvent(line, isEvent) ?? {
+  let event = readEvent(line, isEvent);
+  if (event) return event;
+  return {
     type: 'error',
     ...(isCutOffEvent(line) ? { unreadable: true } : { plainText: true }),
+    ...(readEvent(line, () => true) ? { unknown: true } : {}),
     message: `${cli} emitted an invalid JSON event. Check the CLI output format.`,
   };
 }
@@ -51,6 +55,17 @@ export function parseEventLine(line, cli, isEvent) {
  */
 export function hasUnreadableLine(events) {
   return events.some(event => event.unreadable);
+}
+
+/**
+ * The events that can hold an error of the run. JSON of an unknown kind is none in a run that ended normally with an answer.
+ *
+ * @param {object[]} events
+ * @param {boolean} isAnswered
+ * @returns {object[]}
+ */
+export function errorEvents(events, isAnswered) {
+  return isAnswered ? events.filter(event => !event.unknown) : events;
 }
 
 /**

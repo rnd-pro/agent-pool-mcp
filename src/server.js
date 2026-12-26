@@ -362,7 +362,7 @@ function errorResponseText(response) {
 function settleProviderLimit(result, { provider, model }, isRecorded = true) {
   if (!result) return;
   let limit = () => availabilityRefusal(provider, { model });
-  if (isRecorded && limit()?.reason !== 'quota') recordRateLimitFromResult(result, provider);
+  if (isRecorded && limit()?.reason !== 'quota') recordRateLimitFromResult(result, provider, model);
   let isFailed = isFailedRunResult(result);
   let isReported = Boolean(result.providerLimit);
   if (isFailed && result.providerLimit?.kind === 'credits') return;

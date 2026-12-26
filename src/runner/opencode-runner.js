@@ -3,7 +3,7 @@ import { hasEnded, ownError, trackChild, killGroup, reportedLimit, untrackChild 
 import {
   setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr,
 } from '../tools/results.js';
-import { hasUnreadableLine, readSessionStream, sessionDiagnostics } from './session-stream.js';
+import { errorEvents, hasUnreadableLine, readSessionStream, sessionDiagnostics } from './session-stream.js';
 import { reportResumeFailure, runSessionAttempt } from './missing-session.js';
 import { onRunClosed } from './run-close.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
@@ -336,7 +336,7 @@ function runOpencodeAttempt({
           killGroup(child.pid);
         }
       }
-      publish(normalizeEvent(parsed));
+      publish(parsed.unknown ? null : normalizeEvent(parsed));
     });
 
     child.stderr.setEncoding('utf8').on('data', text => {
@@ -354,7 +354,8 @@ function runOpencodeAttempt({
       }
 
       flush();
-      let errors = extractErrors(events);
+      let response = extractResponseText(events);
+      let errors = extractErrors(errorEvents(events, code === 0 && response !== ''));
       if (code !== 0) {
         let diagnostics = stderrData.split('\n').filter(line => !line.startsWith('INFO ')).join('\n');
         errors.push(...sessionDiagnostics(diagnostics, code, taskSecret));
@@ -362,7 +363,7 @@ function runOpencodeAttempt({
 
       let result = {
         sessionId: detectedSessionId,
-        response: extractResponseText(events),
+        response,
         stats: extractStats(events),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),

@@ -6,7 +6,7 @@ import { ownError, reportedLimit, trackChild, untrackChild } from './process-man
 import { setTaskPid, setTaskSessionId, updateTaskResult, pushTaskEvent, pushTaskStderr } from '../tools/results.js';
 import { reportResumeFailure } from './missing-session.js';
 import { onRunClosed } from './run-close.js';
-import { hasUnreadableLine, parseEventLine } from './session-stream.js';
+import { errorEvents, hasUnreadableLine, parseEventLine } from './session-stream.js';
 import { loadConfig, withRouteHardLimit } from './config.js';
 import { createProcessWatchdog, describeRunLimit, runLimitRecord } from './timeout-manager.js';
 import {
@@ -316,7 +316,7 @@ export function runClaudeStreaming({
         setTaskSessionId(taskId, parsed.session_id);
       }
       watch.observe(parsed);
-      if (taskId && !violation) {
+      if (taskId && !violation && !parsed.unknown) {
         for (let normalized of normalizer.normalize(parsed)) pushTaskEvent(taskId, normalized);
       }
     };
@@ -363,13 +363,14 @@ export function runClaudeStreaming({
 
       receiveLine(buffer);
 
+      let response = extractClaudeResponseText(answerEvents());
       let result = {
         sessionId: extractSessionId(events) ?? presetSessionId,
-        response: extractClaudeResponseText(answerEvents()),
+        response,
         stats: runStats(events, Boolean(sessionId), runGuard, previousSession, started),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
-        errors: extractStreamErrors(events, stderrData),
+        errors: extractStreamErrors(errorEvents(events, code === 0 && Boolean(response)), stderrData),
         exitCode: code,
         providerLimit: reportedLimit(finalError(events), code ? ownError(stderrData) : ''),
         totalEvents: events.length,
