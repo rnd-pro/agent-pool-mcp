@@ -595,7 +595,7 @@ export function runAntigravityStreaming({
       reportResumeFailure(result, 'antigravity', sessionId, resumeOnly && result.exitCode > 0 && !plainText.trim() && result.errors.length > 0
           && result.errors.every(message =>
             sessionDiagnostic(message) === `conversation "${sessionId}" not found`));
-
+      clearWakes(controlFile);
       if (taskId && pendingFailure) {
         pushTaskEvent(taskId, { type: 'error', message: pendingFailure });
       }

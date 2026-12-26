@@ -1,5 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -90,6 +91,24 @@ describe('antigravity runs with a missing conversation', () => {
     assert.ok(calls[0].includes('--conversation'));
     assert.equal(result.resumeFailure.evidence, 'missing_reported');
     assert.equal(result.resumeFailure.sessionId, MISSING_CONVERSATION_ID);
+  });
+
+  it('clears the pending wakes when the run ends', async () => {
+    let { runAntigravityStreaming } = await import('../src/runner/antigravity-runner.js');
+    let { createTask, removeTask } = await import('../src/tools/results.js');
+    let { runControlFile } = await import('../src/runner/run-controls.js');
+    let { requestWake } = await import('../src/runner/run-wakes.js');
+    for (let sessionId of [MISSING_CONVERSATION_ID, null]) {
+      let taskId = randomUUID();
+      let controlFile = runControlFile(taskId);
+      let wakeFile = path.join(path.dirname(controlFile), `${taskId}.wake-w1.json`);
+      createTask(taskId, 'go', null, 'yolo', tmpDir);
+      requestWake(controlFile, { wakeId: 'w1', message: 'Owner reply.' });
+      assert.equal(fs.existsSync(wakeFile), true);
+      await runAntigravityStreaming(runOptions({ sessionId, taskId }));
+      removeTask(taskId);
+      assert.equal(fs.existsSync(wakeFile), false, String(sessionId));
+    }
   });
 
   it('does not restart for a failure that is not a missing conversation', async () => {
