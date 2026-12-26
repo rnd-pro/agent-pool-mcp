@@ -166,6 +166,25 @@ it('keeps real transport, process, protocol and quota failures distinct from too
   assert.equal(recordRateLimitFromResult(quota, 'codex'), true);
 });
 
+it('takes the output of a failed tool with it, up to the next log entry or error line', () => {
+  let router = STAMP + ' ERROR codex_core::tools::router: error=';
+  for (let text of [
+    'exec_command failed: exit status 1:\nline one\nline two',
+    'write_stdin failed: test log:\nHTTP 429 Too Many Requests\nmore output',
+    'exec_command failed: CreateProcess { message: "No such file\nwhile running: ls" }',
+  ]) {
+    let result = snapshot(router + text);
+    assert.deepEqual(result.errors, [], text);
+    assert.equal(result.outcome.tools.length, 1);
+    assert.equal(isFailedRunResult(result), false);
+    for (let end of ['Error: transport failed', 'error=transport failed', STAMP + ' ERROR codex_core::transport: transport failed']) {
+      let broken = snapshot(`${router}${text}\n${end}`);
+      failed(broken);
+      assert.match(broken.errors.join(), /transport failed/);
+    }
+  }
+});
+
 it('settles once after a soft timeout and reopens the identical outcome after restart', t => {
   session(t)('Script error:\n' + GUARD);
   for (let [status, exit] of [['done', {}], ['error', { code: null, signal: 'SIGTERM' }]]) {

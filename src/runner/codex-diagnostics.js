@@ -15,6 +15,7 @@ const GUARD_LINES = new Set([
   'Only read-only shell commands run here.',
   'Put the plan in your answer (the execute stage runs it) or create child cards with the workflow_board decompose action.',
 ]);
+const ERROR_LINE = /^(?:Error:|error=)/;
 const STDIN = 'Reading additional input from stdin...';
 
 function traceEnd(lines, index, target, warnings) {
@@ -115,6 +116,9 @@ export function classifyDiagnostics(stderr, evidence, eligible) {
     }
     if (tool) {
       tools.push(tool);
+      // The output of a failed command belongs to it, up to the next entry of the log. A patch echo needs its proof.
+      while (tool.status === 'failed' && tool.name !== 'apply_patch' && i + 1 < lines.length
+        && !TRACE_HEADER.test(lines[i + 1].trim()) && !ERROR_LINE.test(lines[i + 1])) i++;
       let notice = tool.status === 'denied' ? GUARD_NOTICE
         : tool.name === 'apply_patch' ? PATCH_NOTICE : TOOL_NOTICE;
       if (eligible) warnings.add(notice);
