@@ -255,7 +255,6 @@ export function completeTask(taskId, result) {
   recordResult(entry, result);
   entry.completedAt = Date.now();
   entry.pid = null;
-  noteSlotRelease(taskId, entry);
   if (result?.sessionId) entry.sessionId = result.sessionId;
   if (entry.consultations && result?.stats) result.stats.consultations = entry.consultations;
 
@@ -263,6 +262,7 @@ export function completeTask(taskId, result) {
   const tokens = result?.stats?.tokens?.total || result?.stats?.total_tokens;
   getBoardStore(entry.cwd).updateNodeStatus(taskId, { status: 'done', completedAt: new Date().toISOString(), cost, tokens });
   persistEntry(taskId, entry);
+  noteSlotRelease(taskId, entry);
 
   notifyTask(taskId, 'done', { ...result, meta: getTaskMeta(taskId) });
 }
@@ -300,6 +300,7 @@ function persistEntry(taskId, entry) {
   try {
     persistTaskResult({
       taskId,
+      ...(entry.admissionId && entry.admissionId !== taskId ? { admissionId: entry.admissionId } : {}),
       status: entry.status,
       result: entry.result ?? null,
       error: entry.error ?? null,
@@ -329,11 +330,11 @@ export function failTask(taskId, errorMessage, result = null) {
     recordResult(entry, result);
     entry.completedAt = Date.now();
     entry.pid = null;
-    noteSlotRelease(taskId, entry);
     if (result?.sessionId) entry.sessionId = result.sessionId;
 
     getBoardStore(entry.cwd).updateNodeStatus(taskId, { status: 'error', completedAt: new Date().toISOString() });
     persistEntry(taskId, entry);
+    noteSlotRelease(taskId, entry);
 
     notifyTask(taskId, 'error', { error: errorMessage, result, meta: getTaskMeta(taskId) });
   }
