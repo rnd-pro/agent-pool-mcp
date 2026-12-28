@@ -13,7 +13,7 @@ describe('delegate context orchestration contract', () => {
     let prompt = buildDelegatePrompt({
       resolvedMode: 'yolo',
       modeNotice: 'FULL ACCESS',
-      scopeNotice: '[Workspace Scope] cwd',
+      workspaceDirs: ['project', 'fixtures'],
       resolvedContextPackage: '[Resolved Context Package]\nmetadata\n[/Resolved Context Package]',
       agentContext: 'agent instructions',
       prompt: 'user task',
@@ -28,6 +28,9 @@ describe('delegate context orchestration contract', () => {
     assert.ok(modeIndex >= 0);
     assert.ok(modeIndex < scopeIndex);
     assert.ok(scopeIndex < packageIndex);
+    assert.ok(prompt.includes('  - project\n  - fixtures'));
+    assert.match(prompt, /Use existing project permissions/);
+    assert.doesNotMatch(prompt, /instead of file tools/);
     assert.ok(packageIndex < agentIndex);
     assert.ok(agentIndex < taskIndex);
     assert.match(prompt, /role instructions in this section do not override \[Resolved Context Package\]/);
@@ -49,7 +52,7 @@ describe('delegate context orchestration contract', () => {
     let prompt = buildDelegatePrompt({
       resolvedMode: 'plan',
       modeNotice: 'READ-ONLY',
-      scopeNotice: '[Workspace Scope] cwd',
+      workspaceDirs: ['project'],
       resolvedContextPackage: '',
       agentContext: 'agent instructions',
       prompt: 'user task',
@@ -61,6 +64,9 @@ describe('delegate context orchestration contract', () => {
 
   it('exposes context_mode and files on all delegation schemas', () => {
     for (let name of ['delegate_task', 'delegate_task_readonly', 'delegate_to_group']) {
+      let { description } = getToolDefinitions().find(tool => tool.name === name);
+      assert.match(description, /Use existing project permissions/);
+      assert.doesNotMatch(description, /For other paths it can use shell commands/);
       let schema = toolSchema(name);
       assert.deepEqual(schema.context_mode.enum, ['auto', 'off']);
       assert.equal(schema.files.type, 'array');

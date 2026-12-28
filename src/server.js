@@ -1167,10 +1167,10 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   }
 
   // Inject role awareness into the agent's prompt
-  const roleDescriptions = {
-    yolo: 'FULL ACCESS — you can read/write files, run shell commands, and make any changes.',
+  let roleDescriptions = {
+    yolo: 'FULL ACCESS — read and edit files and run the commands needed for the assigned work.',
     auto_edit: 'AUTO-EDIT — you can read files, edit code and run shell commands. Nobody answers approval prompts in this run: a command its permissions do not allow fails at once, so run what the task needs and report a refusal only after it happened.',
-    plan: 'READ-ONLY — you can only read files and analyze code. You CANNOT write files or run destructive commands.',
+    plan: 'READ-ONLY — inspect files, analyze code and use the tools authorized for your role. Do not write files or run destructive commands.',
   };
   const openAudit = auditRun && resolvedMode === 'yolo';
   const auditNotice = 'AUDIT — review the work without changing it. You can run builds, tests, browser checks and other shell commands, and write temporary files, screenshots and reports outside the checkout (use the system temporary folder). Do not edit, create or delete files of the checkout under review: it is compared before and after the run, and a run that changed it does not count.';
@@ -1180,10 +1180,6 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   const routeLimits = primaryRoute.routing.limits ?? { softSeconds: config.limits.timeout, hardSeconds: config.limits.hardTimeoutMax };
   const minTimeout = Math.min(resolvedMode === 'plan' ? 300 : 60, routeLimits.hardSeconds);
   const timeout = Math.min(Math.max(args.timeout ?? resourceGroup?.timeout ?? routeLimits.softSeconds, minTimeout), routeLimits.hardSeconds);
-
-  // Build workspace scope awareness — tell the agent its sandbox boundaries upfront
-  const workspaceDirs = scope.dirs;
-  const scopeNotice = `[Workspace Scope] You have access to these directories:\n${workspaceDirs.map((d) => `  - ${d}`).join('\n')}\nIf you need files outside these paths, use shell commands (cat, find, ls) instead of file tools. Do NOT attempt list_directory or read_file on paths outside your workspace — they will be rejected by the sandbox.`;
 
   const contextMode = args.context_mode === 'off' ? 'off' : 'auto';
   const fileHints = normalizeFileHints(args.files);
@@ -1215,8 +1211,10 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     }
   }
 
-  const delegatePromptParts = { resolvedMode: openAudit ? 'audit' : resolvedMode, modeNotice, scopeNotice, resolvedContextPackage, hasRunContext, agentContext };
-  prompt = buildDelegatePrompt({ ...delegatePromptParts, prompt });
+  prompt = buildDelegatePrompt({
+    resolvedMode: openAudit ? 'audit' : resolvedMode,
+    modeNotice, workspaceDirs: scope.dirs, resolvedContextPackage, hasRunContext, agentContext, prompt,
+  });
   const provider = primaryRoute.provider;
 
   if (_cachedModels.length > 0) {
