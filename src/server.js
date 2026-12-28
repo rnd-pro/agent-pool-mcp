@@ -20,7 +20,7 @@ import { modelPoolModelIds } from './runner/model-pool-provider.js';
 import { selectStreamingRunner } from './runner/provider-runners.js';
 import { loadConfig } from './runner/config.js';
 import { runHistoryCleanup } from './runner/history-cleanup.js';
-import { getSystemLoad, recordRateLimitFromResult } from './runner/process-manager.js';
+import { getSystemLoad, listChildrenForTask, recordRateLimitFromResult } from './runner/process-manager.js';
 import { VALID_PROVIDERS, isValidProvider, unknownProviderMessage } from './runner/provider-registry.js';
 import { defaultProvider, isProviderEnabled, resolveProvider } from './runner/provider-policy.js';
 import { resolveExecutionRoute, routeRefusalResult } from './runner/execution-route.js';
@@ -723,8 +723,12 @@ function handleWakeTask(args = {}) {
   if (!isNonEmptyString(args.wake_id) || !isNonEmptyString(args.message)) {
     return { content: [{ type: 'text', text: '❌ Missing required `wake_id` or `message` argument for wake_task.' }], isError: true };
   }
-  const status = getTask(taskId)?.status ?? null;
-  if (status !== 'running') {
+  let task = getTask(taskId);
+  let status = task?.status ?? null;
+  // Only Claude's main-agent PreToolUse hook takes live messages. Other runners
+  // leave the original event on the card for its next turn.
+  if (status !== 'running' || task.provider !== 'claude'
+    || !listChildrenForTask(taskId).some(child => child.pid > 0 && child.pid === task.pid)) {
     return { content: [{ type: 'text', text: JSON.stringify({ ok: true, taskId, requested: false, delivered: false, status }) }] };
   }
   const { delivered } = requestWake(runControlFile(taskId), { wakeId: args.wake_id, message: args.message });

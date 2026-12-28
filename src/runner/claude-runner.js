@@ -25,6 +25,7 @@ import { createModelWatch } from './model-watch.js';
 import { boundedEffort } from './reasoning-effort.js';
 import { runControlFile, takeSuspension } from './run-controls.js';
 import { clearWakes } from './run-wakes.js';
+import { isFailedRunResult } from './run-result.js';
 import {
   createClaudeStreamNormalizer,
   extractSessionId,
@@ -382,7 +383,10 @@ export function runClaudeStreaming({
 
       reportResumeFailure(result, 'claude', sessionId, isMissingTranscript(events, result, sessionId, stderrData));
 
-      clearWakes(controlFile);
+      let receipts = clearWakes(controlFile);
+      if (receipts.length && !suspended && !result.stopped && !violation && !isFailedRunResult(result)) {
+        result.wakeReceipts = receipts;
+      }
       writeSessionTotals(result.sessionId, result.stats?.sessionTotals);
 
       if (resolved) {

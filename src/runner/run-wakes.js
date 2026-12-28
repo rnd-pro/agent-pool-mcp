@@ -43,6 +43,17 @@ function readWake(file) {
 }
 
 /**
+ * @param {{message: string, requestedAt: number, deliveredAt: number|null}} wake
+ * @param {number} now
+ * @returns {boolean}
+ */
+function confirmed(wake, now) {
+  return typeof wake.message === 'string' && wake.message.trim().length > 0
+    && Number.isSafeInteger(wake.requestedAt) && wake.requestedAt > 0
+    && Number.isSafeInteger(wake.deliveredAt) && wake.deliveredAt >= wake.requestedAt && wake.deliveredAt <= now;
+}
+
+/**
  * Ask a running task to take a message at its next tool call. Repeating a wake id never sends it twice: the
  * request reports whether the message was already delivered.
  *
@@ -53,7 +64,7 @@ function readWake(file) {
 export function requestWake(controlFile, { wakeId, message, now = Date.now() }) {
   let file = wakeFile(controlFile, wakeId);
   let existing = readWake(file);
-  if (existing) return { delivered: existing.deliveredAt !== null };
+  if (existing) return { delivered: existing.wakeId === wakeId && existing.message === message && confirmed(existing, now) };
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify({ wakeId, message, requestedAt: now, deliveredAt: null }));
   return { delivered: false };
@@ -76,7 +87,8 @@ export function takeWakes(controlFile, now = Date.now()) {
     .filter(name => name.startsWith(prefix) && name.endsWith('.json'))
     .map(name => path.join(dir, name))
     .map(file => ({ file, wake: readWake(file) }))
-    .filter(({ wake }) => wake && wake.deliveredAt === null)
+    .filter(({ file, wake }) => wake?.deliveredAt === null && typeof wake.message === 'string' && wake.message.trim()
+      && typeof wake.wakeId === 'string' && file === wakeFile(controlFile, wake.wakeId))
     .sort((a, b) => a.wake.requestedAt - b.wake.requestedAt);
   for (let { file, wake } of pending) {
     fs.writeFileSync(file, JSON.stringify({ ...wake, deliveredAt: now }));
@@ -85,16 +97,27 @@ export function takeWakes(controlFile, now = Date.now()) {
 }
 
 /**
- * Remove the wake files of a task whose run ended.
+ * Remove all wake files at the end of a task. Only the Portal's opaque event keys
+ * and their delivery times belong in the durable result.
  *
  * @param {string|null} controlFile
+ * @returns {{wakeId: string, deliveredAt: number}[]}
  */
 export function clearWakes(controlFile) {
-  if (!controlFile) return;
+  if (!controlFile) return [];
   let dir = path.dirname(controlFile);
-  if (!fs.existsSync(dir)) return;
+  if (!fs.existsSync(dir)) return [];
   let prefix = wakePrefix(controlFile);
+  let receipts = [];
   for (let name of fs.readdirSync(dir)) {
-    if (name.startsWith(prefix) && name.endsWith('.json')) fs.rmSync(path.join(dir, name), { force: true });
+    if (!name.startsWith(prefix) || !name.endsWith('.json')) continue;
+    let file = path.join(dir, name);
+    let wake = readWake(file);
+    if (typeof wake?.wakeId === 'string' && /^wake-[0-9a-f]{64}$/.test(wake.wakeId)
+      && file === wakeFile(controlFile, wake.wakeId) && confirmed(wake, Date.now())) {
+      receipts.push({ wakeId: wake.wakeId, deliveredAt: wake.deliveredAt });
+    }
+    fs.rmSync(file, { force: true });
   }
+  return receipts;
 }
