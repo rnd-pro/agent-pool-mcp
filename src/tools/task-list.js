@@ -5,6 +5,7 @@
  */
 
 import { getSystemLoad, listChildren, listChildrenForTask } from '../runner/process-manager.js';
+import { isFailedRunResult } from '../runner/run-result.js';
 import { isLaunching } from '../runner/slot-ledger.js';
 import { countStartedTasks, taskStore } from './task-store.js';
 
@@ -46,6 +47,19 @@ export function listTaskState() {
   };
 }
 
+// A reconnect may miss the terminal notification. Only the matching final
+// response can carry a decision, even if a stopped task returned valid text.
+function recoveryAnswer(id, entry) {
+  let { result } = entry;
+  let text = result?.response;
+  if (entry.status !== 'done' || entry.error || typeof text !== 'string' || text.length > 18000
+    || !text.trim().startsWith('RECOVERY_DECISION: ')) return {};
+  if ((result.taskId != null && result.taskId !== id) || result.softTimeout || result.stopped
+    || result.suspended || result.cancelled || result.signal || result.timeout || result.error
+    || result.deliveryUnknown || result.routeViolation || isFailedRunResult(result)) return {};
+  return { recoveryFinal: text.trim() };
+}
+
 function buildTaskList() {
   const trackedChildren = listChildren();
   const taskIds = new Set(taskStore.keys());
@@ -78,11 +92,7 @@ function buildTaskList() {
       sessionId: entry.sessionId ?? entry.result?.sessionId,
       ...(entry.result?.resumeFailure ? { resumeFailure: entry.result.resumeFailure } : {}),
       ...(entry.result?.providerLimit ? { providerLimit: entry.result.providerLimit } : {}),
-      // A reconnect may miss the terminal notification. Never use event text as a decision.
-      ...(entry.status === 'done' && !entry.result?.softTimeout && !entry.result?.suspended
-        && typeof entry.result?.response === 'string' && entry.result.response.length <= 18000
-        && entry.result.response.trim().startsWith('RECOVERY_DECISION: ')
-        ? { recoveryFinal: entry.result.response.trim() } : {}),
+      ...recoveryAnswer(id, entry),
       resourceGroup: entry.resourceGroup,
       waitingFor: entry.waitingFor ?? null,
       error: entry.error,
