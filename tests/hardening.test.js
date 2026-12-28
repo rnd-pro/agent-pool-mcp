@@ -7,9 +7,11 @@ import path from 'node:path';
 import { isValidProvider, VALID_PROVIDERS } from '../src/server.js';
 import { getBoardStore } from '../src/tools/board-store.js';
 import { getProjectStateDir } from '../src/runtime/paths.js';
+import { injectedSignals } from '../src/operations/host-signals.js';
+import { readProgramCounts } from '../src/operations/process-identity.js';
 import {
   calculateCapacity,
-  countAgentProcesses,
+  getSystemLoad,
   parseRetryDelayMs,
   reportedLimit,
   recordRateLimitFromResult,
@@ -188,16 +190,44 @@ describe('provider waits of a failed run', () => {
 });
 
 describe('busy-host admission inputs', () => {
-  it('does not count a shell wrapper or pgrep as a running agent', () => {
-    const table = [
-      '  12 /bin/sh -c pgrep -f "/usr/local/bin/agy"',
-      '  13 pgrep -f /usr/local/bin/agy',
-      '  14 /usr/local/bin/agy -p hello',
-      '  15 node /usr/local/bin/agy --resume x',
-      '  16 vim notes-about-agy.md',
-    ].join('\n');
-    assert.equal(countAgentProcesses(table, '/usr/local/bin/agy'), 2);
-    assert.equal(countAgentProcesses(table, '/usr/local/bin/agy', { exclude: [14] }), 1);
+  it('counts executable names without reading arguments or guessing what a shell or interpreter runs', () => {
+    let tracked = process.pid + 1;
+    let counts = readProgramCounts('agy', new Set([tracked]), {
+      run(command, args) {
+        assert.deepEqual([command, ...args], ['ps', '-axo', 'pid=,comm=']);
+        return [
+          '  12 /bin/sh',
+          '  13 pgrep',
+          `  ${tracked} /Applications/CLI Tools/agy`,
+          '  15 node',
+          '  16 agy-helper',
+          `  ${process.pid} agy`,
+          `  ${tracked + 1} agy`,
+        ].join('\n');
+      },
+    });
+    assert.deepEqual(counts, { total: 2, external: 1 });
+  });
+
+  it('omits the optional external scan in isolation and keeps the host memory refusal', t => {
+    let bin = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-load-'));
+    let previous = process.env.PATH;
+    t.after(() => {
+      process.env.PATH = previous;
+      fs.rmSync(bin, { recursive: true, force: true });
+    });
+    let marker = path.join(bin, 'scan');
+    fs.writeFileSync(path.join(bin, 'agy'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+    fs.writeFileSync(path.join(bin, 'ps'), `#!/bin/sh\necho scan > "${marker}"\n`, { mode: 0o700 });
+    process.env.PATH = bin + path.delimiter + previous;
+    let load = getSystemLoad({
+      agentAdmission: 'memory',
+      signals: injectedSignals({ cpuCount: 8, load1m: 1, totalMb: 8192, availableMb: 32, pressureLevel: 2 }),
+    });
+    assert.equal(fs.existsSync(marker), false);
+    assert.equal(load.warning, null);
+    assert.equal(load.capacity.reason, 'memory');
+    assert.equal(load.capacity.state, 'constrained');
   });
 
   it('marks the severe cases constrained and only the mild ones busy', () => {

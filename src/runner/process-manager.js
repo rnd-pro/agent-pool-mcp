@@ -7,14 +7,18 @@
  * @module agent-pool/runner/process-manager
  */
 
-import { execFileSync, execSync } from 'node:child_process';
+import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 
+import { findBinary } from '../capabilities/adapters/probe.js';
+import { isIsolationMode } from '../isolation/path-guard.js';
 import { hostSignalReader, parseDarwinVmStatAvailableBytes } from '../operations/host-signals.js';
 import { memoryConstraint } from '../operations/lease-scheduler.js';
+import { readProgramCounts } from '../operations/process-identity.js';
 import { agentAdmissionMode, readHostResourcesPolicy } from '../operations/profiles.js';
 import { ERROR_TEXT, OVERLOADED, recordProviderObservation } from './provider-availability.js';
+import { PROVIDER_BINARIES } from './provider-registry.js';
 
 export { parseDarwinVmStatAvailableBytes };
 
@@ -149,37 +153,8 @@ export function listChildren() {
   return [...children.entries()].map(([pid, info]) => ({ pid, ...info }));
 }
 
-/** Shells and process finders whose command line merely mentions the agent path. */
-const NOT_AN_AGENT = new Set(['sh', 'bash', 'zsh', 'dash', 'fish', 'pgrep', 'pkill', 'ps', 'grep', 'which']);
-
 /**
- * Counts agent processes in a `ps -axo pid=,args=` table: lines whose program
- * (argv[0]) is the agent binary, or a script interpreter running it as argv[1].
- * A `sh -c "pgrep -f <path>"` wrapper or a grep for the path is not an agent.
- *
- * @param {string} table
- * @param {string} agentPath absolute path of the agent binary
- * @param {{exclude?: number[]}} [options] pids never counted
- * @returns {number}
- */
-export function countAgentProcesses(table, agentPath, { exclude = [] } = {}) {
-  const name = agentPath.split('/').pop();
-  const isAgent = (token) => token === agentPath || token === name || token?.endsWith(`/${name}`);
-  let count = 0;
-  for (const line of table.split('\n')) {
-    const match = /^\s*(\d+)\s+(.*)$/.exec(line);
-    if (!match || exclude.includes(Number(match[1]))) continue;
-    const [program, first] = match[2].trim().split(/\s+/);
-    const programName = program.split('/').pop();
-    if (NOT_AN_AGENT.has(programName)) continue;
-    if (isAgent(program) || (/^(node|bun|deno|python3?)$/.test(programName) && isAgent(first))) count += 1;
-  }
-  return count;
-}
-
-/**
- * Get system-wide Antigravity process load.
- * Counts all `agy` processes on the system, separating ours from external.
+ * Report host capacity and an optional warning about other visible Antigravity executables.
  * The agent limit follows the agent admission mode (profiles.js agentAdmissionMode): `memory` (default,
  * the measured headroom) or `cpu`, which also caps it at half the CPUs.
  *
@@ -194,23 +169,17 @@ export function countAgentProcesses(table, agentPath, { exclude = [] } = {}) {
  */
 export function getSystemLoad(options = {}) {
   let total = 0;
-  let notOurs = 0;
-  try {
-    // scanAgents: false skips the process-table scan (admission checks only need CPU and memory).
-    const antigravityPath = options.scanAgents === false
-      ? ''
-      : execSync('which agy 2>/dev/null || true', { encoding: 'utf-8' }).trim();
-    if (antigravityPath) {
-      const table = execFileSync('ps', ['-axo', 'pid=,args='], { encoding: 'utf-8' });
-      total = countAgentProcesses(table, antigravityPath, { exclude: [process.pid] });
-      notOurs = countAgentProcesses(table, antigravityPath, { exclude: [process.pid, ...children.keys()] });
+  let external = 0;
+  let program = PROVIDER_BINARIES.antigravity;
+  if (options.scanAgents !== false && !isIsolationMode() && findBinary(program)) {
+    try {
+      ({ total, external } = readProgramCounts(program, children));
+    } catch {
+      // An unavailable advisory count must not interrupt the real host checks.
     }
-  } catch {
-    // ps not available or failed
   }
 
-  const ours = children.size;
-  const external = notOurs;
+  let ours = children.size;
   const mode = options.agentAdmission ?? agentAdmissionMode();
   let signals = options.signals
     ?? (mode === 'memory' ? (options.readSignals ?? hostSignalReader(os.homedir()))() : undefined);

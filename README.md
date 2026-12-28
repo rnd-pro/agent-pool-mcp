@@ -35,6 +35,10 @@ When the primary agent and the peer worker are **different foundation models** (
 
 Non-blocking task delegation to CLI workers. The primary agent fires off a task and continues working — polling for results when ready. Workers get full filesystem access (`delegate_task`) or read-only mode (`delegate_task_readonly`). Cancel anytime with `cancel_task`.
 
+The optional Antigravity load warning uses process IDs and executable names only.
+It can miss a CLI that runs under an interpreter name. Isolated runs omit this
+warning. Admission still uses actual resource measurements and reservations.
+
 Codex tasks can pass model-specific `reasoningEffort` and `serviceTier` values.
 The same canonical fields are supported by resource-group profiles, scheduled
 tasks, and pipeline steps and are validated by the installed Codex CLI.
