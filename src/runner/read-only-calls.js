@@ -141,7 +141,7 @@ export function isOwnCardTransitionCall(tool, input = {}, workItemId = null) {
 
 const ORDER_KEYS = {
   link_dependency: new Set(['action', 'boardId', 'cardId', 'runId', 'dependsOn']),
-  transition: new Set(['action', 'boardId', 'cardId', 'runId', 'toColumnId', 'reason']),
+  transition: new Set(['action', 'boardId', 'cardId', 'runId', 'toColumnId', 'reason', 'expectedVersion']),
 };
 
 /**
@@ -159,6 +159,8 @@ export function isCardOrderingCall(tool, input = {}, workItemId = null) {
   if (!PORTAL_SERVERS.has(server) || name !== BOARD_TOOL || !workItemId) return false;
   if (typeof args.cardId !== 'string' || !args.cardId) return false;
   if (args.runId !== undefined && (typeof args.runId !== 'string' || !args.runId.trim())) return false;
+  if (Object.hasOwn(args, 'expectedVersion')
+    && (args.action !== 'transition' || !Number.isSafeInteger(args.expectedVersion) || args.expectedVersion < 1)) return false;
   let keys = Object.hasOwn(ORDER_KEYS, args.action) ? ORDER_KEYS[args.action] : null;
   return Boolean(keys) && Object.keys(args).every(key => keys.has(key));
 }

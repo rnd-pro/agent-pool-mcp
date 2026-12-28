@@ -632,9 +632,18 @@ describe('orchestrate-only stages', () => {
     let hub = (input) => decide('mcp__agent-portal__call_tool', { name: 'workflow_board', arguments: input });
     let link = { action: 'link_dependency', cardId: 'card-3', runId: 'run-1', dependsOn: [{ cardId: 'card-2' }] };
     let move = { action: 'transition', cardId: 'card-3', runId: 'run-1', toColumnId: 'orchestrate' };
+    let ready = {
+      action: 'transition',
+      boardId: 'agent-workflow-default',
+      cardId: 'card-3',
+      expectedVersion: 17,
+      toColumnId: 'ready',
+      reason: 'Start the child card.',
+    };
     let orders = [
       link,
       move,
+      ready,
       { ...link, runId: undefined },
       { ...move, runId: undefined },
       { ...link, cardId: 'card-1' },
@@ -649,6 +658,13 @@ describe('orchestrate-only stages', () => {
       { ...move, runId: 7 },
       { ...move, force: true },
       { ...move, extra: 'x' },
+      { ...ready, force: true },
+      { ...ready, action: ['transition'] },
+      { ...ready, expectedVersion: '17' },
+      { ...ready, expectedVersion: 0 },
+      { ...ready, expectedVersion: 1.5 },
+      { ...ready, expectedVersion: null },
+      { ...link, expectedVersion: 17 },
       { ...link, cardId: undefined },
       { ...link, reason: 'x' },
       { ...link, action: 'unlink_dependency' },
