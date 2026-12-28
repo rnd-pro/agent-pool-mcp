@@ -1260,6 +1260,24 @@ describe('live wakes of a running task', () => {
     clearWakes(controlFile);
   });
 
+  it('never confirms a live wake with a missing timestamp or a mismatched key', () => {
+    let controlFile = path.join(tmp, 'wake-invalid.json');
+    let wakeId = 'wake-' + 'f'.repeat(64);
+    let file = path.join(tmp, 'wake-invalid.wake-' + wakeId + '.json');
+    let invalid = [
+      {}, { deliveredAt: 1 }, { deliveredAt: Date.now() + 60_000 },
+      { wakeId: wakeId + '0', deliveredAt: 4 }, { message: undefined, deliveredAt: 4 },
+    ];
+    for (let record of invalid) {
+      fs.writeFileSync(file, JSON.stringify({ wakeId, message: 'Check', requestedAt: 2, ...record }));
+      assert.deepEqual(requestWake(controlFile, { wakeId, message: 'Check' }), { delivered: false });
+      assert.deepEqual(clearWakes(controlFile), []);
+    }
+    fs.writeFileSync(file, JSON.stringify({ wakeId, message: 'Original', requestedAt: 2, deliveredAt: 4 }));
+    assert.deepEqual(requestWake(controlFile, { wakeId, message: 'Other' }), { delivered: false });
+    assert.deepEqual(clearWakes(controlFile), [{ wakeId, deliveredAt: 4 }]);
+  });
+
   it('removes the wakes of a run that ended without taking them', () => {
     let controlFile = path.join(tmp, 'wake-clear.json');
     requestWake(controlFile, { wakeId: 'w4', message: 'Too late.' });

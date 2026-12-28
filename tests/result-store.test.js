@@ -1,10 +1,10 @@
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { readTaskResult } from '../src/runner/result-store.js';
+import { readTaskResult, resultForAdmission } from '../src/runner/result-store.js';
 import { getSlotLedger } from '../src/runner/slot-ledger.js';
 import { completeTask, createTask, failTask, formatTaskResult, removeTask, setNotifyCallback } from '../src/tools/results.js';
 
@@ -12,6 +12,35 @@ import { completeTask, createTask, failTask, formatTaskResult, removeTask, setNo
 // in-memory task is gone (an Agent Pool restart).
 describe('durable task results', () => {
   afterEach(() => setNotifyCallback(null));
+
+  for (let status of ['done', 'error']) {
+    it(`recovers a ${status} result by admission after the slot and memory are gone`, () => {
+      let taskId = randomUUID();
+      let admissionId = randomUUID();
+      createTask(taskId, 'Review', null, 'plan', process.cwd(), 'reviewer', null, null, null, null, null, { admissionId });
+      if (status === 'done') completeTask(taskId, { response: 'Done', stats: {} });
+      else failTask(taskId, 'Interrupted');
+      removeTask(taskId);
+      let record = resultForAdmission(admissionId);
+      assert.equal(record.taskId, taskId);
+      assert.equal(record.status, status);
+      assert.equal(resultForAdmission(randomUUID()), null);
+      let file = path.join(getSlotLedger().dir, 'results', `${taskId}.json`);
+      fs.writeFileSync(file, JSON.stringify({ ...record, admissionId: randomUUID() }));
+      assert.equal(resultForAdmission(admissionId), null);
+    });
+  }
+
+  it('treats an incomplete or damaged admission pointer as unconfirmed', () => {
+    let admissionId = randomUUID();
+    let key = createHash('sha256').update(admissionId).digest('hex');
+    let file = path.join(getSlotLedger().dir, 'results', `${key}.admission`);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ taskId: randomUUID() }));
+    assert.equal(resultForAdmission(admissionId), null);
+    fs.writeFileSync(file, '{');
+    assert.equal(resultForAdmission(admissionId), null);
+  });
 
   it('returns a typed settlement after restart without exposing the prompt, session or nested credentials', () => {
     let taskId = randomUUID();

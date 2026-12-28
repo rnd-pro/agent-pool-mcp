@@ -522,6 +522,56 @@ for (const event of events) console.log(JSON.stringify(event));
     assert.deepEqual(recoveries, []);
   });
 
+  it('keeps only confirmed live wake receipts through task completion and removal', async () => {
+    let { createServer } = await import('../src/server.js');
+    let { createTask, completeTask, removeTask, setNotifyCallback } = await import('../src/tools/results.js');
+    let { runControlFile } = await import('../src/runner/run-controls.js');
+    let { takeWakes } = await import('../src/runner/run-wakes.js');
+    let { resultForAdmission } = await import('../src/runner/result-store.js');
+    let { runClaudeStreaming } = await import('../src/runner/claude-runner.js');
+    let handler = createServer()._requestHandlers.get('tools/call');
+    setNotifyCallback(null);
+    let wakeId = 'wake-' + 'a'.repeat(64);
+    let send = async (taskId, key) => {
+      let args = { task_id: taskId, wake_id: key, message: 'Private follow-up' };
+      let answer = await handler({ method: 'tools/call', params: { name: 'wake_task', arguments: args } }, {});
+      return JSON.parse(answer.content[0].text);
+    };
+    for (let provider of ['codex', 'antigravity', 'claude']) {
+      let taskId = crypto.randomUUID();
+      let admissionId = 'dispatch-' + taskId;
+      let file = runControlFile(taskId);
+      let deliveredAt;
+      createTask(taskId, 'hello', null, 'yolo', tmpDir, 'impl', null, null, null, null, null, { provider, admissionId });
+      try {
+        assert.equal((await send(taskId, wakeId)).requested, false);
+        let running = provider === 'claude' ? runClaudeStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5, taskId }) : null;
+        let answer = await send(taskId, wakeId);
+        assert.equal(answer.requested, provider === 'claude');
+        assert.equal(answer.delivered, false);
+        deliveredAt = Date.now();
+        let messages = takeWakes(file, deliveredAt);
+        if (provider !== 'claude') {
+          assert.deepEqual(messages, []);
+          continue;
+        }
+        assert.deepEqual(messages, ['Private follow-up']);
+        await send(taskId, 'wake-' + 'b'.repeat(64));
+        let result = await running;
+        completeTask(taskId, result);
+        assert.deepEqual(takeWakes(file), []);
+        assert.equal((await send(taskId, wakeId)).requested, false);
+      } finally {
+        removeTask(taskId);
+      }
+      let stored = resultForAdmission(admissionId);
+      assert.equal(stored.taskId, taskId);
+      assert.equal(stored.status, 'done');
+      assert.deepEqual(stored.result.wakeReceipts, [{ wakeId, deliveredAt }]);
+      assert.doesNotMatch(JSON.stringify(stored), /Private follow-up/);
+    }
+  });
+
   it('clears a pending wake on terminal resume failure without replay', async () => {
     process.env.CLAUDE_RUNNER_EVENTS = JSON.stringify({
       first: [{ type: 'result', result: 'fresh answer', is_error: false, num_turns: 1 }],
@@ -530,7 +580,7 @@ for (const event of events) console.log(JSON.stringify(event));
     let { runClaudeStreaming } = await import('../src/runner/claude-runner.js');
     let { createTask, removeTask, setNotifyCallback } = await import('../src/tools/results.js');
     let { runControlFile } = await import('../src/runner/run-controls.js');
-    let { requestWake } = await import('../src/runner/run-wakes.js');
+    let { requestWake, takeWakes } = await import('../src/runner/run-wakes.js');
     let taskId = '7b1d9e24-3c6a-4a8f-9e2b-5f0c1d2a3b4c';
     let controlFile = runControlFile(taskId);
     let wakeFile = path.join(path.dirname(controlFile), `${taskId}.wake-w1.json`);
@@ -541,9 +591,12 @@ for (const event of events) console.log(JSON.stringify(event));
       }
     });
     createTask(taskId, 'hello', null, 'yolo', tmpDir, 'impl', null, null, null, null, null, {});
+    requestWake(controlFile, { wakeId: 'wake-' + 'c'.repeat(64), message: 'Received' });
+    assert.deepEqual(takeWakes(controlFile), ['Received']);
     requestWake(controlFile, { wakeId: 'w1', message: 'Owner reply.' });
     try {
-      await runClaudeStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5, sessionId: 'missing-session-2', taskId });
+      let result = await runClaudeStreaming({ prompt: 'hello', cwd: tmpDir, timeout: 5, sessionId: 'missing-session-2', taskId });
+      assert.equal(result.wakeReceipts, undefined);
     } finally {
       setNotifyCallback(null);
       removeTask(taskId);

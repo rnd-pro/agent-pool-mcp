@@ -100,6 +100,26 @@ export function parseProcessTable(text, readAt) {
 }
 
 /**
+ * Count instances of this executable outside the reporting process, for display only.
+ * Neither count proves ownership.
+ * @param {string} program basename of the executable
+ * @param {{has: (pid: number) => boolean}} tracked locally tracked children
+ * @param {{run?: (command: string, args: string[]) => string}} [options]
+ * @returns {{total: number, external: number}}
+ */
+export function readProgramCounts(program, tracked, { run = runPs } = {}) {
+  let pids = new Set();
+  for (let line of run('ps', ['-axo', 'pid=,comm=']).split('\n')) {
+    let match = /^\s*(\d+)\s+(.+?)\s*$/.exec(line);
+    if (match && path.basename(match[2]) === program) pids.add(Number(match[1]));
+  }
+  pids.delete(process.pid);
+  let external = 0;
+  for (let pid of pids) if (!tracked.has(pid)) external++;
+  return { total: pids.size, external };
+}
+
+/**
  * Read the host process table once (names only).
  * @param {{now?: () => number, run?: (command: string, args: string[]) => string}} [options]
  * @returns {ProcessTable}
