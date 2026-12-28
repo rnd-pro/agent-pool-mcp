@@ -274,11 +274,11 @@ describe('the end of a run', () => {
     for (let [body, status] of [[PARTIAL.claude, 'error'], [ANSWERED.claude, 'done']]) {
       stub('claude', body + HOLD);
       let taskId = await start(CLAUDE);
-      let deliveredAt = Date.now();
       requestWake(runControlFile(taskId), {
         wakeId,
         message: 'Follow-up',
       });
+      let deliveredAt = Date.now();
       assert.deepEqual(takeWakes(runControlFile(taskId), deliveredAt), ['Follow-up']);
       let task = getTask(taskId);
       await until(() => task.status !== 'running', 'the task ended');
