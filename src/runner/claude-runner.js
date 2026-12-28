@@ -385,7 +385,7 @@ export function runClaudeStreaming({
       reportResumeFailure(result, 'claude', sessionId, isMissingTranscript(events, result, sessionId, stderrData), reportedSessionId(events));
 
       let receipts = clearWakes(controlFile);
-      if (receipts.length && !suspended && !result.stopped && !violation && !isFailedRunResult(result)) {
+      if (receipts.length && !suspended && (!result.stopped || result.answeredBeforeStop) && !violation && !isFailedRunResult(result)) {
         result.wakeReceipts = receipts;
       }
       writeSessionTotals(result.sessionId, result.stats?.sessionTotals);

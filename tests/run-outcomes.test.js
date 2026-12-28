@@ -11,6 +11,8 @@ import { loadConfig, resetConfig } from '../src/runner/config.js';
 import { availabilityRefusal, recordProviderObservation } from '../src/runner/provider-availability.js';
 import { selectStreamingRunner } from '../src/runner/provider-runners.js';
 import { onRunClosed } from '../src/runner/run-close.js';
+import { runControlFile } from '../src/runner/run-controls.js';
+import { requestWake, takeWakes } from '../src/runner/run-wakes.js';
 import { createServer } from '../src/server.js';
 import { consultPeer } from '../src/tools/consult.js';
 import { createGroup } from '../src/tools/groups.js';
@@ -265,6 +267,29 @@ describe('the end of a run', () => {
       }
     });
   }
+
+  it('keeps the receipt of a wake when a run limit stops a run after its answer', async () => {
+    loadConfig().limits.hardTimeoutMultiplier = 0.001;
+    let wakeId = `wake-${'a'.repeat(64)}`;
+    for (let [body, status] of [[PARTIAL.claude, 'error'], [ANSWERED.claude, 'done']]) {
+      stub('claude', body + HOLD);
+      let taskId = await start(CLAUDE);
+      let deliveredAt = Date.now();
+      requestWake(runControlFile(taskId), {
+        wakeId,
+        message: 'Follow-up',
+      });
+      assert.deepEqual(takeWakes(runControlFile(taskId), deliveredAt), ['Follow-up']);
+      let task = getTask(taskId);
+      await until(() => task.status !== 'running', 'the task ended');
+      assert.equal(task.status, status, task.error);
+      assert.equal(task.result.stopped?.reason, 'inactivity');
+      assert.deepEqual(task.result.wakeReceipts, status === 'done' ? [{
+        wakeId,
+        deliveredAt,
+      }] : undefined);
+    }
+  });
 
   it('keeps the answer that reached the step limit', async () => {
     loadConfig().limits.maxSteps = 1;

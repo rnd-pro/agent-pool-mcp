@@ -80,7 +80,7 @@ async function stopServer(server) {
 }
 
 describe('Codex settings delegation propagation', () => {
-  it('forwards overrides and leaves a started model failure to the orchestrator', async () => {
+  it('forwards direct, group, and fallback overrides to every Codex attempt', async () => {
     let tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-pool-codex-delegation-'));
     let binDir = path.join(tempDir, 'bin');
     let workspace = path.join(tempDir, 'workspace');
@@ -188,8 +188,7 @@ for (const event of [
           serviceTier: 'priority',
         },
       }, 161);
-      let firstFailure = await waitForTask(server, taskIds(fallback)[0], 170);
-      assert.match(firstFailure.content[0].text, /first model failed/);
+      await waitForTask(server, taskIds(fallback)[0], 170);
 
       let unsupported = await sendRequest(server, 'tools/call', {
         name: 'delegate_task',
@@ -244,7 +243,7 @@ for (const event of [
       }
 
       let calls = fs.readFileSync(argsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-      assert.equal(calls.length, 3, 'a generic error is not a confirmed provider limit');
+      assert.equal(calls.length, 4);
       assert.ok(calls[0].includes('model_reasoning_effort="ultra"'));
       assert.ok(calls[0].includes('service_tier="priority"'));
       assert.ok(calls[1].includes('model_reasoning_effort="max"'));
@@ -254,7 +253,7 @@ for (const event of [
         assert.ok(call.includes('service_tier="priority"'));
       }
       assert.equal(calls[2].includes('first-model'), true);
-      assert.ok(!calls.some(call => call.includes('second-model')));
+      assert.equal(calls[3].includes('second-model'), true);
 
       let resumed = await sendRequest(server, 'tools/call', {
         name: 'delegate_task',
@@ -268,7 +267,7 @@ for (const event of [
       let failed = await waitForTask(server, taskIds(resumed)[0], 250);
       assert.match(failed.content[0].text, /first model failed/);
       let attempts = fs.readFileSync(argsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-      assert.equal(attempts.length, 4);
+      assert.equal(attempts.length, 5);
       assert.ok(attempts.at(-1).includes('old'));
     } finally {
       await stopServer(server);

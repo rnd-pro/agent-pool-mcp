@@ -366,6 +366,25 @@ describe('task results', () => {
     }
   });
 
+  it('keeps a recovery decision that was complete before a run limit stopped the CLI', t => {
+    let response = 'RECOVERY_DECISION: {"runId":"earlier"}';
+    let id = 'answered-before-stop';
+    t.after(() => removeTask(id));
+    createTask(id, 'inspect', null, 'plan', TEST_CWD);
+    completeTask(id, {
+      exitCode: null,
+      response,
+      signal: 'SIGTERM',
+      stopped: {
+        reason: 'inactivity',
+      },
+      answeredBeforeStop: true,
+    });
+    let task = listAllTasks().find(item => item.id === id);
+    assert.equal(task.status, 'done');
+    assert.equal(task.recoveryFinal, response);
+  });
+
   it('persists the late result of a soft-timed-out task', () => {
     fs.mkdirSync(TEST_CWD, { recursive: true });
     createTask('soft-persist-task', 'slow prompt', null, 'plan', TEST_CWD, 'reviewer', null, 'chat-4', null, null, 'review', {

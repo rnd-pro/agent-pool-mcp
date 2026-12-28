@@ -54,8 +54,9 @@ function recoveryAnswer(id, entry) {
   let text = result?.response;
   if (entry.status !== 'done' || entry.error || typeof text !== 'string' || text.length > 18000
     || !text.trim().startsWith('RECOVERY_DECISION: ')) return {};
-  if ((result.taskId != null && result.taskId !== id) || result.softTimeout || result.stopped
-    || result.suspended || result.cancelled || result.signal || result.timeout || result.error
+  if ((result.taskId != null && result.taskId !== id) || result.softTimeout
+    || ((result.stopped || result.signal) && !result.answeredBeforeStop)
+    || result.suspended || result.cancelled || result.timeout || result.error
     || result.deliveryUnknown || result.routeViolation || isFailedRunResult(result)) return {};
   return { recoveryFinal: text.trim() };
 }
