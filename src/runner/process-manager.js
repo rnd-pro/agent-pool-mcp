@@ -18,13 +18,24 @@ import { memoryConstraint } from '../operations/lease-scheduler.js';
 import { readProgramCounts } from '../operations/process-identity.js';
 import { agentAdmissionMode, readHostResourcesPolicy } from '../operations/profiles.js';
 import { ERROR_TEXT, LONGEST_WAIT_MS, OVERLOADED, recordProviderObservation } from './provider-availability.js';
+import { listChildren } from './process-shutdown.js';
 import { PROVIDER_BINARIES } from './provider-registry.js';
 
 export { parseDarwinVmStatAvailableBytes };
+export {
+  trackChild,
+  killGroup,
+  untrackChild,
+  killAll,
+  killChildrenForTask,
+  listChildrenForTask,
+  listChildren,
+  addShutdownHook,
+  enableEmbeddedShutdown,
+  shutdownPool,
+  requestPoolShutdown,
+} from './process-shutdown.js';
 
-/** @type {Map<number, {taskId: string, startTime: number, label: string}>} */
-const children = new Map();
-const DEFAULT_KILL_GRACE_MS = 500;
 const MIB = 1024 * 1024;
 const DEFAULT_ESTIMATED_TASK_MEMORY_BYTES = 512 * MIB;
 const DEFAULT_MEMORY_RESERVE_BYTES = 512 * MIB;
@@ -34,131 +45,11 @@ export const CONSTRAINED_LOAD_RATIO = 1.5;
 /** `kern.memorystatus_vm_pressure_level` of a macOS host without memory pressure. */
 
 /**
- * Register a spawned child process for tracking.
- *
- * @param {number} pid - Child process PID
- * @param {string} taskId - Associated task ID
- * @param {string} [label] - Human-readable label
- */
-export function trackChild(pid, taskId, label = '') {
-  children.set(pid, { taskId, startTime: Date.now(), label });
-}
-
-/**
- * Kill an entire process group by PID.
- * Uses negative PID to kill the process group (only works with detached processes).
- *
- * @param {number} pid - Process PID
- * @returns {boolean} Whether kill signal was sent
- */
-export function killGroup(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(-pid, 'SIGTERM');
-    children.delete(pid);
-    scheduleKillEscalation(pid);
-    return true;
-  } catch (err) {
-    // ESRCH = process not found (already dead)
-    if (err.code === 'ESRCH') {
-      children.delete(pid);
-      return false;
-    }
-    // EPERM = no permission — try simple kill
-    try {
-      process.kill(pid, 'SIGTERM');
-      children.delete(pid);
-      scheduleKillEscalation(pid, false);
-      return true;
-    } catch {
-      children.delete(pid);
-      return false;
-    }
-  }
-}
-
-function scheduleKillEscalation(pid, group = true) {
-  let timer = setTimeout(() => {
-    try {
-      process.kill(group ? -pid : pid, 0);
-    } catch {
-      return;
-    }
-
-    try {
-      process.kill(group ? -pid : pid, 'SIGKILL');
-    } catch {
-      // Process already exited or cannot be killed; cleanup remains best effort.
-    }
-  }, DEFAULT_KILL_GRACE_MS);
-  timer.unref?.();
-}
-
-/**
  * @param {import('node:child_process').ChildProcess} child
  * @returns {boolean} whether the process is gone, by an exit code or by a signal
  */
 export function hasEnded(child) {
   return child.exitCode !== null || Boolean(child.signalCode);
-}
-
-/**
- * Untrack a child process (called on normal exit).
- *
- * @param {number} pid
- */
-export function untrackChild(pid) {
-  children.delete(pid);
-}
-
-/**
- * Kill all tracked child processes.
- * Called on SIGTERM/SIGINT for graceful shutdown.
- *
- * @returns {number} Number of processes killed
- */
-export function killAll() {
-  let killed = 0;
-  for (const pid of children.keys()) {
-    if (killGroup(pid)) killed++;
-  }
-  return killed;
-}
-
-/**
- * Kill all tracked child processes for a specific task.
- *
- * @param {string} taskId
- * @returns {{attempted: number, killed: number}}
- */
-export function killChildrenForTask(taskId) {
-  let attempted = 0;
-  let killed = 0;
-  for (const [pid, info] of [...children.entries()]) {
-    if (info.taskId !== taskId) continue;
-    attempted++;
-    if (killGroup(pid)) killed++;
-  }
-  return { attempted, killed };
-}
-
-/**
- * List tracked child processes for a specific task.
- *
- * @param {string} taskId
- * @returns {Array<{pid: number, taskId: string, startTime: number, label: string}>}
- */
-export function listChildrenForTask(taskId) {
-  return listChildren().filter((child) => child.taskId === taskId);
-}
-
-/**
- * Get list of currently tracked processes.
- *
- * @returns {Array<{pid: number, taskId: string, startTime: number, label: string}>}
- */
-export function listChildren() {
-  return [...children.entries()].map(([pid, info]) => ({ pid, ...info }));
 }
 
 /**
@@ -178,16 +69,17 @@ export function listChildren() {
 export function getSystemLoad(options = {}) {
   let total = 0;
   let external = 0;
+  let tracked = new Set(listChildren().map((child) => child.pid));
   let program = PROVIDER_BINARIES.antigravity;
   if (options.scanAgents !== false && !isIsolationMode() && findBinary(program)) {
     try {
-      ({ total, external } = readProgramCounts(program, children));
+      ({ total, external } = readProgramCounts(program, tracked));
     } catch {
       // An unavailable advisory count must not interrupt the real host checks.
     }
   }
 
-  let ours = children.size;
+  let ours = tracked.size;
   const mode = options.agentAdmission ?? agentAdmissionMode();
   let signals = options.signals
     ?? (mode === 'memory' ? (options.readSignals ?? hostSignalReader(os.homedir()))() : undefined);
@@ -388,39 +280,6 @@ function positiveIntegerEnv(name, fallback) {
 function nonNegativeInteger(value, fallback) {
   return Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
 }
-
-/** @type {Array<(signal: string) => void>} */
-const shutdownHooks = [];
-
-/** Runs `hook` on SIGTERM/SIGINT after children are killed, before exit. */
-export function addShutdownHook(hook) {
-  shutdownHooks.push(hook);
-}
-
-function runShutdownHooks(signal) {
-  for (const hook of shutdownHooks) {
-    try { hook(signal); } catch { /* keep exiting */ }
-  }
-}
-
-// Cleanup on exit signals
-process.on('SIGTERM', () => {
-  const count = killAll();
-  runShutdownHooks('SIGTERM');
-  if (count > 0) {
-    console.error(`[agent-pool] SIGTERM: killed ${count} child process(es)`);
-  }
-  process.exit(0);
-});
-
-process.on('SIGINT', () => {
-  const count = killAll();
-  runShutdownHooks('SIGINT');
-  if (count > 0) {
-    console.error(`[agent-pool] SIGINT: killed ${count} child process(es)`);
-  }
-  process.exit(0);
-});
 
 // ── Provider limits of a failed run ───────────────────────────────────────
 // A limit in the provider's own error event waits for the reset it names. The
