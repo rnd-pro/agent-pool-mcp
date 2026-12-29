@@ -632,9 +632,18 @@ describe('orchestrate-only stages', () => {
     let hub = (input) => decide('mcp__agent-portal__call_tool', { name: 'workflow_board', arguments: input });
     let link = { action: 'link_dependency', cardId: 'card-3', runId: 'run-1', dependsOn: [{ cardId: 'card-2' }] };
     let move = { action: 'transition', cardId: 'card-3', runId: 'run-1', toColumnId: 'orchestrate' };
+    let ready = {
+      action: 'transition',
+      boardId: 'agent-workflow-default',
+      cardId: 'card-3',
+      expectedVersion: 17,
+      toColumnId: 'ready',
+      reason: 'Start the child card.',
+    };
     let orders = [
       link,
       move,
+      ready,
       { ...link, runId: undefined },
       { ...move, runId: undefined },
       { ...link, cardId: 'card-1' },
@@ -649,6 +658,13 @@ describe('orchestrate-only stages', () => {
       { ...move, runId: 7 },
       { ...move, force: true },
       { ...move, extra: 'x' },
+      { ...ready, force: true },
+      { ...ready, action: ['transition'] },
+      { ...ready, expectedVersion: '17' },
+      { ...ready, expectedVersion: 0 },
+      { ...ready, expectedVersion: 1.5 },
+      { ...ready, expectedVersion: null },
+      { ...link, expectedVersion: 17 },
       { ...link, cardId: undefined },
       { ...link, reason: 'x' },
       { ...link, action: 'unlink_dependency' },
@@ -1258,6 +1274,24 @@ describe('live wakes of a running task', () => {
     assert.equal(JSON.parse(refused.stdout).hookSpecificOutput.permissionDecision, 'deny');
     assert.deepEqual(requestWake(controlFile, { wakeId: 'w3', message: 'Child blocked: which lane?' }), { delivered: false });
     clearWakes(controlFile);
+  });
+
+  it('never confirms a live wake with a missing timestamp or a mismatched key', () => {
+    let controlFile = path.join(tmp, 'wake-invalid.json');
+    let wakeId = 'wake-' + 'f'.repeat(64);
+    let file = path.join(tmp, 'wake-invalid.wake-' + wakeId + '.json');
+    let invalid = [
+      {}, { deliveredAt: 1 }, { deliveredAt: Date.now() + 60_000 },
+      { wakeId: wakeId + '0', deliveredAt: 4 }, { message: undefined, deliveredAt: 4 },
+    ];
+    for (let record of invalid) {
+      fs.writeFileSync(file, JSON.stringify({ wakeId, message: 'Check', requestedAt: 2, ...record }));
+      assert.deepEqual(requestWake(controlFile, { wakeId, message: 'Check' }), { delivered: false });
+      assert.deepEqual(clearWakes(controlFile), []);
+    }
+    fs.writeFileSync(file, JSON.stringify({ wakeId, message: 'Original', requestedAt: 2, deliveredAt: 4 }));
+    assert.deepEqual(requestWake(controlFile, { wakeId, message: 'Other' }), { delivered: false });
+    assert.deepEqual(clearWakes(controlFile), [{ wakeId, deliveredAt: 4 }]);
   });
 
   it('removes the wakes of a run that ended without taking them', () => {

@@ -4,6 +4,8 @@
  *
  * @module agent-pool/tool-definitions
  */
+import { WORKSPACE_GUIDANCE } from './tools/delegate-prompt.js';
+
 /**
  * Build model description string for tool schema.
  * @param {string[]} models
@@ -173,13 +175,13 @@ export function getToolDefinitions(ctx = {}) {
     name: 'delegate_task',
     description: [
       'Delegate a coding task to a CLI agent running in headless mode.',
-      'The agent is sandboxed to `cwd` directory only. Use `include_dirs` to grant access to additional directories.',
+      'Pass the working directory in `cwd` and any authorized additional project directories in `include_dirs`.',
       'Use this for parallel work: code review, testing, refactoring, analysis, or any dev task.',
       '',
       'Returns a task_id immediately (non-blocking). Use get_task_result to check status and retrieve the result.',
       '',
       'IMPORTANT: CLI providers can take ~15-20s before the agent begins working. Set timeout to at least 60s for simple tasks, 300s+ for complex analysis.',
-      'WORKSPACE: The agent can only use file tools within `cwd` and `include_dirs`. For other paths it can use shell commands (cat, find, ls).',
+      WORKSPACE_GUIDANCE,
     ].join('\n'),
     inputSchema: {
       type: 'object',
@@ -201,7 +203,7 @@ export function getToolDefinitions(ctx = {}) {
         runner: { type: 'string', description: 'Runner ID from agent-pool.config.json. Default: "local". Use SSH runners for remote execution.' },
         policy: { type: 'string', description: 'Policy file for tool restrictions. Use built-in template name (e.g. "read-only", "safe-edit") or absolute path to .yaml policy file.' },
         on_wait_hint: { type: 'string', description: 'Custom coaching message shown when polling for results. Guides the calling agent on what to do while waiting.' },
-        include_dirs: { type: 'array', items: { type: 'string' }, description: 'Additional directories to include in the agent workspace scope. By default the agent only has access to cwd. Use this to grant access to other project dirs, config dirs, etc.' },
+        include_dirs: { type: 'array', items: { type: 'string' }, description: 'Additional authorized workspace directories for this task.' },
         read_dirs: { type: 'array', items: { type: 'string' }, description: 'Absolute directories the run may read besides cwd. Unlike include_dirs, this grants no write permission and loads no skills, commands or agents from them. Claude Code runs only; other providers ignore it and the result says so.' },
         allowed_tools: { type: 'array', items: { type: 'string' }, description: 'Provider tool allowlist passed to compatible runners. For Claude, entries map to --allowedTools, e.g. "Bash(node --check *)".' },
         agent_slug: { type: 'string', description: 'Agent identity slug (e.g. "backend-engineer"). Auto-resolves prompt from team-memory agents/{slug}.md with composed skills. Takes priority over legacy "skill" parameter.' },
@@ -220,14 +222,14 @@ export function getToolDefinitions(ctx = {}) {
     name: 'delegate_task_readonly',
     description: [
       'Delegate a read-only analysis task to a CLI agent.',
-      'The agent is sandboxed to `cwd` directory only. Use `include_dirs` to grant access to additional directories.',
+      'Pass the working directory in `cwd` and any authorized additional project directories in `include_dirs`.',
       'It is semantically identical to delegate_task but signals that the task is primarily for analysis.',
       'Use this for code review, architecture analysis, finding bugs, writing reports, etc.',
       '',
       'Returns a task_id immediately (non-blocking). Use get_task_result to check status and retrieve the result.',
       '',
       'IMPORTANT: CLI providers can take ~15-20s before the agent begins working. Set timeout to at least 60s for simple tasks, 300s+ for complex analysis.',
-      'WORKSPACE: The agent can only use file tools within `cwd` and `include_dirs`. For other paths it can use shell commands (cat, find, ls).',
+      WORKSPACE_GUIDANCE,
     ].join('\n'),
     inputSchema: {
       type: 'object',
@@ -242,7 +244,7 @@ export function getToolDefinitions(ctx = {}) {
         session_id: { type: 'string', description: 'Resume an existing provider session/thread by ID. Supported by Antigravity, Codex, OpenCode, and Claude Code where available. Use list_sessions for Antigravity sessions.' },
         runner: { type: 'string', description: 'Runner ID from agent-pool.config.json. Default: "local". Use SSH runners for remote execution.' },
         on_wait_hint: { type: 'string', description: 'Custom coaching message shown when polling for results.' },
-        include_dirs: { type: 'array', items: { type: 'string' }, description: 'Additional directories to include in the agent workspace scope. By default the agent only has access to cwd.' },
+        include_dirs: { type: 'array', items: { type: 'string' }, description: 'Additional authorized workspace directories for this task.' },
         agent_slug: { type: 'string', description: 'Agent identity slug (e.g. "code-reviewer"). Auto-resolves prompt from team-memory agents/{slug}.md.' },
         resource_group: { type: 'string', description: 'Existing resource group from local portal configuration. Overrides the agent frontmatter resource_group.' },
         system_prompt: { type: 'string', description: 'Pre-resolved system prompt to prepend to the task. Overrides agent_slug resolution.' },
@@ -767,6 +769,7 @@ export function getToolDefinitions(ctx = {}) {
     description: [
       'Delegate a task to a named agent group. Spawns agents with the group\'s shared config (runner, skill, policy).',
       'Use `count` to launch multiple agents in parallel (fractal orchestration).',
+      WORKSPACE_GUIDANCE,
       '',
       'Returns array of task_ids immediately (non-blocking). Use get_task_result to check each.',
     ].join('\n'),

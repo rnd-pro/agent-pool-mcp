@@ -87,6 +87,20 @@ function failed(result) {
   assert.equal(result.outcome.workflowResult, null);
 }
 
+it('keeps the final answer when only MCP session deletion failed', () => {
+  let line = STAMP + ' ERROR rmcp::transport::streamable_http_client: fail to delete session:'
+    + ' Client error: HTTP request failed: error sending request for url (http://localhost/mcp?chatId=private)';
+  let result = snapshot(line);
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.outcome.workflowResult, 'needs_follow_up');
+  assert.match(result.warnings[0], /MCP session cleanup failed/);
+  assert.doesNotMatch(result.warnings[0], /chatId/);
+  failed(snapshot(line, { code: null, signal: 'SIGTERM' }));
+  failed(snapshot(line, {}, EVENTS.slice(0, -1)));
+  failed(snapshot(line.replace('delete', 'create')));
+  failed(snapshot(line + '\ntransport failed'));
+});
+
 it('reads CreateProcess proof through the production session filter, excluding commentary', t => {
   let write = session(t);
   let stderr = ANALYTICS + '\n' + trace(FAILURE);

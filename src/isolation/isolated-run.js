@@ -31,8 +31,9 @@ import { installWriteGuard } from './write-guard.js';
  * @param {string[]} options.clearEnv
  * @param {(home: string, root: string) => Record<string, string>} options.productEnv
  * @param {NodeJS.ProcessEnv} options.base the environment to start from (not changed)
+ * @param {boolean} [options.processOwned]
  */
-async function createIsolationRoot({ owner, prefix, runId, profiles, clearEnv, productEnv, base }) {
+async function createIsolationRoot({ owner, prefix, runId, profiles, clearEnv, productEnv, base, processOwned = false }) {
   let root = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-${process.pid}-`)));
   let kept = { ...base };
   for (let name of clearEnv) delete kept[name];
@@ -55,11 +56,12 @@ async function createIsolationRoot({ owner, prefix, runId, profiles, clearEnv, p
     });
   }
   let registry = new TestEnvironmentRegistry({ profiles });
-  await registry.sweep();
+  if (!processOwned) await registry.sweep();
   let { id } = await registry.register({
     owner,
     runId,
     root,
+    consumer: processOwned ? { localPid: process.pid } : undefined,
   });
   return {
     root,
@@ -94,9 +96,10 @@ function joinIsolatedRun(profiles, env) {
  * @param {string[]} [options.clearEnv] inherited path variables to drop (they could point anywhere)
  * @param {(home: string, root: string) => Record<string, string>} [options.productEnv] product variables; absolute paths are checked
  * @param {NodeJS.ProcessEnv} [options.env]
+ * @param {boolean} [options.processOwned] own this fixture until exit and defer host-wide cleanup to a sweep
  * @returns {Promise<{root: string, home: string, runId: string, id: string, registry: TestEnvironmentRegistry}>}
  */
-export async function startIsolatedRun({ owner, profiles, prefix = 'isolated-run', clearEnv = [], productEnv = () => ({}), env = process.env }) {
+export async function startIsolatedRun({ owner, profiles, prefix = 'isolated-run', clearEnv = [], productEnv = () => ({}), env = process.env, processOwned = false }) {
   if (!isMainThread && env[ISOLATION_ENV.root]) return joinIsolatedRun(profiles, env);
   let runId = env[ISOLATION_ENV.runId] || `${owner}-${process.pid}-${Date.now().toString(36)}`;
   let created = await createIsolationRoot({
@@ -107,6 +110,7 @@ export async function startIsolatedRun({ owner, profiles, prefix = 'isolated-run
     clearEnv,
     productEnv,
     base: env,
+    processOwned,
   });
   for (let name of clearEnv) delete env[name];
   Object.assign(env, created.env);
@@ -115,7 +119,8 @@ export async function startIsolatedRun({ owner, profiles, prefix = 'isolated-run
     env,
   });
   process.on('exit', () => {
-    created.registry.releaseSync(created.id);
+    if (processOwned) created.registry.releaseOwnedSync(created.id, created.root);
+    else created.registry.releaseSync(created.id);
   });
   return {
     root: created.root,

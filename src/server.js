@@ -20,7 +20,7 @@ import { modelPoolModelIds } from './runner/model-pool-provider.js';
 import { selectStreamingRunner } from './runner/provider-runners.js';
 import { loadConfig } from './runner/config.js';
 import { runHistoryCleanup } from './runner/history-cleanup.js';
-import { getSystemLoad, recordRateLimitFromResult } from './runner/process-manager.js';
+import { getSystemLoad, isShuttingDown, listChildrenForTask, recordRateLimitFromResult } from './runner/process-manager.js';
 import { VALID_PROVIDERS, isValidProvider, unknownProviderMessage } from './runner/provider-registry.js';
 import { defaultProvider, isProviderEnabled, resolveProvider } from './runner/provider-policy.js';
 import { resolveExecutionRoute, routeRefusalResult } from './runner/execution-route.js';
@@ -751,8 +751,12 @@ function handleWakeTask(args = {}) {
   if (!isNonEmptyString(args.wake_id) || !isNonEmptyString(args.message)) {
     return { content: [{ type: 'text', text: '❌ Missing required `wake_id` or `message` argument for wake_task.' }], isError: true };
   }
-  const status = getTask(taskId)?.status ?? null;
-  if (status !== 'running') {
+  let task = getTask(taskId);
+  let status = task?.status ?? null;
+  // Only Claude's main-agent PreToolUse hook takes live messages. Other runners
+  // leave the original event on the card for its next turn.
+  if (status !== 'running' || task.provider !== 'claude'
+    || !listChildrenForTask(taskId).some(child => child.pid > 0 && child.pid === task.pid)) {
     return { content: [{ type: 'text', text: JSON.stringify({ ok: true, taskId, requested: false, delivered: false, status }) }] };
   }
   const { delivered } = requestWake(runControlFile(taskId), { wakeId: args.wake_id, message: args.message });
@@ -1191,10 +1195,10 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   }
 
   // Inject role awareness into the agent's prompt
-  const roleDescriptions = {
-    yolo: 'FULL ACCESS — you can read/write files, run shell commands, and make any changes.',
+  let roleDescriptions = {
+    yolo: 'FULL ACCESS — read and edit files and run the commands needed for the assigned work.',
     auto_edit: 'AUTO-EDIT — you can read files, edit code and run shell commands. Nobody answers approval prompts in this run: a command its permissions do not allow fails at once, so run what the task needs and report a refusal only after it happened.',
-    plan: 'READ-ONLY — you can only read files and analyze code. You CANNOT write files or run destructive commands.',
+    plan: 'READ-ONLY — inspect files, analyze code and use the tools authorized for your role. Do not write files or run destructive commands.',
   };
   const openAudit = auditRun && resolvedMode === 'yolo';
   const auditNotice = 'AUDIT — review the work without changing it. You can run builds, tests, browser checks and other shell commands, and write temporary files, screenshots and reports outside the checkout (use the system temporary folder). Do not edit, create or delete files of the checkout under review: it is compared before and after the run, and a run that changed it does not count.';
@@ -1204,10 +1208,6 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
   const routeLimits = primaryRoute.routing.limits ?? { softSeconds: config.limits.timeout, hardSeconds: config.limits.hardTimeoutMax };
   const minTimeout = Math.min(resolvedMode === 'plan' ? 300 : 60, routeLimits.hardSeconds);
   const timeout = Math.min(Math.max(args.timeout ?? resourceGroup?.timeout ?? routeLimits.softSeconds, minTimeout), routeLimits.hardSeconds);
-
-  // Build workspace scope awareness — tell the agent its sandbox boundaries upfront
-  const workspaceDirs = scope.dirs;
-  const scopeNotice = `[Workspace Scope] You have access to these directories:\n${workspaceDirs.map((d) => `  - ${d}`).join('\n')}\nIf you need files outside these paths, use shell commands (cat, find, ls) instead of file tools. Do NOT attempt list_directory or read_file on paths outside your workspace — they will be rejected by the sandbox.`;
 
   const contextMode = args.context_mode === 'off' ? 'off' : 'auto';
   const fileHints = normalizeFileHints(args.files);
@@ -1239,8 +1239,10 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
     }
   }
 
-  const delegatePromptParts = { resolvedMode: openAudit ? 'audit' : resolvedMode, modeNotice, scopeNotice, resolvedContextPackage, hasRunContext, agentContext };
-  prompt = buildDelegatePrompt({ ...delegatePromptParts, prompt });
+  prompt = buildDelegatePrompt({
+    resolvedMode: openAudit ? 'audit' : resolvedMode,
+    modeNotice, workspaceDirs: scope.dirs, resolvedContextPackage, hasRunContext, agentContext, prompt,
+  });
   const provider = primaryRoute.provider;
 
   if (_cachedModels.length > 0) {
@@ -1459,7 +1461,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       let isLimitAnswer = result?.providerLimit && !hasOwnAnswer(result);
       // A resumed conversation or a recovery turn gets one start: its orchestrator decides what follows. Any other run
       // moves on only when it did nothing, or when its answer is the limit text of its provider.
-      let unsafeRetry = task?.status !== 'running' || (started && (args.recovery_attempt === true || taskOpts.sessionId))
+      let unsafeRetry = isShuttingDown() || task?.status !== 'running' || (started && (args.recovery_attempt === true || taskOpts.sessionId))
         || result?.resumeFailure || result?.routeViolation
         || result?.stopped || result?.suspended || (result?.response && !isLimitAnswer)
         || result?.toolCalls?.length || result?.toolResults?.length

@@ -36,6 +36,7 @@ import { loadConfig, runCeilingSeconds } from '../runner/config.js';
 import { readModelRouting } from '../runner/model-routing.js';
 import { effectiveDelegationLimits } from '../runner/delegation-limits.js';
 import { admitAgent, registerAdmission } from '../runner/admission-queue.js';
+import { isShuttingDown } from '../runner/process-shutdown.js';
 import { startWhenAdmitted } from './task-admission.js';
 import { lastTurnMatching } from '../runner/run-answer.js';
 
@@ -359,6 +360,9 @@ function initiatorOf(args) {
  * @returns {object|Promise<object>} the MCP result; a promise with `wait`
  */
 export async function consultPeer(args, defaultCwd, { guardProvider, selectRunner = selectStreamingRunner } = {}) {
+  if (isShuttingDown()) {
+    return { content: [{ type: 'text', text: '❌ Agent Pool is shutting down. No task was created; send it again after the restart.' }], isError: true };
+  }
   if (!isNonEmptyString(args?.context) || !isNonEmptyString(args?.proposal)) {
     return {
       content: [{ type: 'text', text: '❌ Missing required `context` or `proposal` argument for consult_peer.' }],

@@ -44,6 +44,7 @@ export function persistEntry(taskId, entry) {
   try {
     persistTaskResult({
       taskId,
+      ...(entry.admissionId && entry.admissionId !== taskId ? { admissionId: entry.admissionId } : {}),
       status: entry.status,
       result: entry.result ?? null,
       error: entry.error ?? null,

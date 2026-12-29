@@ -32,9 +32,9 @@ async function startServer() {
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
   const { createServer } = await import('./src/server.js');
 
-  let { addShutdownHook, killAll } = await import('./src/runner/process-manager.js');
+  let { addShutdownHook, requestPoolShutdown } = await import('./src/runner/process-manager.js');
   let { getBoardStore, sweepOwnedBoards } = await import('./src/tools/board-store.js');
-  let finishBoards = reason => {
+  let finishBoards = (reason) => {
     try {
       sweepOwnedBoards(`server shutdown: ${reason}`);
       return true;
@@ -51,10 +51,6 @@ async function startServer() {
   await server.connect(transport);
   console.error(`[agent-pool] MCP server v${PACKAGE_JSON.version} started`);
 
-  let shutdown = reason => {
-    killAll();
-    process.exit(finishBoards(reason) ? 0 : 1);
-  };
-  process.stdin.once('close', () => shutdown('stdin closed'));
-  process.once('SIGHUP', () => shutdown('SIGHUP'));
+  process.stdin.once('close', () => requestPoolShutdown('stdin closed'));
+  process.on('SIGHUP', () => requestPoolShutdown('SIGHUP'));
 }

@@ -24,12 +24,12 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  if (parent) {
+  if (parent?.pid && parent.exitCode === null && parent.signalCode === null) {
     let ended = new Promise(resolve => parent.once('exit', resolve));
     parent.kill('SIGKILL');
     await ended;
-    parent = null;
   }
+  parent = null;
   fs.rmSync(dir, {
     recursive: true,
     force: true,
@@ -52,8 +52,16 @@ async function leaveKilledHolder(killAfterMs) {
     let killAfterMs = ${killAfterMs ?? 0};
     let child = spawn(process.execPath, ['--input-type=module', '-e', ${JSON.stringify(holder)}], { stdio: 'ignore' });
     let wait = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-    let ended = () => String(spawnSync('ps', ['-o', 'stat=', '-p', String(child.pid)]).stdout).startsWith('Z');
-    while (killAfterMs ? !fs.existsSync(${JSON.stringify(lockPath)}) : !ended()) wait(20);
+    let ended = () => {
+      let result = spawnSync('ps', ['-o', 'stat=', '-p', String(child.pid)], { timeout: 1000, killSignal: 'SIGKILL' });
+      if (result.error || result.status !== 0) process.exit(1);
+      return String(result.stdout).trim().startsWith('Z');
+    };
+    let deadline = Date.now() + 5000;
+    while (killAfterMs ? !fs.existsSync(${JSON.stringify(lockPath)}) : !ended()) {
+      if (Date.now() >= deadline) process.exit(1);
+      wait(20);
+    }
     fs.writeSync(1, String(child.pid));
     if (killAfterMs) {
       wait(killAfterMs);
@@ -64,7 +72,11 @@ async function leaveKilledHolder(killAfterMs) {
   parent = spawn(process.execPath, ['--input-type=module', '-e', script], {
     stdio: ['ignore', 'pipe', 'inherit'],
   });
-  let pid = Number(await new Promise(resolve => parent.stdout.once('data', resolve)));
+  let pid = Number(await new Promise((resolve, reject) => {
+    parent.once('error', reject);
+    parent.stdout.once('data', resolve);
+    parent.stdout.once('end', () => reject(new Error('Test lock holder did not report a PID. Check process visibility.')));
+  }));
   assert.equal(JSON.parse(fs.readFileSync(lockPath, 'utf8')).pid, pid);
   assert.doesNotThrow(() => process.kill(pid, 0), 'the killed holder still has its PID');
 }
@@ -170,6 +182,11 @@ describe('the process table while a lock is held', {
     holdElsewhere();
     assert.throws(() => withExclusiveLock(lockPath, () => {}, 120), /Timed out/);
     assert.equal(count(), 0);
+  });
+
+  it('fails the fixture promptly when the test holder cannot be inspected', { timeout: 8000 }, async () => {
+    await assert.rejects(leaveKilledHolder(), /did not report a PID/);
+    assert.ok(count() > 0);
   });
 
   it('is read a few times during a long wait, and a state that cannot be read keeps the holder', () => {

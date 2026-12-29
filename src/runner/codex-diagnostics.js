@@ -1,6 +1,8 @@
 import { scopedFailures } from './codex-tool-evidence.js';
 
 const CATALOG_UNAUTHORIZED = /^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+codex_models_manager::manager:\s+failed to refresh available models: unexpected status 401 Unauthorized(?:[:,\s]|$)/;
+const SESSION_DELETE = /^\d{4}-\d\d-\d\dT\S+\s+ERROR\s+rmcp::transport::streamable_http_client: fail to delete session: Client error: HTTP request failed:/;
+const CLEANUP_NOTICE = 'MCP session cleanup failed after the request.';
 const CATALOG_NOTICE = 'Codex model catalog refresh returned 401. Check Codex sign-in if this persists.';
 const GUARD_NOTICE = 'The run guard blocked a tool request before execution. Check the task permissions.';
 const PATCH_NOTICE = 'A patch did not match the file. Check the tool result before proceeding.';
@@ -101,6 +103,11 @@ export function classifyDiagnostics(stderr, evidence, eligible) {
     if (header) isQuoting = false;
     if (header && header[1] !== 'ERROR') {
       i = traceEnd(lines, i, header[2], warnings);
+      continue;
+    }
+    if (SESSION_DELETE.test(line)) {
+      if (eligible) warnings.add(CLEANUP_NOTICE);
+      else errors.push(CLEANUP_NOTICE);
       continue;
     }
     if (CATALOG_UNAUTHORIZED.test(line)) {

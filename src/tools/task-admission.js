@@ -9,6 +9,7 @@
 import { admissionEvents, withdrawWaiter } from '../runner/admission-queue.js';
 import { endCapacityWait, guardRecord, phaseCount } from '../runner/capacity-wait.js';
 import { ADMISSION_RECHECK_MS, waitForHostAdmission } from '../runner/host-admission.js';
+import { isShuttingDown } from '../runner/process-shutdown.js';
 import { failTask, getTask, pushTaskEvent, setTaskWaiting } from './results.js';
 
 // Sleep until the delay passes or a slot is released, whichever comes first.
@@ -29,7 +30,8 @@ function sleepUntilReleased(ms) {
  * Start a created task once admitted: resolves true at once when `admission` already admitted, else
  * marks the task waiting (shown in its events and task list) and resolves true when `evaluate()`
  * admits, or false when the task was cancelled while it waited or the refusal is terminal (the task
- * then fails with the refusal's message).
+ * then fails with the refusal's message). Once this process shuts down it never resolves: the waiter and its
+ * launch spec stay as they are for the next start (admission-queue.js adoptOrphanWaiters).
  *
  * @param {string} taskId
  * @param {{admitted: boolean, terminal?: boolean, reason?: string, message?: string}} admission the decision taken before the task was created
@@ -49,6 +51,7 @@ export async function startWhenAdmitted(taskId, admission, evaluate, { admission
       capacityWait: endCapacityWait(capacityWait, Date.now()),
     }));
   };
+  if (isShuttingDown()) return new Promise(() => {});
   if (admission.admitted) {
     announceEnd();
     return true;
@@ -73,6 +76,7 @@ export async function startWhenAdmitted(taskId, admission, evaluate, { admission
   };
   announce(admission);
   let waited = await waitForHostAdmission(async () => {
+    if (isShuttingDown()) return new Promise(() => {});
     let decision = await evaluate();
     capacityWait = decision.capacityWait ?? capacityWait;
     if (decision.admitted) setTaskWaiting(taskId, null);
@@ -83,6 +87,7 @@ export async function startWhenAdmitted(taskId, admission, evaluate, { admission
     recheckMs,
     sleep: sleepUntilReleased,
   });
+  if (isShuttingDown()) return new Promise(() => {});
   announceEnd();
   if (!waited.admitted) await withdrawWaiter(admissionId);
   if (waited.refusal) {

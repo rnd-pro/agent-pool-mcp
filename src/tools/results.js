@@ -5,6 +5,7 @@
  * @module agent-pool/tools/results
  */
 
+import { isShuttingDown } from '../runner/process-shutdown.js';
 import { isFailedRunResult, resultFailureReason } from '../runner/run-result.js';
 import { getBoardStore } from './board-store.js';
 import { ledgerRedeem, noteSlotRelease, persistEntry } from './task-ledger.js';
@@ -264,7 +265,6 @@ export function completeTask(taskId, result) {
   recordResult(entry, result);
   entry.completedAt = Date.now();
   entry.pid = null;
-  noteSlotRelease(taskId, entry);
   if (result?.sessionId) entry.sessionId = result.sessionId;
   if (entry.consultations && result?.stats) result.stats.consultations = entry.consultations;
 
@@ -272,6 +272,7 @@ export function completeTask(taskId, result) {
   const tokens = result?.stats?.tokens?.total || result?.stats?.total_tokens;
   updateBoard(taskId, entry, { status: 'done', completedAt: new Date().toISOString(), cost, tokens });
   persistEntry(taskId, entry);
+  noteSlotRelease(taskId, entry);
 
   notifyTask(taskId, 'done', { ...result, meta: getTaskMeta(taskId) });
 }
@@ -301,7 +302,8 @@ export function updateTaskResult(taskId, result) {
 }
 
 /**
- * Mark a task as failed with error.
+ * Mark a task as failed with error. A run that ends without an answer while this process shuts down did not fail: its
+ * slot stays, so the next start finds a lost run and not an error of the provider.
  *
  * @param {string} taskId
  * @param {string} errorMessage
@@ -310,7 +312,7 @@ export function updateTaskResult(taskId, result) {
 export function failTask(taskId, errorMessage, result = null) {
   let entry = taskStore.get(taskId);
   if (entry) {
-    if (entry.status !== 'running') return;
+    if (entry.status !== 'running' || isShuttingDown()) return;
     if (result?.outcome?.workflowResult) {
       result = { ...result, outcome: { ...result.outcome, workflowResult: null } };
     }
@@ -319,11 +321,11 @@ export function failTask(taskId, errorMessage, result = null) {
     recordResult(entry, result);
     entry.completedAt = Date.now();
     entry.pid = null;
-    noteSlotRelease(taskId, entry);
     if (result?.sessionId) entry.sessionId = result.sessionId;
 
     updateBoard(taskId, entry, { status: 'error', completedAt: new Date().toISOString() });
     persistEntry(taskId, entry);
+    noteSlotRelease(taskId, entry);
 
     notifyTask(taskId, 'error', { error: errorMessage, result, meta: getTaskMeta(taskId) });
   }

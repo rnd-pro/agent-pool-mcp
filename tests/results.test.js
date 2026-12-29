@@ -354,6 +354,37 @@ describe('task results', () => {
     assert.equal(listAllTasks().find(item => item.id === other).recoveryFinal, response);
   });
 
+  it('omits a disputed recovery decision on reconnect even when the provider returned text', t => {
+    let response = 'RECOVERY_DECISION: {"runId":"earlier"}';
+    for (let conflict of [{ taskId: 'other' }, { signal: 'SIGTERM' }, { timeout: true }, { cancelled: true },
+      { error: 'lost' }, { deliveryUnknown: true }, { routeViolation: true }, { stopped: { reason: 'inactivity' } }]) {
+      let id = 'disputed-' + Object.keys(conflict)[0];
+      t.after(() => removeTask(id));
+      createTask(id, 'inspect', null, 'plan', TEST_CWD);
+      completeTask(id, { exitCode: 0, response, ...conflict });
+      assert.equal(listAllTasks().find(task => task.id === id).recoveryFinal, undefined, id);
+    }
+  });
+
+  it('keeps a recovery decision that was complete before a run limit stopped the CLI', t => {
+    let response = 'RECOVERY_DECISION: {"runId":"earlier"}';
+    let id = 'answered-before-stop';
+    t.after(() => removeTask(id));
+    createTask(id, 'inspect', null, 'plan', TEST_CWD);
+    completeTask(id, {
+      exitCode: null,
+      response,
+      signal: 'SIGTERM',
+      stopped: {
+        reason: 'inactivity',
+      },
+      answeredBeforeStop: true,
+    });
+    let task = listAllTasks().find(item => item.id === id);
+    assert.equal(task.status, 'done');
+    assert.equal(task.recoveryFinal, response);
+  });
+
   it('persists the late result of a soft-timed-out task', () => {
     fs.mkdirSync(TEST_CWD, { recursive: true });
     createTask('soft-persist-task', 'slow prompt', null, 'plan', TEST_CWD, 'reviewer', null, 'chat-4', null, null, 'review', {
