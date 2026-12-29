@@ -35,7 +35,13 @@ async function startServer() {
   let { addShutdownHook, requestPoolShutdown } = await import('./src/runner/process-manager.js');
   let { getBoardStore, sweepOwnedBoards } = await import('./src/tools/board-store.js');
   let finishBoards = (reason) => {
-    sweepOwnedBoards(`server shutdown: ${reason}`);
+    try {
+      sweepOwnedBoards(`server shutdown: ${reason}`);
+      return true;
+    } catch (error) {
+      console.error('[agent-pool] Failed to close delegation boards:', error);
+      return false;
+    }
   };
   addShutdownHook(finishBoards);
   getBoardStore(process.cwd());

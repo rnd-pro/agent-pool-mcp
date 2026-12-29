@@ -18,6 +18,13 @@ export function trackChild(pid, taskId, label = '') {
     startTime: Date.now(),
     label,
   });
+  // A launch that was under way when the shutdown began must not outlive this process.
+  if (isShuttingDown()) killGroup(pid);
+}
+
+/** @returns {boolean} whether nothing may start here any more */
+export function isShuttingDown() {
+  return Boolean(shutdownPromise);
 }
 
 /**
@@ -228,6 +235,11 @@ export function requestPoolShutdown(signal) {
     return;
   }
   if (!standaloneShutdown) {
+    // The client can be gone: a write to its closed pipes must not end the process before its workers.
+    for (let stream of [
+      process.stdout,
+      process.stderr,
+    ]) stream.on('error', () => {});
     standaloneShutdown = (shutdownPromise ?? shutdownPool(signal)).then(
       () => process.exit(0),
       () => {

@@ -31,6 +31,7 @@ export {
   listChildrenForTask,
   listChildren,
   addShutdownHook,
+  isShuttingDown,
   enableEmbeddedShutdown,
   shutdownPool,
   requestPoolShutdown,

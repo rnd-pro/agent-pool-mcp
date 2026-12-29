@@ -20,7 +20,7 @@ import { modelPoolModelIds } from './runner/model-pool-provider.js';
 import { selectStreamingRunner } from './runner/provider-runners.js';
 import { loadConfig } from './runner/config.js';
 import { runHistoryCleanup } from './runner/history-cleanup.js';
-import { getSystemLoad, listChildrenForTask, recordRateLimitFromResult } from './runner/process-manager.js';
+import { getSystemLoad, isShuttingDown, listChildrenForTask, recordRateLimitFromResult } from './runner/process-manager.js';
 import { VALID_PROVIDERS, isValidProvider, unknownProviderMessage } from './runner/provider-registry.js';
 import { defaultProvider, isProviderEnabled, resolveProvider } from './runner/provider-policy.js';
 import { resolveExecutionRoute, routeRefusalResult } from './runner/execution-route.js';
@@ -851,6 +851,9 @@ function handleUntrackFiles(args) {
  * @returns {{content: Array<{type: string, text: string}>}}
  */
 async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskId: adoptedTaskId = null, eventSeq = 0 } = {}) {
+  if (isShuttingDown()) {
+    return { content: [{ type: 'text', text: '❌ Agent Pool is shutting down. No task was created; send it again after the restart.' }], isError: true };
+  }
   const config = loadConfig();
 
   // Pre-dispatch guard: reject an unknown provider before any side effect.
@@ -1461,7 +1464,7 @@ async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskI
       let isLimitAnswer = result?.providerLimit && !hasOwnAnswer(result);
       // A resumed conversation or a recovery turn gets one start: its orchestrator decides what follows. Any other run
       // moves on only when it did nothing, or when its answer is the limit text of its provider.
-      let unsafeRetry = task?.status !== 'running' || (started && (args.recovery_attempt === true || taskOpts.sessionId))
+      let unsafeRetry = isShuttingDown() || task?.status !== 'running' || (started && (args.recovery_attempt === true || taskOpts.sessionId))
         || result?.resumeFailure || result?.routeViolation
         || result?.stopped || result?.suspended || (result?.response && !isLimitAnswer)
         || result?.toolCalls?.length || result?.toolResults?.length
