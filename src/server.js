@@ -851,9 +851,6 @@ function handleUntrackFiles(args) {
  * @returns {{content: Array<{type: string, text: string}>}}
  */
 async function handleDelegate(args = {}, { approvalMode, emoji, label }, { taskId: adoptedTaskId = null, eventSeq = 0 } = {}) {
-  if (isShuttingDown()) {
-    return { content: [{ type: 'text', text: '❌ Agent Pool is shutting down. No task was created; send it again after the restart.' }], isError: true };
-  }
   const config = loadConfig();
 
   // Pre-dispatch guard: reject an unknown provider before any side effect.
