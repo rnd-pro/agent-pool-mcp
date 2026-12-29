@@ -21,6 +21,7 @@ import path from 'node:path';
 
 import { continueCapacityWait, endCapacityWait } from './capacity-wait.js';
 import { ADMISSION_WAIT_CLASSES, admissionRefusal, evaluateHostAdmission } from './host-admission.js';
+import { isShuttingDown } from './process-shutdown.js';
 import { getSlotLedger, isLaunching } from './slot-ledger.js';
 import { priorityOrdinal } from './priority.js';
 
@@ -175,6 +176,12 @@ export function decideAdmission(ledger, request, holder, evaluate) {
           now: holder.now,
         }));
     }
+  }
+  // The shutdown can begin while this request waits for the ledger: it stays a waiter for the next start.
+  if (isShuttingDown()) {
+    return refuse(admissionRefusal('queued', '⏸️ Agent Pool is shutting down. Task not started; it waits for the next start.', {
+      now: holder.now,
+    }));
   }
   let decision = evaluate(running, launching);
   if (!decision.admitted) return refuse(decision);

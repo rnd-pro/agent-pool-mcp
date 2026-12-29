@@ -7,6 +7,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { admitAgent } from '../src/runner/admission-queue.js';
+import { enableEmbeddedShutdown, shutdownPool } from '../src/runner/process-shutdown.js';
+import { SlotLedger } from '../src/runner/slot-ledger.js';
+
 let PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 let WORKER = `#!${process.execPath}
 const fs = require('node:fs');
@@ -212,5 +216,43 @@ describe('A shutdown starts nothing new', () => {
     assert.equal(await stopped(() => server.kill('SIGTERM')), 0);
     assert.equal(workers().length, 1);
     assert.equal(isAlive(workers()[0]), false);
+  });
+});
+
+describe('An admission under way when the shutdown begins', () => {
+  it('stays a waiter although a slot is free', async () => {
+    let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-pool-shutdown-'));
+    let ledger = new SlotLedger({ dir });
+    let free = false;
+    let ask = () => admitAgent({
+      admissionId: 'waiting',
+      taskId: 'waiting',
+    }, {
+      ledger,
+      evaluate: () => free ? { admitted: true } : {
+        admitted: false,
+        reason: 'concurrency',
+      },
+    });
+    try {
+      assert.equal((await ask()).admitted, false);
+      free = true;
+      let answer;
+      await ledger.transaction(() => {
+        answer = ask();
+        enableEmbeddedShutdown();
+        shutdownPool('test');
+      });
+      answer = await answer;
+      assert.equal(answer.admitted, false);
+      assert.notEqual(answer.terminal, true);
+      let data = JSON.parse(fs.readFileSync(path.join(dir, 'slots.json'), 'utf8'));
+      assert.deepEqual(Object.keys(data.waiters), [
+        'waiting',
+      ]);
+      assert.deepEqual(data.slots, {});
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
