@@ -13,6 +13,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isInside, realPath } from './read-dirs.js';
+import { gitDeliveryHint } from './git-calls.js';
 import { isReadOnlyCommand } from './read-only-shell.js';
 import { installsPackages, runsLintStaged, sharedCopyGitWrite } from './shared-copy-commands.js';
 
@@ -129,6 +130,8 @@ export function sharedCopyRefusal(tool, input, guard, cwd) {
     if (isReadOnlyCommand(input.command)) return null;
     let write = sharedCopyGitWrite(input.command);
     if (write) {
+      let hint = gitDeliveryHint(write);
+      if (hint) return `Git writes are refused because several cards work in this copy. ${hint}`;
       return `git ${write} is refused: several cards work in this copy, and it could change or lose their files. `
         + 'Undo your own edit by editing the file; the Portal stages and commits.';
     }

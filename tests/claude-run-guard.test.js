@@ -892,6 +892,34 @@ describe('shell tools of guarded runs', () => {
     });
   }
 
+  it('returns a refused merge or push to the orchestrator even with a commit decision on the card', () => {
+    let card = 'reviewed-card';
+    let sharedCopy = { root: '/work', cardId: card, ownFolder: '/work/card', claimsFile: '/work/claims', canonical: null };
+    for (let scope of [null, { sharedCopy }]) {
+      let guard = claudeRunGuard({
+        stage: 'orchestrate',
+        workItemId: card,
+        commitDecisionCardId: card,
+        access: { enforced: false },
+        operations: null,
+        scope,
+      }, policy);
+      for (let [operation, command] of [['merge', 'git merge reviewed-branch'], ['push', 'git push fixture-remote main']]) {
+        let event = { tool_name: 'Bash', tool_input: { command } };
+        let result = hookResponse(JSON.stringify(event), JSON.stringify(guard))?.hookSpecificOutput;
+        assert.ok(result);
+        assert.equal(result.permissionDecision, 'deny');
+        let reason = result.permissionDecisionReason;
+        assert.ok(reason.startsWith(RUN_GUARD_MARK));
+        assert.match(reason, scope ? /several cards/ : /Git history writes/);
+        assert.ok(reason.includes(`blocked git ${operation}`));
+        assert.match(reason, /commit_card cannot merge or push to main/);
+        assert.match(reason, /orchestrator on the same card/);
+        assert.doesNotMatch(reason, /reviewed-branch|fixture-remote/);
+      }
+    }
+  });
+
   it('refuses git history writes on worker runs in both tools and keeps reads and waiting open', () => {
     let workers = [
       claudeRunGuard({

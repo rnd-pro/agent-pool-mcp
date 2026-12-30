@@ -90,6 +90,7 @@ import { exactModel, modelTierOf, readModelRouting } from './model-routing.js';
 import { boundedEffort, standingEffort } from './reasoning-effort.js';
 import { isModelDisabled } from './model-restrictions.js';
 import { evaluateHostAdmission } from './host-admission.js';
+import { gitDeliveryHint } from './git-calls.js';
 import {
   BOARD_TOOL, gitHistoryWrite, isCardOrderingCall, isCommitDecisionCall, isOwnCardTransitionCall, isOwnStageRequestCall, isProposalCall,
   isMainRightsCall, isOwnerAnswerCall, isPlanningRecordCall, isReadOnlyCheckCommand, isReadOnlyCommand,
@@ -531,7 +532,15 @@ function decidePolicy(event, guard, { admit, readProtected, shellCwd }) {
   if (tool.startsWith('mcp__') && decomposeCarriesApproval(tool, event?.tool_input)) {
     return `${RUN_GUARD_MARK} A child card cannot carry modelAuthorization: only a person approves a model. A standing approval of the owner for the role (premiumRoles in the model routing) applies by itself; leave the field out, and report a missing one as a missing setting.`;
   }
-  if (guard.workerRun && SHELL_TOOLS.includes(tool) && gitHistoryWrite(event?.tool_input?.command)) return `${RUN_GUARD_MARK} Git history writes (commit, push, merge, rebase, tag) are refused in this run: report the change in your answer, and the project orchestrator commits it through workflow_board commit_card.`;
+  if (guard.workerRun && SHELL_TOOLS.includes(tool)) {
+    let write = gitHistoryWrite(event?.tool_input?.command);
+    if (write) {
+      let hint = gitDeliveryHint(write);
+      if (hint) return `${RUN_GUARD_MARK} Git history writes are refused in this run. ${hint}`;
+      return `${RUN_GUARD_MARK} Git history writes (commit, push, merge, rebase, tag) are refused in this run: `
+        + 'report the change in your answer, and the project orchestrator commits it through workflow_board commit_card.';
+    }
+  }
   if (guard.consultation) {
     return decideReadOnly(tool, event?.tool_input, guard) ?? decideConsultationTool(tool, event?.tool_input, guard.consultation, RUN_GUARD_MARK);
   }

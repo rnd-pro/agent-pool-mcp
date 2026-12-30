@@ -80,3 +80,14 @@ export function gitCalls(command) {
   }
   return calls;
 }
+
+/**
+ * @param {string} write a refused Git subcommand, possibly followed by its first argument
+ * @returns {string|null} guidance for the blocked operation without echoing a remote or ref
+ */
+export function gitDeliveryHint(write) {
+  let [operation] = write.split(' ', 1);
+  if (operation !== 'merge' && operation !== 'push') return null;
+  return `Report the blocked git ${operation} and this reason to the responsible orchestrator on the same card. `
+    + 'workflow_board commit_card cannot merge or push to main. It commits reviewed changes on the card branch.';
+}
