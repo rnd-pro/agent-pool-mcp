@@ -23,8 +23,8 @@
  * answer the owner on its own card, and move that card through `transition`. A hook that cannot read its event or
  * the run's guard refuses the call.
  *
- * The orchestrator takes a commit decision on its waiting card only. A separate gitMerge request on its
- * own card goes to the Portal for authorization even outside that decision. Workflow workers (execute or
+ * The orchestrator takes a commit decision on its waiting card only. Separate gitPrepare and gitMerge requests
+ * on its own card go to the Portal for authorization even outside that decision. Workflow workers (execute or
  * audit stage, or a run on a card) cannot write Git history through the shell.
  *
  * Read-only runs (`readOnlyStages` of the routing policy, and every independent audit) may not edit: the
@@ -95,7 +95,7 @@ import {
   BOARD_TOOL, gitHistoryWrite, isCardOrderingCall, isCommitDecisionCall, isOwnCardTransitionCall, isOwnStageRequestCall, isProposalCall,
   isMainRightsCall, isOwnerAnswerCall, isPlanningRecordCall, isReadOnlyCheckCommand, isReadOnlyCommand,
   isWrappedCheckCommand,
-  isReadOnlyMcpCall, mcpCallTarget, decomposeCarriesApproval, PORTAL_SERVERS, validGitMergeCall,
+  isReadOnlyMcpCall, mcpCallTarget, decomposeCarriesApproval, PORTAL_SERVERS, validGitMergeCall, validGitPrepareCall,
 } from './read-only-calls.js';
 import { claimSubagentSlot, managedChildReason, MANAGED_CHILD_HINT, routeSubagentCall } from './subagent-routing.js';
 import { consultationBuiltInTools, decideConsultationTool } from './consultation-guard.js';
@@ -525,15 +525,16 @@ function decidePolicy(event, guard, { admit, readProtected, shellCwd }) {
   }
   if (tool.startsWith('mcp__')) {
     let target = mcpCallTarget(tool, event?.tool_input);
-    if (target.name === BOARD_TOOL && Object.hasOwn(target.args, 'gitMerge')) {
+    if (target.name === BOARD_TOOL && (Object.hasOwn(target.args, 'gitMerge') || Object.hasOwn(target.args, 'gitPrepare'))) {
       if (guard.stage !== 'orchestrate' || guard.readOnly || guard.consultation || !guard.workItemId
         || guard.workItemId !== target.args.cardId || !PORTAL_SERVERS.has(target.server)) {
-        return `${RUN_GUARD_MARK} Only the orchestrator of this card can request a merge in a writable turn.`;
+        return `${RUN_GUARD_MARK} Only the orchestrator of this card can prepare or request a merge in a writable turn.`;
       }
       let input = event.tool_input;
-      if (!validGitMergeCall(target.args)
+      if ((!validGitMergeCall(target.args) && !validGitPrepareCall(target.args))
         || (target.forwarded && (input.name !== BOARD_TOOL || Object.keys(input).length !== 2))) {
-        return `${RUN_GUARD_MARK} Use commit_card with cardId, runId and gitMerge containing number, head, base and auditCardId only.`;
+        return `${RUN_GUARD_MARK} Use commit_card with cardId, runId and exactly one of gitPrepare (number, head, base, optional receipt) `
+          + 'or gitMerge (number, head, base, auditCardId).';
       }
       return null;
     }
