@@ -83,6 +83,24 @@ describe('operation guard', () => {
     assert.match(operationGuardRefusal('npm test', '[mark]'), /agent-pool op run --profile heavy-test/);
   });
 
+  it('tells compilers of native code from bundlers, which need far less memory', () => {
+    let builds = {
+      'npx tsc --noEmit': 'build',
+      'npx vite build': 'build',
+      'cargo build --release': 'native-build',
+      'npx tauri build --config tauri.json': 'native-build',
+      'go build ./...': 'native-build',
+      'make -j4 all': 'native-build',
+      'docker buildx build .': 'native-build',
+      'npm run build && cargo build': 'native-build',
+      'cargo build && cargo test': 'heavy-test',
+      'npm ci && npm run build': 'install',
+    };
+    for (let [command, profile] of Object.entries(builds)) assert.equal(classifyCommand(command).profile, profile, command);
+    assert.match(operationGuardRefusal('cargo build', '[mark]'), /op run --profile native-build/);
+    assert.equal(classifyCommand('npx tauri dev').heavy, false);
+  });
+
   it('judges every command of a line by itself, whatever starts it', () => {
     let wrapped = 'agent-pool op run --profile heavy-test -- npm test';
     let heavy = {
@@ -303,6 +321,7 @@ describe('operation guard', () => {
           verify: 'npm test',
           start: 'node server.js',
           loop: 'npm run loop',
+          'build:desktop': 'tauri build',
         },
       }));
     });
@@ -315,6 +334,7 @@ describe('operation guard', () => {
       assert.equal(verdict('node --run test:unit').workers, 4);
       assert.equal(verdict('npm run test:browser').profile, 'browser');
       assert.equal(verdict('npm run build').profile, 'build');
+      assert.equal(verdict('npm run build:desktop').profile, 'native-build');
       assert.equal(verdict('npm run test:own').profile, 'heavy-test', 'a script file that says nothing is judged by the name');
       for (let script of ['test:gate', 'test:leased', 'start', 'loop']) assert.equal(verdict(`npm run ${script}`).heavy, false, script);
       assert.equal(classifyCommand(`cd ${dir}/scripts && npm run verify`).profile, 'heavy-test', 'the nearest package.json');

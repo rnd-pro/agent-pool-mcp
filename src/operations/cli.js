@@ -35,7 +35,7 @@ const PREFIX = '[agent-pool op]';
 
 const USAGE = `Usage:
   agent-pool op run [options] -- <command> [args...]
-    --profile <name>        light-test, heavy-test, cli-e2e, build, browser, install, render, dev-server (default light-test)
+    --profile <name>        light-test, heavy-test, cli-e2e, build, native-build, browser, install, render, dev-server (default light-test)
     --project <name>        --task <id>   --agent <id>   --run <id>   --label <text>
     --priority <p>          low, normal, high, critical or a number (default normal)
     --nested                an operation of a running parent (ranks above new work); inside the parent's own process

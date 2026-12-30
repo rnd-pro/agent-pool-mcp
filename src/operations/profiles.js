@@ -79,7 +79,19 @@ export const BUILT_IN_PROFILES = Object.freeze({
     isolation: 'isolated',
     test: true,
   },
+  // Bundlers and type checks: measured peaks of 390 to 960 MB.
   build: {
+    cpu: 4,
+    ramMb: 1536,
+    gpu: 0,
+    diskMb: 1024,
+    exclusive: [],
+    light: false,
+    isolation: 'standard',
+    test: false,
+  },
+  // Compilers of native code: measured peaks of 2.4 to 2.8 GB for a Rust crate.
+  'native-build': {
     cpu: 4,
     ramMb: 4096,
     gpu: 0,
