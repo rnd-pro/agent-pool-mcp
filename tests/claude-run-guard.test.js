@@ -913,7 +913,9 @@ describe('shell tools of guarded runs', () => {
         assert.ok(reason.startsWith(RUN_GUARD_MARK));
         assert.match(reason, scope ? /several cards/ : /Git history writes/);
         assert.ok(reason.includes(`blocked git ${operation}`));
-        assert.match(reason, /commit_card cannot merge or push to main/);
+        assert.match(reason, /authorized, independently audited pull request/);
+        assert.match(reason, /workflow_board commit_card with gitMerge/);
+        assert.match(reason, /does not authorize a direct push/);
         assert.match(reason, /orchestrator on the same card/);
         assert.doesNotMatch(reason, /reviewed-branch|fixture-remote/);
       }

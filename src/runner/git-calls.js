@@ -89,5 +89,6 @@ export function gitDeliveryHint(write) {
   let [operation] = write.split(' ', 1);
   if (operation !== 'merge' && operation !== 'push') return null;
   return `Report the blocked git ${operation} and this reason to the responsible orchestrator on the same card. `
-    + 'workflow_board commit_card cannot merge or push to main. It commits reviewed changes on the card branch.';
+    + 'For an authorized, independently audited pull request the orchestrator can request a merge through '
+    + 'workflow_board commit_card with gitMerge. This does not authorize a direct push.';
 }
