@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { identityLost, treeAlive } from '../src/operations/lease-reconcile.js';
-import { identityOf, identityState, readProcessIdentity, readProcessTable, treeMembers } from '../src/operations/process-identity.js';
+import { identityOf, identityState, readProcessIdentity, readProcessTable, runPs, treeMembers } from '../src/operations/process-identity.js';
 
 const STARTED = Date.UTC(2026, 11, 23, 10, 0, 0);
 const PID = 4242;
@@ -93,5 +93,42 @@ describe('the start identity of a process', () => {
         else process.env[name] = value;
       }
     }
+  });
+});
+
+describe('a refused start of ps', () => {
+  function read(code, sandboxed) {
+    let cause = Object.assign(new Error(`spawnSync ps ${code}`), { code });
+    return () => readProcessTable({
+      run: (command, args) => runPs(command, args, {
+        exec() {
+          throw cause;
+        },
+        sandboxed: () => sandboxed,
+      }),
+    });
+  }
+
+  it('names the sandbox only when it is known, says what to do and keeps the code', () => {
+    for (let code of ['EPERM', 'EACCES']) {
+      for (let sandboxed of [true, false]) {
+        assert.throws(read(code, sandboxed), (error) => {
+          assert.equal(error.code, code);
+          assert.match(error.message, /^The process list cannot be read: /);
+          assert.equal(error.message.includes('the sandbox of this run does not allow `ps`'), sandboxed);
+          assert.equal(error.message.includes('the operating system refused'), !sandboxed);
+          assert.match(error.message, /A repeat gives the same result\. Report this step as not performed and hand it to the orchestrator/);
+          assert.equal(error.message.includes('a run outside the sandbox'), sandboxed);
+          return true;
+        });
+      }
+    }
+  });
+
+  it('leaves every other failure as it is', () => {
+    assert.throws(read('ETIMEDOUT', true), {
+      code: 'ETIMEDOUT',
+      message: 'spawnSync ps ETIMEDOUT',
+    });
   });
 });

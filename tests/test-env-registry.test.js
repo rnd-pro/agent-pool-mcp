@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { readProcessTable } from '../src/operations/process-identity.js';
+import { readProcessTable, runPs } from '../src/operations/process-identity.js';
 import { SlotLedger } from '../src/runner/slot-ledger.js';
 import { ROOT_MARKER, TestEnvironmentRegistry, identityFromTable } from '../src/isolation/test-env-registry.js';
 
@@ -59,6 +59,27 @@ describe('test environment registry', () => {
       recursive: true,
       force: true,
     });
+  });
+
+  it('says why a sweep cannot read the process list, also for a dry run', async () => {
+    let refused = new TestEnvironmentRegistry({
+      profiles: PROFILES,
+      dir: registryDir,
+      readTable: () => readProcessTable({
+        run: (command, args) => runPs(command, args, {
+          exec() {
+            throw Object.assign(new Error('spawnSync ps EPERM'), { code: 'EPERM' });
+          },
+          sandboxed: () => true,
+        }),
+      }),
+    });
+    for (let dryRun of [false, true]) {
+      await assert.rejects(refused.sweep({ dryRun }), {
+        code: 'EPERM',
+        message: /the sandbox of this run does not allow `ps`/,
+      });
+    }
   });
 
   it('refuses an unsafe root', async () => {

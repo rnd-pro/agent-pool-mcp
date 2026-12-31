@@ -640,6 +640,40 @@ if (process.env.CODEX_RUNNER_MODE === 'signal') {
     assert.ok(args.includes('mcp_servers.agent-portal-chat.tools.get_chat_task_result.approval_mode="approve"'));
   });
 
+  for (let [approvalMode, restricted] of [['plan', true], ['auto_edit', true], ['yolo', false], [undefined, false]]) {
+    it(`${restricted ? 'names' : 'does not name'} the approved portal tools in approval mode ${approvalMode}, and never approves call_tool`, async () => {
+      let argsFile = path.join(tmpDir, 'args-portal-tools.json');
+      process.env.CODEX_RUNNER_ARGS_FILE = argsFile;
+      process.env.PORTAL_MCP_URL = 'http://127.0.0.1:52395/mcp?transport=stream';
+      let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+
+      for (let sessionId of [null, 'thread-test']) {
+        for (let runContext of ['[RUN CONTEXT]', null]) {
+          let label = JSON.stringify({ sessionId, runContext });
+          await runCodexStreaming({
+            prompt: 'hello',
+            cwd: tmpDir,
+            chat_id: 'chat 123',
+            approvalMode,
+            sessionId,
+            runContext,
+            timeout: 5,
+          });
+
+          let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
+          let approved = args.map(arg => /\.tools\.(\w+)\.approval_mode="approve"$/.exec(arg)?.[1]).filter(Boolean);
+          assert.ok(approved.includes('discover_tools'), label);
+          assert.equal(approved.includes('call_tool'), false, label);
+
+          let prompt = args.at(-1);
+          assert.match(prompt, /hello$/, label);
+          assert.equal(prompt.includes('call_tool'), restricted, label);
+          assert.equal(prompt.includes(`these Portal tools are approved: ${approved.join(', ')}. Portal tools marked read-only also work, `), restricted, label);
+        }
+      }
+    });
+  }
+
   it('passes the task secret to the portal MCP server as an env-sourced header, not in argv', async () => {
     let argsFile = path.join(tmpDir, 'args-chat-secret.json');
     process.env.CODEX_RUNNER_ARGS_FILE = argsFile;
