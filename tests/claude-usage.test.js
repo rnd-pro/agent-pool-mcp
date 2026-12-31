@@ -34,6 +34,33 @@ function backgroundSubagentRun() {
 }
 
 describe('claude usage', () => {
+  it('reports the context window of the main model, for a resumed session too', () => {
+    let window = (contextWindow, maxOutputTokens) => ({ inputTokens: 1, outputTokens: 1, costUSD: 0, contextWindow, maxOutputTokens });
+    let events = [
+      { type: 'system', subtype: 'init', model: 'claude-sonnet-5-5[1m]' },
+      { type: 'assistant', message: { model: 'claude-sonnet-5-5', usage: { input_tokens: 1, output_tokens: 1 } } },
+      { type: 'assistant', parent_tool_use_id: 'toolu_1', message: { model: 'claude-haiku-5-5', usage: { input_tokens: 1, output_tokens: 1 } } },
+      {
+        type: 'result',
+        usage: { input_tokens: 1, output_tokens: 1 },
+        modelUsage: { 'claude-haiku-5-5': window(200_000, 32_000), 'claude-sonnet-5-5[1m]': window(1_000_000, 64_000) },
+      },
+    ];
+    let expected = {
+      provider: 'claude',
+      models: ['sonnet', 'claude-sonnet-5-5[1m]'],
+      tokens: 1_000_000,
+      maxOutputTokens: 64_000,
+    };
+    assert.deepEqual(extractClaudeStats(events, { requestedModel: 'sonnet' }).contextWindow, expected);
+    assert.deepEqual(extractClaudeStats(events, { requestedModel: 'sonnet', resumed: true }).contextWindow, expected);
+    // A run without an init event is matched by the model that answered.
+    assert.equal(extractClaudeStats(events.slice(1)).contextWindow.tokens, 1_000_000);
+    // Only another model reported a window: unknown, not guessed.
+    events.at(-1).modelUsage = { 'claude-haiku-5-5': window(200_000, 32_000) };
+    assert.equal(extractClaudeStats(events).contextWindow, null);
+  });
+
   it('answers with every turn in order when a background sub-agent continued the run', () => {
     assert.equal(extractClaudeResponseText(backgroundSubagentRun()), `WAITING\n\n${ANSWER_TURN_SEPARATOR}\n\nDONE PONG`);
   });

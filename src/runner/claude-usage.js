@@ -31,6 +31,7 @@
  * @module agent-pool/runner/claude-usage
  */
 
+import { isReportedModel } from './claude-stream-events.js';
 import { joinAnswerTurns } from './run-answer.js';
 
 /**
@@ -281,6 +282,33 @@ function sessionContextTokens(events) {
 }
 
 /**
+ * The context window Claude Code reports for the model of the main thread, under the names a route can use
+ * for it: the requested and the served one. Null when it reports none for that model (unknown, not guessed).
+ *
+ * @param {object[]} events
+ * @param {string|null} requestedModel
+ * @returns {{provider: string, models: string[], tokens: number, maxOutputTokens: number|null}|null}
+ */
+function mainContextWindow(events, requestedModel) {
+  let usage = resultEvents(events).at(-1)?.modelUsage ?? {};
+  let named = events.find(event => event?.type === 'system' && event.subtype === 'init')?.model
+    ?? events.findLast(event => event?.type === 'assistant' && !event.parent_tool_use_id && isReportedModel(event.message?.model))?.message.model;
+  if (!named) return null;
+  // Claude Code marks a larger window with a suffix, which the answering model does not carry.
+  let baseName = model => model.replace(/\[.*\]$/, '');
+  let served = Object.hasOwn(usage, named) ? named
+    : Object.keys(usage).find(model => baseName(model) === baseName(named));
+  let tokens = count(usage[served]?.contextWindow);
+  if (!tokens) return null;
+  return {
+    provider: 'claude',
+    models: [...new Set([requestedModel, served].filter(Boolean))],
+    tokens,
+    maxOutputTokens: count(usage[served].maxOutputTokens) || null,
+  };
+}
+
+/**
  * Run statistics in the pool's common `stats` shape (`tokens.total` and `cost` are what the task
  * records read), or null when the run reported no result at all (usage unknown, not zero).
  *
@@ -289,11 +317,12 @@ function sessionContextTokens(events) {
  * the session needs as `previousSession`.
  *
  * @param {object[]} events
- * @param {{ resumed?: boolean, previousSession?: SessionTotals|null }} [options] resumed: the run
- *   continued an existing session; previousSession: that session's totals after its previous run
+ * @param {{ resumed?: boolean, previousSession?: SessionTotals|null, requestedModel?: string|null }} [options]
+ *   resumed: the run continued an existing session; previousSession: that session's totals after its previous
+ *   run; requestedModel: the model name the run was started with
  * @returns {object|null}
  */
-export function extractClaudeStats(events, { resumed = false, previousSession = null } = {}) {
+export function extractClaudeStats(events, { resumed = false, previousSession = null, requestedModel = null } = {}) {
   let results = resultEvents(events);
   if (results.length === 0) return null;
   let last = results.at(-1);
@@ -342,6 +371,7 @@ export function extractClaudeStats(events, { resumed = false, previousSession = 
     cost,
     costUsd: cost,
     contextTokens: sessionContextTokens(events),
+    contextWindow: mainContextWindow(events, requestedModel),
     sessionTotals: totals,
     durationMs: last.duration_ms ?? null,
     turns: results.reduce((total, result) => total + count(result.num_turns), 0) || null,
