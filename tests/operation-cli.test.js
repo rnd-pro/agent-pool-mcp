@@ -4,7 +4,7 @@
 // tagged `op-cli-fixture`; only those are signalled, by recorded PID.
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -119,6 +119,29 @@ describe('agent-pool op as separate processes', () => {
     return child;
   };
   let leaseOf = predicate => Object.values(operations.read().operations).find(predicate);
+
+  it('op run and op cancel say why the process list cannot be read, exit non-zero and start nothing', () => {
+    let bin = path.join(dir, 'refused-bin');
+    let marker = path.join(dir, 'started');
+    fs.mkdirSync(bin);
+    // A file without the execute permission: the system refuses the start with EACCES.
+    fs.writeFileSync(path.join(bin, 'ps'), '', { mode: 0o600 });
+    for (let args of [
+      ['run', '--', NODE, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '')`],
+      ['cancel', 'none'],
+    ]) {
+      let result = spawnSync(NODE, [CLI, 'op', ...args], {
+        env: {
+          ...env,
+          PATH: bin,
+        },
+        encoding: 'utf8',
+      });
+      assert.equal(result.status, 2, result.stderr);
+      assert.match(result.stderr, /The process list cannot be read: .*Report this step as not performed/);
+    }
+    assert.equal(fs.existsSync(marker), false);
+  });
 
   it('A4: a SIGKILLed holder leaves its running tree orphaned (still holding the browser); a cancel stops that tree and the waiter starts once', async (t) => {
     let holder = wrapper(['run', '--profile', 'browser', '--task', 'A', '--', NODE, '-e', 'setTimeout(() => {}, 60000)', TAG]);
