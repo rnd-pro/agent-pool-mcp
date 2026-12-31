@@ -31,6 +31,7 @@
  * @module agent-pool/runner/claude-usage
  */
 
+import { isReportedModel } from './claude-stream-events.js';
 import { joinAnswerTurns } from './run-answer.js';
 
 /**
@@ -269,15 +270,49 @@ function sessionShare(current, previous) {
 
 /**
  * The size of the session's context after the run: the prompt and the answer of the main thread's last model
- * call. A sub-agent has its own context. Null when no call reported usage (unknown, not zero).
+ * call, and its size after the first call. A sub-agent has its own context. Null when no call reported usage
+ * (unknown, not zero).
  *
  * @param {object[]} events
- * @returns {number|null}
+ * @returns {{first: number|null, last: number|null}}
  */
 function sessionContextTokens(events) {
-  let last = events.findLast(event => event?.type === 'assistant' && !event.parent_tool_use_id
-    && fromResultUsage(event.message?.usage ?? {}).total > 0);
-  return last ? fromResultUsage(last.message.usage).total : null;
+  let sizes = events.filter(event => event?.type === 'assistant' && !event.parent_tool_use_id)
+    .map(event => fromResultUsage(event.message?.usage ?? {}).total)
+    .filter(total => total > 0);
+  return {
+    first: sizes.at(0) ?? null,
+    last: sizes.at(-1) ?? null,
+  };
+}
+
+/**
+ * The context window Claude Code reports for the model of the main thread, under the names a route can use
+ * for it: the requested and the served one. Null when it reports none for that model (unknown, not guessed).
+ *
+ * @param {object[]} events
+ * @param {string|null} requestedModel
+ * @returns {{provider: string, models: string[], tokens: number, maxOutputTokens: number|null}|null}
+ */
+function mainContextWindow(events, requestedModel) {
+  let usage = resultEvents(events).at(-1)?.modelUsage ?? {};
+  let exact = events.find(event => event?.type === 'system' && event.subtype === 'init')?.model;
+  let named = exact
+    ?? events.findLast(event => event?.type === 'assistant' && !event.parent_tool_use_id && isReportedModel(event.message?.model))?.message.model;
+  if (!named) return null;
+  // Claude Code marks a larger window with a suffix. The init event names it, the answering model does not.
+  let baseName = model => model.replace(/\[.*\]$/, '');
+  let variants = Object.keys(usage).filter(model => (exact ? model === exact : baseName(model) === baseName(named)));
+  if (variants.length !== 1) return null;
+  let [served] = variants;
+  let tokens = count(usage[served]?.contextWindow);
+  if (!tokens) return null;
+  return {
+    provider: 'claude',
+    models: [...new Set([requestedModel, served].filter(Boolean))],
+    tokens,
+    maxOutputTokens: count(usage[served].maxOutputTokens) || null,
+  };
 }
 
 /**
@@ -289,11 +324,12 @@ function sessionContextTokens(events) {
  * the session needs as `previousSession`.
  *
  * @param {object[]} events
- * @param {{ resumed?: boolean, previousSession?: SessionTotals|null }} [options] resumed: the run
- *   continued an existing session; previousSession: that session's totals after its previous run
+ * @param {{ resumed?: boolean, previousSession?: SessionTotals|null, requestedModel?: string|null }} [options]
+ *   resumed: the run continued an existing session; previousSession: that session's totals after its previous
+ *   run; requestedModel: the model name the run was started with
  * @returns {object|null}
  */
-export function extractClaudeStats(events, { resumed = false, previousSession = null } = {}) {
+export function extractClaudeStats(events, { resumed = false, previousSession = null, requestedModel = null } = {}) {
   let results = resultEvents(events);
   if (results.length === 0) return null;
   let last = results.at(-1);
@@ -322,6 +358,7 @@ export function extractClaudeStats(events, { resumed = false, previousSession = 
       total: main.total + reportedSubagentTokens,
     };
   }
+  let context = sessionContextTokens(events);
   let cost = resumed
     ? share?.costUsd ?? null
     : usd(last.total_cost_usd ?? last.cost_usd);
@@ -341,7 +378,10 @@ export function extractClaudeStats(events, { resumed = false, previousSession = 
     scope: resumed ? 'resumed_session' : 'new_session',
     cost,
     costUsd: cost,
-    contextTokens: sessionContextTokens(events),
+    contextTokens: context.last,
+    // The size a new session begins with: instructions, tools and the first prompt.
+    contextStartTokens: resumed ? null : context.first,
+    contextWindow: mainContextWindow(events, requestedModel),
     sessionTotals: totals,
     durationMs: last.duration_ms ?? null,
     turns: results.reduce((total, result) => total + count(result.num_turns), 0) || null,
