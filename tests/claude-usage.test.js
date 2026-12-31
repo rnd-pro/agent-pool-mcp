@@ -254,6 +254,8 @@ describe('claude usage', () => {
       result,
     ];
     assert.equal(extractClaudeStats(events, { resumed: true }).contextTokens, 310_112);
+    assert.equal(extractClaudeStats(events, { resumed: true }).contextStartTokens, null);
+    assert.equal(extractClaudeStats(events).contextStartTokens, 390_112);
     assert.equal(extractClaudeStats([result]).contextTokens, null);
   });
 

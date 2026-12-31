@@ -270,15 +270,20 @@ function sessionShare(current, previous) {
 
 /**
  * The size of the session's context after the run: the prompt and the answer of the main thread's last model
- * call. A sub-agent has its own context. Null when no call reported usage (unknown, not zero).
+ * call, and its size after the first call. A sub-agent has its own context. Null when no call reported usage
+ * (unknown, not zero).
  *
  * @param {object[]} events
- * @returns {number|null}
+ * @returns {{first: number|null, last: number|null}}
  */
 function sessionContextTokens(events) {
-  let last = events.findLast(event => event?.type === 'assistant' && !event.parent_tool_use_id
-    && fromResultUsage(event.message?.usage ?? {}).total > 0);
-  return last ? fromResultUsage(last.message.usage).total : null;
+  let sizes = events.filter(event => event?.type === 'assistant' && !event.parent_tool_use_id)
+    .map(event => fromResultUsage(event.message?.usage ?? {}).total)
+    .filter(total => total > 0);
+  return {
+    first: sizes.at(0) ?? null,
+    last: sizes.at(-1) ?? null,
+  };
 }
 
 /**
@@ -353,6 +358,7 @@ export function extractClaudeStats(events, { resumed = false, previousSession = 
       total: main.total + reportedSubagentTokens,
     };
   }
+  let context = sessionContextTokens(events);
   let cost = resumed
     ? share?.costUsd ?? null
     : usd(last.total_cost_usd ?? last.cost_usd);
@@ -372,7 +378,9 @@ export function extractClaudeStats(events, { resumed = false, previousSession = 
     scope: resumed ? 'resumed_session' : 'new_session',
     cost,
     costUsd: cost,
-    contextTokens: sessionContextTokens(events),
+    contextTokens: context.last,
+    // The size a new session begins with: instructions, tools and the first prompt.
+    contextStartTokens: resumed ? null : context.first,
     contextWindow: mainContextWindow(events, requestedModel),
     sessionTotals: totals,
     durationMs: last.duration_ms ?? null,
