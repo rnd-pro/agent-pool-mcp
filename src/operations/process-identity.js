@@ -12,6 +12,8 @@
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 
+import { createSeatbeltProbe } from '../isolation/sandbox/seatbelt-probe.js';
+
 /** Start times have a 1 s resolution, and Linux derives them from the uptime. */
 export const START_TOLERANCE_MS = 3000;
 
@@ -53,21 +55,60 @@ function parseCpuTime(text) {
 
 const COLUMNS = 'pid=,ppid=,pgid=,lstart=,rss=,pcpu=,time=,comm=';
 
-// `lstart` is local time in the words of the locale: fix both for the parser.
-function runPs(command, args, timeout = 5000) {
-  return execFileSync(command, args, {
-    encoding: 'utf8',
-    timeout,
-    // A `ps` that hangs can also ignore SIGTERM, and this call blocks the caller until it has ended.
-    killSignal: 'SIGKILL',
-    maxBuffer: 16 * 1024 * 1024,
-    stdio: ['ignore', 'pipe', 'ignore'],
-    env: {
-      ...process.env,
-      LC_ALL: 'C',
-      TZ: 'UTC0',
-    },
+const START_REFUSED = new Set(['EPERM', 'EACCES']);
+const probeSandbox = createSeatbeltProbe();
+
+function insideSandbox() {
+  try {
+    return probeSandbox().reason === 'already-sandboxed';
+  } catch {
+    return false;
+  }
+}
+
+function refusedStart(cause, sandboxed) {
+  let reason = sandboxed
+    ? 'the sandbox of this run does not allow `ps`'
+    : `the operating system refused to start \`ps\` (${cause.code})`;
+  return Object.assign(new Error(`The process list cannot be read: ${reason}. A repeat gives the same result. `
+    + `Report this step as not performed and hand it to the orchestrator${sandboxed ? ' or to a run outside the sandbox' : ''}.`, { cause }), {
+    code: cause.code,
   });
+}
+
+/**
+ * Run `ps`. A start that the system refuses throws an error that names the refusing layer and keeps the code.
+ * @param {string} command
+ * @param {string[]} args
+ * @param {object} [options]
+ * @param {number} [options.timeout]
+ * @param {(command: string, args: string[], options: object) => string} [options.exec]
+ * @param {() => boolean} [options.sandboxed] whether this process is known to run in a sandbox
+ * @returns {string}
+ */
+export function runPs(command, args, {
+  timeout = 5000,
+  exec = execFileSync,
+  sandboxed = insideSandbox,
+} = {}) {
+  try {
+    return exec(command, args, {
+      encoding: 'utf8',
+      timeout,
+      // A `ps` that hangs can also ignore SIGTERM, and this call blocks the caller until it has ended.
+      killSignal: 'SIGKILL',
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      // `lstart` is local time in the words of the locale: fix both for the parser.
+      env: {
+        ...process.env,
+        LC_ALL: 'C',
+        TZ: 'UTC0',
+      },
+    });
+  } catch (error) {
+    throw START_REFUSED.has(error.code) ? refusedStart(error, sandboxed()) : error;
+  }
 }
 
 /**
@@ -178,7 +219,7 @@ export function processExists(pid) {
 export function isDefunct(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
-    let [, shown, state] = /^\s*(\d+)\s+(\S)/.exec(runPs('ps', ['-o', 'pid=,stat=', '-p', String(pid)], 1000)) ?? [];
+    let [, shown, state] = /^\s*(\d+)\s+(\S)/.exec(runPs('ps', ['-o', 'pid=,stat=', '-p', String(pid)], { timeout: 1000 })) ?? [];
     return Number(shown) === pid && state === 'Z';
   } catch {
     return false;

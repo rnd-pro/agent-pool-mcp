@@ -28,6 +28,7 @@ const CODEX_CHAT_MCP_SERVER = 'agent-portal-chat';
 const CODEX_HEADLESS_APPROVAL_ARGS = ['-a', 'never'];
 const CODEX_CHAT_MCP_APPROVED_TOOLS = [
   'workflow_board',
+  'discover_tools',
   'get_portal_status',
   'get_orchestrator_status',
   'get_development_map',
@@ -37,6 +38,10 @@ const CODEX_CHAT_MCP_APPROVED_TOOLS = [
   'block_goal',
   'complete_goal',
 ];
+const RESTRICTED_TOOLS_NOTE = 'In this restricted run, these Portal tools are approved: '
+  + `${CODEX_CHAT_MCP_APPROVED_TOOLS.join(', ')}. `
+  + 'Portal tools marked read-only also work, if your run context allows them. '
+  + 'Any other Portal tool, call_tool among them, is refused for lack of approval, and a repeat gets the same refusal.';
 const CODEX_BOOTSTRAP_IGNORED_EVENT_TYPES = new Set(['session_meta']);
 const CODEX_BOOTSTRAP_IGNORED_PAYLOAD_TYPES = new Set(['task_started']);
 
@@ -113,7 +118,11 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
       return;
     }
 
-    let finalPrompt = withTeamInstructions(prompt, {
+    let portalUrl = resolvePortalUrl();
+    let sandboxed = sandboxMode(approvalMode) !== 'danger-full-access';
+    // Full access needs no approval for MCP calls. The note follows the instructions: resumePrompt expects those first.
+    let task = sandboxed && portalUrl && chat_id ? `${RESTRICTED_TOOLS_NOTE}\n\n${prompt}` : prompt;
+    let finalPrompt = withTeamInstructions(task, {
       teamInstructions,
       runContext,
     });
@@ -142,7 +151,6 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
       args.push('-c', `service_tier=${JSON.stringify(normalizedServiceTier)}`);
     }
 
-    let portalUrl = resolvePortalUrl();
     if (portalUrl && chat_id) {
       portalUrl += (portalUrl.includes('?') ? '&' : '?') + 'chatId=' + encodeURIComponent(chat_id);
       // The secret travels as a header read from the child's environment, never as an argv value,
@@ -158,7 +166,6 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
       }
     }
     // The operation wrapper cannot read the process table or write the ledger inside a sandbox.
-    let sandboxed = sandboxMode(approvalMode) !== 'danger-full-access';
     let guardControls = runGuard
       ? codexRunControls(sandboxed ? { ...runGuard, operations: null } : runGuard)
       : { env: {}, args: [] };
