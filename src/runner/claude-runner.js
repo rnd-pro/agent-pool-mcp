@@ -275,7 +275,7 @@ export function runClaudeStreaming({
       resolve({
         sessionId: extractSessionId(events) ?? presetSessionId,
         response: responseText || '[WAIT] Agent is still working (soft inactivity timeout reached). Partial results returned.',
-        stats: runStats(events, Boolean(sessionId), runGuard, previousSession, startedSubagents(slotDir)),
+        stats: runStats(events, Boolean(sessionId), runGuard, previousSession, startedSubagents(slotDir), effectiveModel),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
         errors: [],
@@ -368,7 +368,7 @@ export function runClaudeStreaming({
       let result = {
         sessionId: extractSessionId(events) ?? presetSessionId,
         response,
-        stats: runStats(events, Boolean(sessionId), runGuard, previousSession, started),
+        stats: runStats(events, Boolean(sessionId), runGuard, previousSession, started, effectiveModel),
         toolCalls: extractToolCalls(events),
         toolResults: extractToolResults(events),
         errors: extractStreamErrors(errorEvents(events, code === 0 && Boolean(response)), stderrData),
@@ -412,10 +412,11 @@ export function runClaudeStreaming({
  * @param {import('./claude-run-guard.js').RunGuard} runGuard
  * @param {import('./claude-usage.js').SessionTotals|null} previousSession
  * @param {number} started native sub-agents the guard admitted
+ * @param {string|null} requestedModel
  * @returns {object|null}
  */
-function runStats(events, resumed, runGuard, previousSession, started) {
-  let stats = extractClaudeStats(events, { resumed, previousSession });
+function runStats(events, resumed, runGuard, previousSession, started, requestedModel) {
+  let stats = extractClaudeStats(events, { resumed, previousSession, requestedModel });
   if (!stats) return null;
   return {
     ...stats,
