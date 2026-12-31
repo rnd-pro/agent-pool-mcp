@@ -56,6 +56,14 @@ describe('claude usage', () => {
     assert.deepEqual(extractClaudeStats(events, { requestedModel: 'sonnet', resumed: true }).contextWindow, expected);
     // A run without an init event is matched by the model that answered.
     assert.equal(extractClaudeStats(events.slice(1)).contextWindow.tokens, 1_000_000);
+    // The init event names the exact variant: the window of another one is not its window.
+    let other = window(200_000, 32_000);
+    let named = events.with(-1, { ...events.at(-1), modelUsage: { 'claude-sonnet-5-5': other } });
+    assert.equal(extractClaudeStats(named).contextWindow, null);
+    // The answering model does not tell its variant: two of them are ambiguous.
+    let both = events.with(-1, { ...events.at(-1), modelUsage: { 'claude-sonnet-5-5': other, ...events.at(-1).modelUsage } });
+    assert.equal(extractClaudeStats(both.slice(1)).contextWindow, null);
+    assert.equal(extractClaudeStats(both).contextWindow.tokens, 1_000_000);
     // Only another model reported a window: unknown, not guessed.
     events.at(-1).modelUsage = { 'claude-haiku-5-5': window(200_000, 32_000) };
     assert.equal(extractClaudeStats(events).contextWindow, null);

@@ -291,13 +291,15 @@ function sessionContextTokens(events) {
  */
 function mainContextWindow(events, requestedModel) {
   let usage = resultEvents(events).at(-1)?.modelUsage ?? {};
-  let named = events.find(event => event?.type === 'system' && event.subtype === 'init')?.model
+  let exact = events.find(event => event?.type === 'system' && event.subtype === 'init')?.model;
+  let named = exact
     ?? events.findLast(event => event?.type === 'assistant' && !event.parent_tool_use_id && isReportedModel(event.message?.model))?.message.model;
   if (!named) return null;
-  // Claude Code marks a larger window with a suffix, which the answering model does not carry.
+  // Claude Code marks a larger window with a suffix. The init event names it, the answering model does not.
   let baseName = model => model.replace(/\[.*\]$/, '');
-  let served = Object.hasOwn(usage, named) ? named
-    : Object.keys(usage).find(model => baseName(model) === baseName(named));
+  let variants = Object.keys(usage).filter(model => (exact ? model === exact : baseName(model) === baseName(named)));
+  if (variants.length !== 1) return null;
+  let [served] = variants;
   let tokens = count(usage[served]?.contextWindow);
   if (!tokens) return null;
   return {
