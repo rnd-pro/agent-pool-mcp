@@ -118,6 +118,7 @@ describe('a refused start of ps', () => {
           assert.equal(error.message.includes('the sandbox of this run does not allow `ps`'), sandboxed);
           assert.equal(error.message.includes('the operating system refused'), !sandboxed);
           assert.match(error.message, /A repeat gives the same result\. Report this step as not performed and hand it to the orchestrator/);
+          assert.equal(error.message.includes('a run outside the sandbox'), sandboxed);
           return true;
         });
       }

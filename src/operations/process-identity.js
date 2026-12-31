@@ -71,7 +71,7 @@ function refusedStart(cause, sandboxed) {
     ? 'the sandbox of this run does not allow `ps`'
     : `the operating system refused to start \`ps\` (${cause.code})`;
   return Object.assign(new Error(`The process list cannot be read: ${reason}. A repeat gives the same result. `
-    + 'Report this step as not performed and hand it to the orchestrator or to a run outside the sandbox.', { cause }), {
+    + `Report this step as not performed and hand it to the orchestrator${sandboxed ? ' or to a run outside the sandbox' : ''}.`, { cause }), {
     code: cause.code,
   });
 }

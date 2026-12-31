@@ -103,9 +103,6 @@ const PROFILE_TOOLS = {
   workflow: ['discover_tools', 'call_tool', 'list_workflows', 'search_by_tags', 'get_workflow_content', 'signal_step_complete', 'bounce_back'],
 };
 
-/** Every tool a profile offers to a role. */
-export const OFFERED_TOOLS = Object.freeze(uniq(Object.values(PROFILE_TOOLS).flat()));
-
 function uniq(values) {
   return [...new Set(values.filter(Boolean))];
 }

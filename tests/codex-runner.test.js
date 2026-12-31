@@ -5,7 +5,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { resetConfig } from '../src/runner/config.js';
 import { codexSnapshot, codexTurnDiagnostics } from '../src/runner/codex-stream-events.js';
-import { OFFERED_TOOLS } from '../src/tools/context-resolver.js';
 
 const CATALOG_FAILURE = '2026-12-19T10:51:23.880996Z ERROR codex_models_manager::manager: '
   + 'failed to refresh available models: unexpected status 401 Unauthorized: expired, url: private';
@@ -641,27 +640,39 @@ if (process.env.CODEX_RUNNER_MODE === 'signal') {
     assert.ok(args.includes('mcp_servers.agent-portal-chat.tools.get_chat_task_result.approval_mode="approve"'));
   });
 
-  it('approves every tool the run context offers or names it as not approved', async () => {
-    let argsFile = path.join(tmpDir, 'args-offered-tools.json');
-    process.env.CODEX_RUNNER_ARGS_FILE = argsFile;
-    process.env.PORTAL_MCP_URL = 'http://127.0.0.1:52395/mcp?transport=stream';
+  for (let [approvalMode, restricted] of [['plan', true], ['auto_edit', true], ['yolo', false], [undefined, false]]) {
+    it(`${restricted ? 'names' : 'does not name'} the approved portal tools in approval mode ${approvalMode}, and never approves call_tool`, async () => {
+      let argsFile = path.join(tmpDir, 'args-portal-tools.json');
+      process.env.CODEX_RUNNER_ARGS_FILE = argsFile;
+      process.env.PORTAL_MCP_URL = 'http://127.0.0.1:52395/mcp?transport=stream';
+      let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
 
-    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
-    await runCodexStreaming({
-      prompt: 'hello',
-      cwd: tmpDir,
-      chat_id: 'chat 123',
-      runContext: '[RUN CONTEXT]',
-      timeout: 5,
+      for (let sessionId of [null, 'thread-test']) {
+        for (let runContext of ['[RUN CONTEXT]', null]) {
+          let label = JSON.stringify({ sessionId, runContext });
+          await runCodexStreaming({
+            prompt: 'hello',
+            cwd: tmpDir,
+            chat_id: 'chat 123',
+            approvalMode,
+            sessionId,
+            runContext,
+            timeout: 5,
+          });
+
+          let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
+          let approved = args.map(arg => /\.tools\.(\w+)\.approval_mode="approve"$/.exec(arg)?.[1]).filter(Boolean);
+          assert.ok(approved.includes('discover_tools'), label);
+          assert.equal(approved.includes('call_tool'), false, label);
+
+          let prompt = args.at(-1);
+          assert.match(prompt, /hello$/, label);
+          assert.equal(prompt.includes('call_tool'), restricted, label);
+          assert.equal(prompt.includes(`approved Portal tools: ${approved.join(', ')}.`), restricted, label);
+        }
+      }
     });
-
-    let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
-    let named = /Portal tools without approval in this run: ([^.]+)\./.exec(args.at(-1))?.[1].split(', ') ?? [];
-    let approved = OFFERED_TOOLS.filter(name => args.includes(`mcp_servers.agent-portal-chat.tools.${name}.approval_mode="approve"`));
-    assert.deepEqual(OFFERED_TOOLS.filter(name => approved.includes(name) === named.includes(name)), []);
-    assert.ok(approved.includes('discover_tools'));
-    assert.ok(named.includes('call_tool'));
-  });
+  }
 
   it('passes the task secret to the portal MCP server as an env-sourced header, not in argv', async () => {
     let argsFile = path.join(tmpDir, 'args-chat-secret.json');
