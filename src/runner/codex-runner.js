@@ -15,6 +15,7 @@ import { withTeamInstructions } from './team-instructions.js';
 import { readTurnRecords, resumePrompt } from './codex-turn.js';
 import { codexSnapshot, normalizeCodexEvent } from './codex-stream-events.js';
 import { effortCheck, readCodexEffectiveEffort } from './codex-effective-effort.js';
+import { OFFERED_TOOLS } from '../tools/context-resolver.js';
 
 const TASK_SECRET_HEADER = 'X-Agent-Portal-Task-Secret';
 
@@ -28,6 +29,7 @@ const CODEX_CHAT_MCP_SERVER = 'agent-portal-chat';
 const CODEX_HEADLESS_APPROVAL_ARGS = ['-a', 'never'];
 const CODEX_CHAT_MCP_APPROVED_TOOLS = [
   'workflow_board',
+  'discover_tools',
   'get_portal_status',
   'get_orchestrator_status',
   'get_development_map',
@@ -37,6 +39,9 @@ const CODEX_CHAT_MCP_APPROVED_TOOLS = [
   'block_goal',
   'complete_goal',
 ];
+const UNAPPROVED_TOOLS_NOTE = `Portal tools without approval in this run: ${
+  OFFERED_TOOLS.filter(name => !CODEX_CHAT_MCP_APPROVED_TOOLS.includes(name)).join(', ')
+}. A call that needs approval is refused, and a repeat gets the same refusal.`;
 const CODEX_BOOTSTRAP_IGNORED_EVENT_TYPES = new Set(['session_meta']);
 const CODEX_BOOTSTRAP_IGNORED_PAYLOAD_TYPES = new Set(['task_started']);
 
@@ -113,9 +118,10 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
       return;
     }
 
+    let portalUrl = resolvePortalUrl();
     let finalPrompt = withTeamInstructions(prompt, {
       teamInstructions,
-      runContext,
+      runContext: runContext && portalUrl && chat_id ? `${runContext}\n\n${UNAPPROVED_TOOLS_NOTE}` : runContext,
     });
 
     let args = sessionId
@@ -142,7 +148,6 @@ export function runCodexStreaming({ prompt, cwd, model, reasoningEffort, service
       args.push('-c', `service_tier=${JSON.stringify(normalizedServiceTier)}`);
     }
 
-    let portalUrl = resolvePortalUrl();
     if (portalUrl && chat_id) {
       portalUrl += (portalUrl.includes('?') ? '&' : '?') + 'chatId=' + encodeURIComponent(chat_id);
       // The secret travels as a header read from the child's environment, never as an argv value,

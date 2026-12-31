@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { resetConfig } from '../src/runner/config.js';
 import { codexSnapshot, codexTurnDiagnostics } from '../src/runner/codex-stream-events.js';
+import { OFFERED_TOOLS } from '../src/tools/context-resolver.js';
 
 const CATALOG_FAILURE = '2026-12-19T10:51:23.880996Z ERROR codex_models_manager::manager: '
   + 'failed to refresh available models: unexpected status 401 Unauthorized: expired, url: private';
@@ -638,6 +639,28 @@ if (process.env.CODEX_RUNNER_MODE === 'signal') {
     assert.ok(args.includes('sandbox_workspace_write.network_access=true'));
     assert.ok(args.includes('mcp_servers.agent-portal-chat.tools.workflow_board.approval_mode="approve"'));
     assert.ok(args.includes('mcp_servers.agent-portal-chat.tools.get_chat_task_result.approval_mode="approve"'));
+  });
+
+  it('approves every tool the run context offers or names it as not approved', async () => {
+    let argsFile = path.join(tmpDir, 'args-offered-tools.json');
+    process.env.CODEX_RUNNER_ARGS_FILE = argsFile;
+    process.env.PORTAL_MCP_URL = 'http://127.0.0.1:52395/mcp?transport=stream';
+
+    let { runCodexStreaming } = await import('../src/runner/codex-runner.js');
+    await runCodexStreaming({
+      prompt: 'hello',
+      cwd: tmpDir,
+      chat_id: 'chat 123',
+      runContext: '[RUN CONTEXT]',
+      timeout: 5,
+    });
+
+    let args = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
+    let named = /Portal tools without approval in this run: ([^.]+)\./.exec(args.at(-1))?.[1].split(', ') ?? [];
+    let approved = OFFERED_TOOLS.filter(name => args.includes(`mcp_servers.agent-portal-chat.tools.${name}.approval_mode="approve"`));
+    assert.deepEqual(OFFERED_TOOLS.filter(name => approved.includes(name) === named.includes(name)), []);
+    assert.ok(approved.includes('discover_tools'));
+    assert.ok(named.includes('call_tool'));
   });
 
   it('passes the task secret to the portal MCP server as an env-sourced header, not in argv', async () => {
