@@ -121,7 +121,8 @@ describe('operation admission with injected metrics', () => {
       let plan = planGrants([item], injectedSignals({ ...AMPLE, ...metrics }), quiet, 0);
       return plan.waits[item.leaseId]?.reason;
     };
-    assert.equal(waitFor('build', { availableMb: 6000 }), 'host_memory');
+    assert.equal(waitFor('build', { availableMb: 5600 }), 'host_memory');
+    assert.equal(waitFor('native-build', { availableMb: 6000 }), 'host_memory');
     assert.equal(waitFor('build', { diskFreeMb: 10800 }), 'disk_space');
     assert.equal(waitFor('build', { load1m: 9 }), 'host_cpu');
     assert.equal(waitFor('render', { gpuUtilizationPct: 90 }), 'host_gpu');
@@ -275,6 +276,16 @@ describe('operation admission with injected metrics', () => {
     let linux = injectedSignals(measured);
     linux.memory.pressureLevel = present(1, '% stalled (avg10)', '/proc/pressure/memory');
     assert.equal(waitOf(linux), 'swap 92% used', 'a swap of a fixed size counts');
+  });
+
+  it('a bundler build starts in the memory it needs, while a native build waits for more', () => {
+    let policy = policyWith();
+    let bundler = lease(policy, 'build');
+    let native = lease(policy, 'native-build');
+    let { grants, waits } = planGrants([native, bundler], injectedSignals({ ...AMPLE, availableMb: policy.reserve.ramMb + 2363 }), policy, 0);
+    assert.deepEqual(grants.map(item => item.leaseId), [bundler.leaseId]);
+    assert.equal(waits[native.leaseId].reason, 'host_memory');
+    assert.match(waits[native.leaseId].detail, /4096 MB needed/);
   });
 
   it('high swap lets a light request start on the memory available now, while heavy ones wait', () => {
