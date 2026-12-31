@@ -38,9 +38,10 @@ const CODEX_CHAT_MCP_APPROVED_TOOLS = [
   'block_goal',
   'complete_goal',
 ];
-const RESTRICTED_TOOLS_NOTE = 'In this restricted run, rely only on these approved Portal tools: '
+const RESTRICTED_TOOLS_NOTE = 'In this restricted run, these Portal tools are approved: '
   + `${CODEX_CHAT_MCP_APPROVED_TOOLS.join(', ')}. `
-  + 'Other Portal tools that need approval, call_tool among them, are refused, and a repeat gets the same refusal.';
+  + 'Portal tools marked read-only also work, if your run context allows them. '
+  + 'Any other Portal tool, call_tool among them, is refused for lack of approval, and a repeat gets the same refusal.';
 const CODEX_BOOTSTRAP_IGNORED_EVENT_TYPES = new Set(['session_meta']);
 const CODEX_BOOTSTRAP_IGNORED_PAYLOAD_TYPES = new Set(['task_started']);
 

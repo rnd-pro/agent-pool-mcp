@@ -668,7 +668,7 @@ if (process.env.CODEX_RUNNER_MODE === 'signal') {
           let prompt = args.at(-1);
           assert.match(prompt, /hello$/, label);
           assert.equal(prompt.includes('call_tool'), restricted, label);
-          assert.equal(prompt.includes(`approved Portal tools: ${approved.join(', ')}.`), restricted, label);
+          assert.equal(prompt.includes(`these Portal tools are approved: ${approved.join(', ')}. Portal tools marked read-only also work, `), restricted, label);
         }
       }
     });
