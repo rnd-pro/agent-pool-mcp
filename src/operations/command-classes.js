@@ -20,7 +20,7 @@ import { ShellLimitError, UNKNOWN, argvCommands, shellCommands } from '../runner
 import { OPERATION_CLI, packageCall, packageScript, packageScriptNames, scriptAdmitsItself } from './package-scripts.js';
 
 /** The profile of a line with several heavy commands: the first of these that one of them needs. */
-const PROFILE_ORDER = ['browser', 'heavy-test', 'build', 'install', 'light-test'];
+const PROFILE_ORDER = ['browser', 'heavy-test', 'native-build', 'install', 'build', 'light-test'];
 
 /** Tools by program name: the profile, and whether they start workers by the size of the host when nobody says how many. */
 const TOOLS = {
@@ -34,14 +34,15 @@ const TOOLS = {
   esbuild: { profile: 'build' },
   webpack: { profile: 'build' },
   rollup: { profile: 'build' },
-  make: { profile: 'build' },
+  make: { profile: 'native-build' },
 };
 /** Tools that are heavy only with one of these words first. */
 const SUBCOMMANDS = {
   vite: { build: 'build' },
-  cargo: { build: 'build', test: 'heavy-test' },
-  go: { build: 'build', test: 'heavy-test' },
-  docker: { build: 'build' },
+  cargo: { build: 'native-build', test: 'heavy-test' },
+  tauri: { build: 'native-build' },
+  go: { build: 'native-build', test: 'heavy-test' },
+  docker: { build: 'native-build' },
 };
 const NODE_VALUE_OPTION = /^(--import|--require|-r|--loader|--experimental-loader|--conditions|-C|--test-concurrency|--test-isolation|--experimental-test-isolation|--test-timeout|--test-reporter|--test-reporter-destination|--test-name-pattern|--test-skip-pattern|--test-shard|--env-file)$/;
 const WORKER_OPTION = /^--(?:test-concurrency|max-?workers|workers|jobs|numprocesses|poolOptions\.\w+\.max(?:Threads|Forks))(?:=(.*))?$/i;
