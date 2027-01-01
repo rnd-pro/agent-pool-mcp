@@ -23,9 +23,9 @@
  * answer the owner on its own card, and move that card through `transition`. A hook that cannot read its event or
  * the run's guard refuses the call.
  *
- * The orchestrator's commit decision (`commit_review`, `commit_card`) is allowed on its waiting card only, and
- * a workflow worker (execute or audit stage, or a run on a card) refuses shell git commands that write history: the
- * commit path is commit_card.
+ * The orchestrator takes a commit decision on its waiting card only. Separate gitPrepare and gitMerge requests
+ * on its own card go to the Portal for authorization even outside that decision. Workflow workers (execute or
+ * audit stage, or a run on a card) cannot write Git history through the shell.
  *
  * Read-only runs (`readOnlyStages` of the routing policy, and every independent audit) may not edit: the
  * edit tools are removed and refused, and so are MCP tools that are not reads and shell commands that are
@@ -90,11 +90,12 @@ import { exactModel, modelTierOf, readModelRouting } from './model-routing.js';
 import { boundedEffort, standingEffort } from './reasoning-effort.js';
 import { isModelDisabled } from './model-restrictions.js';
 import { evaluateHostAdmission } from './host-admission.js';
+import { gitDeliveryHint } from './git-calls.js';
 import {
   BOARD_TOOL, gitHistoryWrite, isCardOrderingCall, isCommitDecisionCall, isOwnCardTransitionCall, isOwnStageRequestCall, isProposalCall,
   isMainRightsCall, isOwnerAnswerCall, isPlanningRecordCall, isReadOnlyCheckCommand, isReadOnlyCommand,
   isWrappedCheckCommand,
-  isReadOnlyMcpCall, mcpCallTarget, decomposeCarriesApproval,
+  isReadOnlyMcpCall, mcpCallTarget, decomposeCarriesApproval, PORTAL_SERVERS, validGitMergeCall, validGitPrepareCall,
 } from './read-only-calls.js';
 import { claimSubagentSlot, managedChildReason, MANAGED_CHILD_HINT, routeSubagentCall } from './subagent-routing.js';
 import { consultationBuiltInTools, decideConsultationTool } from './consultation-guard.js';
@@ -522,16 +523,37 @@ function decidePolicy(event, guard, { admit, readProtected, shellCwd }) {
     let refusal = processStopRefusal(event?.tool_input?.command, readProtected);
     if (refusal) return `${RUN_GUARD_MARK} ${refusal}`;
   }
-  if (guard.stage !== 'orchestrate' && tool.startsWith('mcp__')) {
+  if (tool.startsWith('mcp__')) {
     let target = mcpCallTarget(tool, event?.tool_input);
-    if (target.name === BOARD_TOOL && target.args.action === 'request_stage') {
+    if (target.name === BOARD_TOOL && (Object.hasOwn(target.args, 'gitMerge') || Object.hasOwn(target.args, 'gitPrepare'))) {
+      if (guard.stage !== 'orchestrate' || guard.readOnly || guard.consultation || !guard.workItemId
+        || guard.workItemId !== target.args.cardId || !PORTAL_SERVERS.has(target.server)) {
+        return `${RUN_GUARD_MARK} Only the orchestrator of this card can prepare or request a merge in a writable turn.`;
+      }
+      let input = event.tool_input;
+      if ((!validGitMergeCall(target.args) && !validGitPrepareCall(target.args))
+        || (target.forwarded && (input.name !== BOARD_TOOL || Object.keys(input).length !== 2))) {
+        return `${RUN_GUARD_MARK} Use commit_card with cardId, runId and exactly one of gitPrepare (number, head, base, optional receipt) `
+          + 'or gitMerge (number, head, base, auditCardId).';
+      }
+      return null;
+    }
+    if (guard.stage !== 'orchestrate' && target.name === BOARD_TOOL && target.args.action === 'request_stage') {
       return `${RUN_GUARD_MARK} Only the orchestrate stage may request a stage.`;
     }
   }
   if (tool.startsWith('mcp__') && decomposeCarriesApproval(tool, event?.tool_input)) {
     return `${RUN_GUARD_MARK} A child card cannot carry modelAuthorization: only a person approves a model. A standing approval of the owner for the role (premiumRoles in the model routing) applies by itself; leave the field out, and report a missing one as a missing setting.`;
   }
-  if (guard.workerRun && SHELL_TOOLS.includes(tool) && gitHistoryWrite(event?.tool_input?.command)) return `${RUN_GUARD_MARK} Git history writes (commit, push, merge, rebase, tag) are refused in this run: report the change in your answer, and the project orchestrator commits it through workflow_board commit_card.`;
+  if (guard.workerRun && SHELL_TOOLS.includes(tool)) {
+    let write = gitHistoryWrite(event?.tool_input?.command);
+    if (write) {
+      let hint = gitDeliveryHint(write);
+      if (hint) return `${RUN_GUARD_MARK} Git history writes are refused in this run. ${hint}`;
+      return `${RUN_GUARD_MARK} Git history writes (commit, push, merge, rebase, tag) are refused in this run: `
+        + 'report the change in your answer, and the project orchestrator commits it through workflow_board commit_card.';
+    }
+  }
   if (guard.consultation) {
     return decideReadOnly(tool, event?.tool_input, guard) ?? decideConsultationTool(tool, event?.tool_input, guard.consultation, RUN_GUARD_MARK);
   }

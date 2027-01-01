@@ -50,6 +50,13 @@ const COMMIT_DECISION_ACTIONS = new Set([
   'commit_card',
   'complete_card',
 ]);
+const MERGE_CALL_KEYS = ['action', 'cardId', 'runId', 'gitMerge'];
+const PREPARE_CALL_KEYS = ['action', 'cardId', 'runId', 'gitPrepare'];
+const PULL_KEYS = ['number', 'head', 'base'];
+const MERGE_KEYS = [...PULL_KEYS, 'auditCardId'];
+const RECEIPT_KEYS = [...PULL_KEYS, 'receipt'];
+const COMPACT_RECEIPT = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{86}$/;
+const FULL_SHA = /^[0-9a-f]{40}$/;
 
 /**
  * Whether an MCP tool call only reads (or delegates through the workflow board). `mcp__<server>__<tool>`;
@@ -165,6 +172,62 @@ export function isCardOrderingCall(tool, input = {}, workItemId = null) {
   return Boolean(keys) && Object.keys(args).every(key => keys.has(key));
 }
 
+function hasExactKeys(value, keys) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+}
+
+function validRecordId(value) {
+  return typeof value === 'string' && /^[^\s/\p{Cc}]+$/u.test(value)
+    && !['__proto__', 'constructor', 'prototype'].includes(value);
+}
+
+/**
+ * @param {any} args
+ * @param {string[]} keys
+ * @returns {boolean}
+ */
+function validGitCall(args, keys) {
+  return hasExactKeys(args, keys) && args.action === 'commit_card'
+    && validRecordId(args.cardId) && validRecordId(args.runId);
+}
+
+/**
+ * @param {any} pull
+ * @returns {boolean}
+ */
+function validPull(pull) {
+  let { number, head, base } = pull;
+  return Number.isSafeInteger(number) && number > 0
+    && typeof head === 'string' && FULL_SHA.test(head)
+    && typeof base === 'string' && FULL_SHA.test(base) && head !== base;
+}
+
+/**
+ * The shape shared by the run guard and the Portal. Only the Portal can verify the live turn,
+ * project permissions, current revisions and independent audit.
+ *
+ * @param {any} args
+ * @returns {boolean}
+ */
+export function validGitMergeCall(args) {
+  return validGitCall(args, MERGE_CALL_KEYS) && hasExactKeys(args.gitMerge, MERGE_KEYS)
+    && validPull(args.gitMerge) && validRecordId(args.gitMerge.auditCardId);
+}
+
+/**
+ * Accept the compact receipt format only. The Portal verifies its signature and evidence.
+ * @param {any} args
+ * @returns {boolean}
+ */
+export function validGitPrepareCall(args) {
+  if (!validGitCall(args, PREPARE_CALL_KEYS)) return false;
+  let pull = args.gitPrepare;
+  if (hasExactKeys(pull, PULL_KEYS)) return validPull(pull);
+  return hasExactKeys(pull, RECEIPT_KEYS) && validPull(pull)
+    && typeof pull.receipt === 'string' && pull.receipt.length <= 8192 && COMPACT_RECEIPT.test(pull.receipt);
+}
+
 /**
  * @param {string} tool
  * @param {object} [input]
@@ -173,6 +236,7 @@ export function isCardOrderingCall(tool, input = {}, workItemId = null) {
  */
 export function isCommitDecisionCall(tool, input = {}, cardId = null) {
   let target = mcpCallTarget(tool, input);
+  if (Object.hasOwn(target.args, 'gitMerge') || Object.hasOwn(target.args, 'gitPrepare')) return false;
   if (target.name !== BOARD_TOOL || !COMMIT_DECISION_ACTIONS.has(String(target.args.action ?? ''))) return false;
   return Boolean(cardId) && target.args.cardId === cardId;
 }
